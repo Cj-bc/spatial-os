@@ -165,7 +165,7 @@ export class Renderer {
     for (const c of frame.cursors) {
       lines.push(c.ray.origin.x, c.ray.origin.y, c.ray.origin.z, c.end.x, c.end.y, c.end.z);
     }
-    const points = frame.cursors.map((c) => [c.end.x, c.end.y, c.end.z - 0.001]).flat();
+    const points = frame.cursors.map((c) => [c.end.x, c.end.y, c.end.z + 0.002]).flat();
     const outline: number[] = [];
     const focused = frame.quads.find((q) => q.surface === frame.focus)?.quad;
     if (focused) {
