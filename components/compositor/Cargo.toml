@@ -1,0 +1,15 @@
+[package]
+name = "compositor"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Builds the replacement compositor: same host, different placement policy.
+vertical = []
+
+[dependencies]
+wit-bindgen.workspace = true
