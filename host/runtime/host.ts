@@ -1,0 +1,185 @@
+// Trusted host runtime. Instantiates components with explicit per-instance imports,
+// runs one compositor call per frame, validates what comes back, and delivers events
+// to the owning app. It holds no placement or hit-testing policy.
+import { bindSurfaces, type OwnerId, type Surface, SURFACE_LIMITS, SurfaceRegistry } from "../surfaces/registry.ts";
+import type { Cursor, FrameResult, PointerEvent, Quad, SpatialEvent, SurfaceInfo } from "./types.ts";
+
+export const FRAME_LIMITS = {
+  maxEventsPerFrame: 256,
+  maxPointers: 32,
+  maxQuadExtent: 100,
+} as const;
+
+export type CoreLoader = (component: string, path: string) => Promise<WebAssembly.Module>;
+
+/** The shape jco's `instantiation: "async"` output exports. */
+export interface ComponentModule<Imports, Exports> {
+  instantiate(
+    getCoreModule: (path: string) => Promise<WebAssembly.Module>,
+    imports: Imports,
+  ): Promise<Exports & { _util: { stop(): void } }>;
+}
+
+export interface AppExports {
+  application: { init(): void; onPointer(event: PointerEvent): void };
+}
+export interface CompositorExports {
+  compositor: { frame(surfaces: SurfaceInfo[], events: SpatialEvent[]): FrameResult };
+}
+
+type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
+export type AppModule = ComponentModule<SurfacesImport, AppExports>;
+// The compositor world imports nothing, so it gets an empty import object.
+export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
+
+export interface App {
+  readonly name: string;
+  readonly owner: OwnerId;
+  readonly exports: AppExports & { _util: { stop(): void } };
+}
+
+/** A frame the backend can draw. Every ID in it refers to a live surface. */
+export interface Frame {
+  quads: { surface: Surface; quad: Quad }[];
+  cursors: Cursor[];
+  focus?: Surface;
+}
+
+export class FrameError extends Error {
+  override name = "FrameError";
+}
+
+const finite = (...n: number[]) => n.every(Number.isFinite);
+const finiteVec = (v: { x: number; y: number; z: number }) => finite(v.x, v.y, v.z);
+
+/** Checks compositor output against the registry and this frame's input. Throws FrameError. */
+export function validateFrame(result: FrameResult, registry: SurfaceRegistry, events: SpatialEvent[]) {
+  const pointers = new Set(events.map((e) => e.pointerId));
+  if (result.quads.length > SURFACE_LIMITS.maxSurfaces) throw new FrameError("too many quads");
+  if (result.deliveries.length > 2 * events.length) throw new FrameError("too many deliveries");
+  if (result.cursors.length > FRAME_LIMITS.maxPointers) throw new FrameError("too many cursors");
+
+  const seen = new Set<number>();
+  const quads = result.quads.map((quad) => {
+    const surface = registry.get(quad.surfaceId as Surface["id"]);
+    if (!surface) throw new FrameError(`quad for unknown surface ${quad.surfaceId}`);
+    if (seen.has(quad.surfaceId)) throw new FrameError(`surface ${quad.surfaceId} drawn twice`);
+    seen.add(quad.surfaceId);
+    const max = FRAME_LIMITS.maxQuadExtent;
+    if (!finiteVec(quad.center) || !finite(quad.width, quad.height)) throw new FrameError("non-finite quad");
+    if (!(quad.width > 0 && quad.height > 0 && quad.width <= max && quad.height <= max)) {
+      throw new FrameError("quad size out of range");
+    }
+    return { surface, quad };
+  });
+
+  const deliveries = result.deliveries.map((d) => {
+    const surface = registry.get(d.surfaceId as Surface["id"]);
+    if (!surface) throw new FrameError(`delivery to unknown surface ${d.surfaceId}`);
+    if (!pointers.has(d.event.pointerId)) {
+      throw new FrameError(`delivery for pointer ${d.event.pointerId} not in input`);
+    }
+    if (!finite(d.event.x, d.event.y)) throw new FrameError("non-finite delivery coordinates");
+    return { owner: surface.owner, event: d.event };
+  });
+
+  for (const c of result.cursors) {
+    if (!finiteVec(c.end) || !finiteVec(c.ray.origin) || !finiteVec(c.ray.direction)) {
+      throw new FrameError("non-finite cursor");
+    }
+  }
+
+  let focus: Surface | undefined;
+  if (result.focus !== undefined) {
+    focus = registry.get(result.focus as Surface["id"]);
+    if (!focus) throw new FrameError(`focus on unknown surface ${result.focus}`);
+  }
+  return { frame: { quads, cursors: result.cursors, focus } satisfies Frame, deliveries };
+}
+
+export interface HostEvents {
+  /** A component misbehaved. The host has already contained it. */
+  onFault?(what: string, error: unknown): void;
+}
+
+export class Host {
+  readonly registry = new SurfaceRegistry();
+  readonly #apps = new Map<OwnerId, App>();
+  /** Lifecycle changes wait for the next frame so no component sees them mid-frame. */
+  #lifecycle: (() => void)[] = [];
+  #compositor: CompositorExports["compositor"];
+  #loadCore: CoreLoader;
+  #events: HostEvents;
+
+  private constructor(compositor: CompositorExports["compositor"], loadCore: CoreLoader, events: HostEvents) {
+    this.#compositor = compositor;
+    this.#loadCore = loadCore;
+    this.#events = events;
+  }
+
+  static async create(name: string, compositor: CompositorModule, loadCore: CoreLoader, events: HostEvents = {}) {
+    const exports = await compositor.instantiate((p) => loadCore(name, p), {});
+    return new Host(exports.compositor, loadCore, events);
+  }
+
+  /** Instantiates an app now; it is initialized at the start of the next frame. */
+  async launch(name: string, module: AppModule): Promise<OwnerId> {
+    const owner = this.registry.newOwner();
+    const imports = { "spatial:system/surfaces": bindSurfaces(this.registry, owner) };
+    const exports = await module.instantiate((p) => this.#loadCore(name, p), imports);
+    this.#lifecycle.push(() => {
+      const app = { name, owner, exports };
+      this.#apps.set(owner, app);
+      this.#guard(app, () => exports.application.init());
+    });
+    return owner;
+  }
+
+  /** Stops an app at the start of the next frame and releases everything it owns. */
+  terminate(owner: OwnerId) {
+    this.#lifecycle.push(() => {
+      const app = this.#apps.get(owner);
+      this.#apps.delete(owner);
+      try {
+        app?.exports._util.stop();
+      } finally {
+        this.registry.releaseOwner(owner);
+      }
+    });
+  }
+
+  apps(): App[] {
+    return [...this.#apps.values()];
+  }
+
+  /** One frame: lifecycle, compositor, validation, delivery. Returns what to draw. */
+  frame(input: SpatialEvent[]): Frame {
+    for (const change of this.#lifecycle.splice(0)) change();
+
+    const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
+    const surfaces = this.registry.all().map(({ id, width, height }) => ({ id, width, height }));
+    let checked: ReturnType<typeof validateFrame>;
+    try {
+      checked = validateFrame(this.#compositor.frame(surfaces, events), this.registry, events);
+    } catch (e) {
+      this.#events.onFault?.("compositor", e);
+      return { quads: [], cursors: [] };
+    }
+
+    for (const { owner, event } of checked.deliveries) {
+      const app = this.#apps.get(owner);
+      if (app) this.#guard(app, () => app.exports.application.onPointer(event));
+    }
+    return checked.frame;
+  }
+
+  /** Runs a call into an app; a trap or rejected host call terminates that app only. */
+  #guard(app: App, call: () => void) {
+    try {
+      call();
+    } catch (e) {
+      this.#events.onFault?.(app.name, e);
+      this.terminate(app.owner);
+    }
+  }
+}

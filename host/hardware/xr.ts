@@ -1,0 +1,123 @@
+// WebXR backend: immersive-vr session, local reference space, per-eye views, and target
+// rays from each input source. Controllers and hand pinch both arrive as select events.
+/// <reference lib="dom" />
+import type { Host } from "../runtime/host.ts";
+import type { Ray } from "../runtime/types.ts";
+import type { InputQueue } from "./input.ts";
+import type { Renderer } from "./renderer.ts";
+
+// Minimal WebXR typing: only what this backend touches.
+interface XRRigidTransform {
+  matrix: Float32Array;
+  inverse: XRRigidTransform;
+}
+interface XRPose {
+  transform: XRRigidTransform;
+}
+interface XRView {
+  projectionMatrix: Float32Array;
+  transform: XRRigidTransform;
+}
+interface XRInputSource {
+  targetRaySpace: unknown;
+}
+interface XRFrame {
+  session: XRSession;
+  getPose(space: unknown, base: unknown): XRPose | undefined;
+  getViewerPose(base: unknown): { views: XRView[] } | undefined;
+}
+interface XRInputSourceEvent extends Event {
+  frame: XRFrame;
+  inputSource: XRInputSource;
+}
+interface XRWebGLLayer {
+  framebuffer: WebGLFramebuffer | null;
+  getViewport(view: XRView): { x: number; y: number; width: number; height: number };
+}
+interface XRSession extends EventTarget {
+  inputSources: Iterable<XRInputSource>;
+  visibilityState: string;
+  renderState: { baseLayer?: XRWebGLLayer };
+  updateRenderState(state: { baseLayer: XRWebGLLayer }): void;
+  requestReferenceSpace(type: string): Promise<unknown>;
+  requestAnimationFrame(cb: (t: number, frame: XRFrame) => void): number;
+  end(): Promise<void>;
+}
+interface XRSystem {
+  isSessionSupported(mode: string): Promise<boolean>;
+  requestSession(mode: string, init: object): Promise<XRSession>;
+}
+declare const XRWebGLLayer: new (session: XRSession, gl: WebGL2RenderingContext) => XRWebGLLayer;
+
+export const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
+
+export async function xrSupported() {
+  return !!xr && await xr.isSessionSupported("immersive-vr").catch(() => false);
+}
+
+/** The target ray of a pose: its position, pointing along its local -Z. */
+export function poseRay(pose: XRPose): Ray {
+  const m = pose.transform.matrix;
+  return { origin: { x: m[12], y: m[13], z: m[14] }, direction: { x: -m[8], y: -m[9], z: -m[10] } };
+}
+
+/** Starts an immersive session. Must be called from a user gesture. Resolves when it ends. */
+export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Renderer, input: InputQueue) {
+  const session = await xr!.requestSession("immersive-vr", {
+    requiredFeatures: ["local"],
+    optionalFeatures: ["hand-tracking"],
+  });
+  await (gl as WebGL2RenderingContext & { makeXRCompatible(): Promise<void> }).makeXRCompatible();
+  const layer = new XRWebGLLayer(session, gl);
+  session.updateRenderState({ baseLayer: layer });
+  const space = await session.requestReferenceSpace("local");
+
+  // Session-local pointer IDs, stable for as long as the source object lives.
+  const ids = new WeakMap<XRInputSource, number>();
+  let nextId = 1;
+  const idOf = (s: XRInputSource) => ids.get(s) ?? (ids.set(s, nextId++), nextId - 1);
+  const edgeRay = (e: XRInputSourceEvent) => {
+    const pose = e.frame.getPose(e.inputSource.targetRaySpace, space);
+    return pose && poseRay(pose);
+  };
+
+  const on = (type: string, h: (e: never) => void) => session.addEventListener(type, h as EventListener);
+  on("selectstart", (e: XRInputSourceEvent) => input.down(idOf(e.inputSource), edgeRay(e)));
+  on("selectend", (e: XRInputSourceEvent) => input.up(idOf(e.inputSource), edgeRay(e)));
+  on("inputsourceschange", (e: Event & { removed: XRInputSource[] }) => {
+    for (const s of e.removed) input.remove(idOf(s));
+  });
+  on("visibilitychange", () => session.visibilityState === "visible" || input.removeAll());
+
+  const ended = new Promise<void>((resolve) =>
+    on("end", () => {
+      input.removeAll();
+      host.frame(input.drain());
+      resolve();
+    })
+  );
+
+  const onFrame = (_t: number, frame: XRFrame) => {
+    session.requestAnimationFrame(onFrame);
+    for (const source of session.inputSources) {
+      const pose = frame.getPose(source.targetRaySpace, space);
+      // Tracking loss cancels like removal; a later sample re-adds the pointer.
+      if (pose) input.sample(idOf(source), poseRay(pose));
+      else input.remove(idOf(source));
+    }
+    const viewer = frame.getViewerPose(space);
+    const out = host.frame(input.drain());
+    if (!viewer) return;
+    renderer.draw(
+      out,
+      viewer.views.map((v) => ({
+        projection: v.projectionMatrix,
+        view: v.transform.inverse.matrix,
+        viewport: layer.getViewport(v),
+      })),
+      layer.framebuffer,
+    );
+  };
+  session.requestAnimationFrame(onFrame);
+  await ended;
+}

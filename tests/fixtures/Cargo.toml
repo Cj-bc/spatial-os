@@ -1,0 +1,18 @@
+[package]
+name = "fixtures"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Exactly one feature per build; each builds a different misbehaving component.
+[features]
+# Imports an interface no world allows.
+rogue = ["dep:wit-bindgen"]
+# Sends a surface update of the wrong size from init.
+liar = ["dep:wit-bindgen"]
+
+[dependencies]
+wit-bindgen = { workspace = true, optional = true }

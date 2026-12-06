@@ -12,3 +12,9 @@ coverage/
 
 # Rust
 target/
+
+# Generated
+build/
+dist/
+web/gen/
+tests/gen/
