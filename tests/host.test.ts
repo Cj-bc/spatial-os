@@ -1,0 +1,257 @@
+// End-to-end tests: real transpiled components, the real host, synthetic input.
+// Run `deno task build` first.
+import { assert, assertEquals, assertNotEquals, assertRejects, assertThrows } from "@std/assert";
+import { InputQueue } from "../host/hardware/input.ts";
+import {
+  type AppModule,
+  type CompositorModule,
+  type Frame,
+  FrameError,
+  Host,
+  validateFrame,
+} from "../host/runtime/host.ts";
+import type { FrameResult, Ray, SpatialEvent } from "../host/runtime/types.ts";
+import {
+  bindSurfaces,
+  type OwnerId,
+  SURFACE_LIMITS,
+  SurfaceError,
+  SurfaceRegistry,
+} from "../host/surfaces/registry.ts";
+
+const GEN: Record<string, string> = { rogue: "tests/gen", liar: "tests/gen" };
+const dir = (name: string) => `${GEN[name] ?? "web/gen"}/${name}`;
+const load = async (name: string, path: string) => WebAssembly.compile(await Deno.readFile(`${dir(name)}/${path}`));
+const mod = async <T>(name: string) => (await import(`../${dir(name)}/${name}.js`)) as T;
+
+async function boot(compositor = "compositor") {
+  const faults: string[] = [];
+  const host = await Host.create(compositor, await mod<CompositorModule>(compositor), load, {
+    onFault: (who) => faults.push(who),
+  });
+  const counter = await host.launch("counter", await mod<AppModule>("counter"));
+  const color = await host.launch("color", await mod<AppModule>("color"));
+  const first = host.frame([]);
+  return { host, counter, color, first, faults };
+}
+
+const surfaceOf = (host: Host, owner: OwnerId) => host.registry.ownedBy(owner)[0];
+
+/** Ray from the origin to pixel (px, py) of a surface, using the quad the compositor drew. */
+function rayTo(frame: Frame, host: Host, owner: OwnerId, px: number, py: number): Ray {
+  const s = surfaceOf(host, owner);
+  const { quad } = frame.quads.find((q) => q.surface.id === s.id)!;
+  return {
+    origin: { x: 0, y: 0, z: 0 },
+    direction: {
+      x: quad.center.x + (px / s.width - 0.5) * quad.width,
+      y: quad.center.y + (0.5 - py / s.height) * quad.height,
+      z: quad.center.z,
+    },
+  };
+}
+
+const ev = (pointerId: number, phase: SpatialEvent["phase"], targetRay?: Ray): SpatialEvent => ({
+  pointerId,
+  phase,
+  targetRay,
+});
+
+/** Font cells lit in the counter's digit color: "0" lights 12, "1" lights 8. */
+function digitCells(pixels: Uint8Array) {
+  let n = 0;
+  for (let i = 0; i < pixels.length; i += 4) {
+    if (pixels[i] === 240 && pixels[i + 1] === 240 && pixels[i + 2] === 240) n++;
+  }
+  return n / 144;
+}
+
+const pixel = (
+  pixels: Uint8Array,
+  width: number,
+  x: number,
+  y: number,
+) => [...pixels.slice((y * width + x) * 4, (y * width + x) * 4 + 4)];
+
+const PLUS = [128, 192] as const;
+const BLUE_BUTTON = [157, 212] as const;
+
+Deno.test("both apps draw and a click reaches only the app under the pointer", async () => {
+  const { host, counter, color, first } = await boot();
+  assertEquals(first.quads.length, 2);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 12);
+  const colorVersion = surfaceOf(host, color).version;
+
+  const ray = rayTo(first, host, counter, ...PLUS);
+  host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
+
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8, "counter shows 1");
+  assertEquals(surfaceOf(host, color).version, colorVersion, "color app saw nothing");
+});
+
+Deno.test("down and up in separate frames still click", async () => {
+  const { host, counter, first } = await boot();
+  const ray = rayTo(first, host, counter, ...PLUS);
+  host.frame([ev(1, "down", ray)]);
+  host.frame([ev(1, "move", ray)]);
+  host.frame([ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
+Deno.test("removal cancels capture and the later stale up is suppressed", async () => {
+  const { host, counter, first } = await boot();
+  const before = surfaceOf(host, counter).pixels;
+  const input = new InputQueue();
+  const ray = rayTo(first, host, counter, ...PLUS);
+  input.down(1, ray);
+  host.frame(input.drain());
+  assertNotEquals(surfaceOf(host, counter).pixels, before, "button shows pressed");
+  input.remove(1);
+  host.frame(input.drain());
+  input.up(1, ray);
+  host.frame(input.drain());
+  assertEquals(surfaceOf(host, counter).pixels, before, "no click, button released");
+});
+
+Deno.test("simultaneous pointers do not interfere", async () => {
+  const { host, counter, color, first } = await boot();
+  const a = rayTo(first, host, counter, ...PLUS);
+  const b = rayTo(first, host, color, ...BLUE_BUTTON);
+  host.frame([ev(1, "down", a), ev(2, "down", b)]);
+  host.frame([ev(1, "move", b), ev(2, "move", a)]); // each drags across the other's panel
+  host.frame([ev(2, "up", b), ev(1, "up", a)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+  assertEquals(pixel(surfaceOf(host, color).pixels, 256, 128, 80), [70, 120, 240, 255], "swatch turned blue");
+});
+
+Deno.test("dragging off the button before release does not click", async () => {
+  const { host, counter, color, first } = await boot();
+  host.frame([ev(1, "down", rayTo(first, host, counter, ...PLUS))]);
+  host.frame([ev(1, "up", rayTo(first, host, color, ...PLUS))]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 12);
+});
+
+Deno.test("replacement compositor changes placement with the same host", async () => {
+  const side = await boot("compositor");
+  const stacked = await boot("compositor-vertical");
+  const centers = (f: Frame) => f.quads.map((q) => q.quad.center);
+  assertNotEquals(centers(side.first), centers(stacked.first));
+  assert(stacked.first.quads.every((q) => q.quad.center.x === 0), "stacked in one column");
+
+  const { host, counter, first } = stacked;
+  const ray = rayTo(first, host, counter, ...PLUS);
+  host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
+Deno.test("a component with an unauthorized import does not instantiate", async () => {
+  const { host } = await boot();
+  const count = host.registry.all().length;
+  const rogue = await mod<AppModule>("rogue");
+  await assertRejects(() => host.launch("rogue", rogue), TypeError, "test:fixtures/steal");
+  host.frame([]);
+  assertEquals(host.registry.all().length, count);
+});
+
+Deno.test("an invalid surface update terminates only the offending app", async () => {
+  const { host, counter, faults } = await boot();
+  const liar = await host.launch("liar", await mod<AppModule>("liar"));
+  host.frame([]); // liar's init sends 3 bytes for a 16x16 surface
+  assertEquals(faults, ["liar"]);
+  const frame = host.frame([]); // termination applies here
+  assertEquals(host.registry.ownedBy(liar), []);
+  assertEquals(host.apps().map((a) => a.name).sort(), ["color", "counter"]);
+  const ray = rayTo(frame, host, counter, ...PLUS);
+  host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
+Deno.test("terminating an app releases its surfaces and they leave the frame", async () => {
+  const { host, counter, color } = await boot();
+  host.terminate(counter);
+  const frame = host.frame([]);
+  assertEquals(host.registry.ownedBy(counter), []);
+  assertEquals(frame.quads.map((q) => q.surface.owner), [color]);
+});
+
+Deno.test("registry enforces sizes, quotas and ownership", () => {
+  const r = new SurfaceRegistry();
+  const a = r.newOwner();
+  const b = r.newOwner();
+  assertThrows(() => r.create(a, 0, 10), SurfaceError);
+  assertThrows(() => r.create(a, SURFACE_LIMITS.maxDimension + 1, 10), SurfaceError);
+  assertThrows(() => r.create(a, 1.5, 10), SurfaceError);
+  const id = r.create(a, 2, 2);
+  assertThrows(() => r.update(a, id, new Uint8Array(15)), SurfaceError);
+  assertThrows(() => r.update(b, id, new Uint8Array(16)), SurfaceError);
+  assertThrows(() => r.release(b, id), SurfaceError);
+  r.update(a, id, new Uint8Array(16).fill(7));
+  assertEquals(r.get(id)!.pixels[0], 7);
+
+  for (let i = 1; i < SURFACE_LIMITS.maxSurfacesPerOwner; i++) r.create(a, 1, 1);
+  assertThrows(() => r.create(a, 1, 1), SurfaceError, "for this component");
+  while (r.all().length < SURFACE_LIMITS.maxSurfaces) r.create(r.newOwner(), 1, 1);
+  assertThrows(() => r.create(r.newOwner(), 1, 1), SurfaceError, "too many surfaces");
+  r.releaseOwner(a);
+  assert(r.create(b, 1, 1) > id, "IDs are not reused");
+});
+
+Deno.test("one instance's window handle is useless to another instance", () => {
+  const r = new SurfaceRegistry();
+  const A = bindSurfaces(r, r.newOwner()).Window;
+  const B = bindSurfaces(r, r.newOwner()).Window;
+  const a = new A(2, 2);
+  assertThrows(() => B.prototype.update.call(a, new Uint8Array(16)), TypeError);
+  assertThrows(() => B.prototype[Symbol.dispose].call(a), TypeError);
+  assertEquals(r.all().length, 1);
+});
+
+Deno.test("compositor output is validated before use", () => {
+  const r = new SurfaceRegistry();
+  const id = r.create(r.newOwner(), 4, 4);
+  const v3 = (x = 0) => ({ x, y: 0, z: -2 });
+  const quad = { surfaceId: id, center: v3(), width: 1, height: 1 };
+  const delivery = { surfaceId: id, event: { pointerId: 1, phase: "down" as const, x: 1, y: 1 } };
+  const ok: FrameResult = { quads: [quad], deliveries: [delivery], cursors: [] };
+  const input = [ev(1, "down")];
+  validateFrame(ok, r, input);
+
+  const bad: [string, FrameResult, SpatialEvent[]?][] = [
+    ["unknown surface", { ...ok, quads: [{ ...quad, surfaceId: 99 }] }],
+    ["duplicate quad", { ...ok, quads: [quad, quad] }],
+    ["NaN center", { ...ok, quads: [{ ...quad, center: v3(NaN) }] }],
+    ["zero width", { ...ok, quads: [{ ...quad, width: 0 }] }],
+    ["huge quad", { ...ok, quads: [{ ...quad, height: 1e6 }] }],
+    ["delivery to unknown surface", { ...ok, deliveries: [{ ...delivery, surfaceId: 99 }] }],
+    ["delivery for absent pointer", {
+      ...ok,
+      deliveries: [{ ...delivery, event: { ...delivery.event, pointerId: 5 } }],
+    }],
+    ["too many deliveries", { ...ok, deliveries: [delivery, delivery, delivery] }],
+    ["Infinite coordinates", { ...ok, deliveries: [{ ...delivery, event: { ...delivery.event, x: Infinity } }] }],
+    ["unknown focus", { ...ok, focus: 99 }],
+    ["NaN cursor", {
+      ...ok,
+      cursors: [{ pointerId: 1, ray: { origin: v3(), direction: v3(NaN) }, end: v3(), hit: false }],
+    }],
+  ];
+  for (const [what, result, events] of bad) {
+    assertThrows(() => validateFrame(result, r, events ?? input), FrameError, undefined, what);
+  }
+});
+
+Deno.test("input queue keeps edge order, then pose samples, and drops stale ups", () => {
+  const q = new InputQueue();
+  const ray: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } };
+  q.sample(1, ray);
+  q.down(1, ray);
+  q.up(1, ray);
+  q.down(2, ray);
+  q.up(3, ray); // never went down
+  const phases = (es: SpatialEvent[]) => es.map((e) => `${e.pointerId}:${e.phase}`);
+  assertEquals(phases(q.drain()), ["1:down", "1:up", "2:down", "1:move"]);
+  q.remove(2);
+  q.up(2, ray);
+  assertEquals(phases(q.drain()), ["2:cancel"]);
+  assertEquals(q.drain(), []);
+});

@@ -1,0 +1,11 @@
+package test:fixtures;
+
+interface steal {
+    secrets: func() -> u32;
+}
+
+world rogue {
+    import steal;
+    import spatial:system/surfaces@0.1.0;
+    export spatial:system/application@0.1.0;
+}

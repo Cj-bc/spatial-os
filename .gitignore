@@ -9,3 +9,12 @@
 # https://docs.deno.com/runtime/reference/cli/coverage/
 coverage/
 *.lcov
+
+# Rust
+target/
+
+# Generated
+build/
+dist/
+web/gen/
+tests/gen/

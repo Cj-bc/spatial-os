@@ -1,0 +1,79 @@
+package spatial:system@0.1.0;
+
+interface types {
+    record vec3 { x: f32, y: f32, z: f32 }
+    record ray { origin: vec3, direction: vec3 }
+    enum pointer-phase { move, down, up, cancel }
+
+    /// Surface-local event. x and y are pixels from the surface's top-left corner.
+    record pointer-event {
+        pointer-id: u32,
+        phase: pointer-phase,
+        x: f32,
+        y: f32,
+    }
+
+    /// Reference-space input from the hardware backend, in arrival order.
+    record spatial-event {
+        pointer-id: u32,
+        phase: pointer-phase,
+        target-ray: option<ray>,
+    }
+
+    record surface-info { id: u32, width: u32, height: u32 }
+
+    /// Axis-aligned panel in reference space, facing +Z.
+    record quad {
+        surface-id: u32,
+        center: vec3,
+        width: f32,
+        height: f32,
+    }
+}
+
+interface surfaces {
+    resource window {
+        constructor(width: u32, height: u32);
+        /// Replaces the surface contents. Must be exactly width * height * 4 bytes.
+        update: func(rgba: list<u8>);
+    }
+}
+
+interface application {
+    use types.{pointer-event};
+    init: func();
+    on-pointer: func(event: pointer-event);
+}
+
+interface compositor {
+    use types.{surface-info, spatial-event, pointer-event, quad, ray, vec3};
+
+    record delivery { surface-id: u32, event: pointer-event }
+
+    /// What the backend draws for one pointer: its ray and where it ends.
+    record cursor {
+        pointer-id: u32,
+        ray: ray,
+        end: vec3,
+        hit: bool,
+    }
+
+    record frame-result {
+        /// Back to front.
+        quads: list<quad>,
+        deliveries: list<delivery>,
+        cursors: list<cursor>,
+        focus: option<u32>,
+    }
+
+    frame: func(surfaces: list<surface-info>, events: list<spatial-event>) -> frame-result;
+}
+
+world app {
+    import surfaces;
+    export application;
+}
+
+world compositor-component {
+    export compositor;
+}

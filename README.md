@@ -1,2 +1,121 @@
 # spatial-os
 experimental spatial os using wasm for portability and security. project name is not decided yet.
+
+## Development environment
+
+The toolchain runs inside a container so that build tools and npm code never run on the host. On Windows the runtime is `wslc`. On Linux use whichever of `podman` or `docker` you have. The commands below take the same arguments in all three.
+
+| Tool | Version | Pinned in |
+| --- | --- | --- |
+| Rust | 1.100.1 | `Containerfile`, `rust-toolchain.toml` |
+| wasm-tools | 1.264.0 | `Containerfile` |
+| wit-bindgen (crate) | 0.64.0 | component `Cargo.toml` files |
+| Deno | 2.9.8 | `Containerfile` |
+| @bytecodealliance/jco-transpile | 0.25.0 | `Containerfile` (`$JCO_TRANSPILE`) |
+
+Components target `wasm32-unknown-unknown` and are wrapped with `wasm-tools component new`. That keeps WASI imports out of them, which the host relies on to reject unexpected imports.
+
+The image carries jco's transpile library, not the full `jco` CLI. The CLI also pulls in componentize-js, TypeScript and other tools this project does not use, about 300 MB more.
+
+Build the image. The build runs `container/check.sh`, which compiles a one-function component, checks that it has no imports, transpiles it, and calls it from Deno. A successful build means the toolchain works.
+
+```sh
+wslc build -t spatial-os-dev -f Containerfile container
+```
+
+Open a shell with the repository mounted at `/work`. The named volumes hold the cargo and Deno caches between runs, and the image itself ships with both caches empty. In PowerShell, write `${PWD}` for the current directory.
+
+```sh
+wslc run --rm -it \
+  -v "$PWD:/work" \
+  -v spatial-os-cargo:/usr/local/cargo/registry \
+  -v spatial-os-deno:/home/dev/.cache/deno \
+  spatial-os-dev
+```
+
+Add `--network none` once dependencies are cached to build fully offline. Rerun the toolchain check with `spatial-os-check`. `scripts/build.ts` shows how to call the transpiler from Deno.
+
+On Linux with rootless Podman, add `--userns=keep-id` so files written to `/work` belong to your user.
+
+## Build, test and run
+
+Run these inside the dev container from `/work`.
+
+```sh
+deno task build   # components, import allowlist, jco transpile, bundle into dist/
+cargo test --workspace
+deno task test    # host + real components with synthetic input
+deno task check   # type-check
+deno task serve   # serve dist/ on port 8443
+```
+
+The first build needs network access to fetch crates, JSR packages and esbuild. Later builds work with `--network none`. The page loads nothing from outside `dist/`.
+
+To view the desktop mock, publish the port with `-p 8443:8443` on the `run` command and open `http://localhost:8443/`. Add `?compositor=vertical` to load the replacement compositor. The host code is the same either way.
+
+`tests/browser/click.ts` checks the page in a real browser from the host machine. Start a Chromium-family browser with `--remote-debugging-port=9333` on `http://localhost:8443/`, then run `deno run --no-config --allow-net=127.0.0.1:9333 --allow-write=. tests/browser/click.ts out.png`. It clicks with real mouse events and fails unless the counter reads 2 and the swatch is blue.
+
+### Quest 3
+
+WebXR needs a secure context. Two ways to get one:
+
+- **USB, no certificate.** Connect the headset with developer mode on, run `adb reverse tcp:8443 tcp:8443`, and open `http://localhost:8443/` in the Quest Browser. Browsers treat `localhost` as secure.
+- **Wi-Fi, with TLS.** Put a certificate and key in the repo (for example from `mkcert`, with the CA installed on the headset, or a self-signed pair you click through), then serve with `-e TLS_CERT=/work/certs/cert.pem -e TLS_KEY=/work/certs/key.pem -p 8443:8443` and open `https://<pc-ip>:8443/`. Windows Firewall may need to allow the port.
+
+Press **Enter VR**. Point with a controller or a pinching hand and select to press buttons.
+
+## Architecture
+
+```
+XR session / mouse
+   │ rays, ordered down/up/cancel
+   ▼
+host/hardware ──events──▶ host/runtime ──frame(surfaces, events)──▶ compositor.wasm
+   ▲                          │  ◀── quads, deliveries, cursors, focus ──┘
+   │ validated frame          │ validate, then deliver on-pointer to the owner
+   │                          ▼
+   └── WebGL2 ◀── host/surfaces registry ◀── window.update(rgba) ── counter.wasm, color.wasm
+```
+
+- **`wit/system.wit`** is the contract. Apps get the `app` world: they import `surfaces` and export `application`. The compositor gets `compositor-component`: it imports nothing and exports `frame`.
+- **Compositor** (`components/compositor`) owns placement, hit testing, pointer capture, focus and draw order. Each frame it receives a surface snapshot and ordered input, and returns quads, per-surface deliveries, cursors and focus. Nothing calls back into it during a frame, so there is no reentrancy.
+- **Apps** (`components/apps/*`) draw their own 256×256 RGBA pixels with a shared bitmap-font helper (`components/gfx`). A click is a down and an up inside the same button. A cancel resets it.
+- **Host runtime** (`host/runtime/host.ts`) instantiates each component with an import object built for that instance. It calls the compositor once per frame, rejects bad output, delivers events to the owning app, and applies launches and terminations at the start of the next frame.
+- **Surface registry** (`host/surfaces/registry.ts`) assigns surface IDs that are never reused and keeps them away from apps. It checks dimensions, exact byte counts and quotas, and ties every surface to its owner.
+- **Hardware backend** (`host/hardware`) turns XR input sources or the mouse into rays and ordered edges, and draws the validated frame in WebGL2. It makes no placement or hit decisions. XR renders both eyes from the same compositor output.
+
+Input semantics. `selectstart` and `selectend` become down and up, carrying the ray from the event's own frame. `select` is ignored. Edges keep their arrival order and come before the frame's pose samples, so a press and release between frames survive. Removing a source, losing tracking, hiding the session or ending it sends a cancel. An up with no matching down afterwards is dropped. Pointer IDs come from the `XRInputSource` object and stay stable for the session. Rays use `targetRaySpace` pointing along local -Z, never the grip or hand joints.
+
+### Future adapter boundary
+
+An unkernel or Wayland adapter would sit beside the hardware backend. It would register client buffers in the same `SurfaceRegistry` under an owner of its own and route deliveries to its clients instead of to an `application` export. The compositor sees only `surface-info` records, so its policy does not change. The open questions are buffer sharing without copies and how a native client's lifecycle maps onto host launch and terminate.
+
+## Threat model and limitations
+
+This PoC supports only components built locally from this repo, plus the trusted JS glue jco generates.
+
+What is enforced:
+
+- **Imports.** Each world has an allowlist. The build fails on any other import and checks that a fixture with an extra import is caught. At runtime each instance gets only its own bindings, so a component importing anything else fails to instantiate. No WASI is provided.
+- **Surfaces.** Sizes must be 1–1024 per side, with at most 4 surfaces per component and 16 in total. An update must be exactly width × height × 4 bytes. A handle works only in the instance that created it, enforced by per-instance classes and a second ownership check in the registry.
+- **Compositor output.** The host checks every surface ID, requires finite coordinates and sizes, rejects duplicate quads, and caps counts per frame. It delivers only for pointers present in that frame's input. A bad frame is dropped and nothing from it is applied.
+- **Faults.** An app that traps or makes a rejected host call is terminated and its surfaces are released. Other components keep running.
+
+What is not claimed:
+
+- **This is not isolation from hostile code.** WIT is an interface, not a security boundary. Every component runs on the page's main thread, so a component that loops forever hangs the page. There are no memory limits or execution budgets. The jco glue and the browser are trusted.
+- **The compositor is privileged.** It sees all surfaces and all input. It is not a general app.
+- **Next steps.** Worker isolation, execution budgets, memory limits, a permissions UI, window dragging, panel orientation and zero-copy textures are all left for later.
+
+## Verification status
+
+Measured on the dev machine (Windows 11, `wslc`, headless Edge with SwiftShader WebGL2):
+
+| Check | Result |
+| --- | --- |
+| `cargo test --workspace`: hit testing, nearest hit, pixel mapping, capture outside bounds, cancellation, independent pointers, event order, click rules | pass (16) |
+| `deno task test`: real components through the host with synthetic input. Covers routing, clicks within and across frames, removal cancel, stale-up suppression, simultaneous pointers, replacement compositor, rogue import, invalid update, teardown, quotas, cross-instance handles, frame validation | pass (13) |
+| Build rejects the `rogue` fixture's unauthorized import | pass |
+| Browser: all three components instantiate and render, and both compositors render with the same host | pass (screenshots) |
+| Browser: real mouse clicks reach only the target app (`tests/browser/click.ts`) | pass |
+| Quest 3 controllers and hand pinch | **not tested yet**, no headset was available. The XR path has run only in code review, never on a device. |
