@@ -10,7 +10,8 @@
     "test": "deno test --allow-read tests/",
     "check": "deno check web/main.ts tests/host.test.ts tests/math.test.ts scripts/build.ts scripts/serve.ts",
     "serve": "deno run --allow-read --allow-net --allow-env scripts/serve.ts",
-    "deploy": "deno run --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys wrangler deploy"
+    "deploy": "deno run --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys wrangler deploy",
+    "preview": "deno run --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys wrangler versions upload"
   },
   "fmt": {
     "lineWidth": 120

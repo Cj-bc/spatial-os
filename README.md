@@ -60,7 +60,21 @@ To view the desktop mock, publish the port with `-p 8443:8443` on the `run` comm
 
 ### Deploy to Cloudflare Workers
 
-`dist/` is a static site, so it deploys as Workers Static Assets. `wrangler.jsonc` names the Worker `spatial-os` and points at `dist/`; there is no Worker script. The sourcemap `dist/main.js.map` is published with the rest.
+`dist/` is a static site, so it deploys as Workers Static Assets. `wrangler.jsonc` names the Worker `spatial-os` and points at `dist/`; there is no Worker script. The sourcemap `dist/main.js.map` is published with the rest. `workers_dev` and `preview_urls` are set to `true` in `wrangler.jsonc` so that the `workers.dev` URL and preview URLs stay on.
+
+#### CI
+
+`.github/workflows/ci.yml` builds the dev image and runs `cargo test --workspace`, `deno task check`, `deno task test` and `deno task build` inside it, so the toolchain stays out of the runner. The image layers and the cargo and Deno caches are cached between runs.
+
+- A push to `main` runs `deno task deploy`, which deploys to production.
+- A pull request from this repository runs `deno task preview`, which uploads a Worker version without deploying it, under the alias `pr-<number>`. The workflow posts the alias URL as a comment on the pull request and updates that comment on later pushes. The URL is the same for the life of the pull request.
+- A pull request from a fork, or from Dependabot, is built and tested but gets no preview, because GitHub does not give those runs the secrets.
+
+Set these repository secrets: `CLOUDFLARE_API_TOKEN`, with the "Workers Scripts: Edit" permission, and `CLOUDFLARE_ACCOUNT_ID`. The Worker must exist before the first preview, because `wrangler versions upload` refuses to create it and tells you to run `deploy` first. Merging to `main` once, or running `deno task deploy` by hand, does that.
+
+The CI deploy and the manual one below do the same thing. Use the manual one when CI is unavailable.
+
+#### Manual deploy
 
 Build first, then deploy from the dev container. Pass the credentials as environment variables, since `wrangler login` needs an OAuth callback that does not reach the container. Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the host shell and name them without values so they are copied through. The token needs the "Workers Scripts: Edit" permission. Do not write it to a file in the repository.
 
@@ -153,4 +167,4 @@ Measured on the dev machine (Windows 11, `wslc`, headless Edge with SwiftShader 
 | Quest 3, snapping to Space Setup walls | **not tested yet.** The conversion from `XRPlane` assumes the plane space's +Y is its normal and its polygon lies in x-z, as the WebXR plane detection spec says; only unit tests cover it. |
 | Quest 3 details | **not recorded**: which input was tried (controller, hand pinch or both), USB or Wi-Fi, frame rate, and ray alignment. Fill these in the next time the headset is on. |
 
-The automated checks above run without a headset. The Quest 3 result is a manual check, and nothing in CI covers the XR path.
+The automated checks above run without a headset. CI runs the Rust and Deno tests and the build on every push and pull request, but not the browser check in `tests/browser/click.ts`. The Quest 3 result is a manual check, and nothing covers the XR path automatically. The workflow itself has not been run on GitHub yet.
