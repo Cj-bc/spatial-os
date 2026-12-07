@@ -12,7 +12,6 @@ import { Renderer } from "../host/hardware/renderer.ts";
 import { runXR, xrSupported } from "../host/hardware/xr.ts";
 import { type AppModule, type CompositorModule, Host } from "../host/runtime/host.ts";
 import { cachedCoreLoader } from "./cores.ts";
-import cores from "./gen/cores.json" with { type: "json" };
 import { startLauncher } from "./launcher.ts";
 
 const COMPOSITORS: Record<string, CompositorModule> = {
@@ -54,9 +53,6 @@ const renderer = new Renderer(gl);
 const input = new InputQueue();
 let stopDesktop = startDesktop(canvas, host, renderer, input);
 log("ready");
-// Compile what has not been used yet, such as the other compositor, while nothing is
-// waiting on it, so its first launch is as quick as later ones.
-loadCore.preload(cores);
 
 const enter = document.getElementById("enter-vr") as HTMLButtonElement;
 if (await xrSupported()) {

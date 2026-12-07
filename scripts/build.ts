@@ -59,17 +59,6 @@ export async function transpileComponent(spec: Spec, component: string, genDir: 
   return unexpectedImports(spec.world, imports);
 }
 
-/** Lists each component's core modules in web/gen/cores.json, so the page can load them ahead of use. */
-async function writeCoreList() {
-  const cores: Record<string, string[]> = {};
-  for (const { name } of COMPONENTS) {
-    cores[name] = [];
-    for await (const f of Deno.readDir(`web/gen/${name}`)) if (f.name.endsWith(".wasm")) cores[name].push(f.name);
-    cores[name].sort();
-  }
-  await Deno.writeTextFile("web/gen/cores.json", JSON.stringify(cores, null, 2) + "\n");
-}
-
 /** Writes the page to dist/: bundled host code, index.html, and every component's core modules. */
 async function bundle() {
   await Deno.remove("dist", { recursive: true }).catch(() => {});
@@ -103,7 +92,6 @@ if (import.meta.main) {
     const bad = await transpileComponent(spec, await buildComponent(spec, componentsDir), "tests/gen");
     if (bad.length > 0 !== spec.rejected) throw new Error(`allowlist verdict for ${spec.name} was wrong: [${bad}]`);
   }
-  await writeCoreList();
   await bundle();
   console.log("built", COMPONENTS.map((c) => c.name).join(", "));
 }
