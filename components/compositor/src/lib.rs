@@ -246,12 +246,54 @@ fn clamp_reach(c: Vec3) -> Vec3 {
     }
 }
 
+const PANEL_WIDTH: f32 = 0.8;
+const GAP: f32 = 0.2;
+/// Distance between neighbouring slots of the initial layout.
+const PITCH: f32 = PANEL_WIDTH + GAP;
+
+/// Direction in which `layout` lines panels up: across in the default build, down in the
+/// `vertical` one. The second axis is the one to move to when that line is full.
+fn layout_axes() -> (Vec3, Vec3) {
+    if cfg!(feature = "vertical") {
+        (v3(0.0, -1.0, 0.0), v3(1.0, 0.0, 0.0))
+    } else {
+        (v3(1.0, 0.0, 0.0), v3(0.0, 1.0, 0.0))
+    }
+}
+
+/// Where a panel that appears now goes: its layout slot, unless another panel is already
+/// there. The other panels have kept their own positions, so the slots `layout` gives for
+/// the new count can fall on top of them. Then it takes the nearest free spot on a grid
+/// a pitch apart, first along the layout's line, alternating sides, then on the rows
+/// beside it.
+fn free_spot(slot: Vec3, taken: &[Vec3]) -> Vec3 {
+    // Enough steps to get past every panel the host can hold, on either side.
+    const REACH: i32 = 8;
+    let clear = |c: Vec3| taken.iter().all(|t| len(sub(c, *t)) >= PITCH * 0.9);
+    let (along, across) = layout_axes();
+    let steps = || (0..=2 * REACH).map(|k| if k % 2 == 1 { k / 2 + 1 } else { -k / 2 });
+    let mut grid: Vec<(i32, i32)> = steps().flat_map(|j| steps().map(move |i| (i, j))).collect();
+    // Stable, so equal distances keep the line-first, alternating order.
+    grid.sort_by_key(|&(i, j)| i * i + j * j);
+    grid.into_iter()
+        .map(|(i, j)| {
+            add(
+                slot,
+                add(
+                    scale(along, i as f32 * PITCH),
+                    scale(across, j as f32 * PITCH),
+                ),
+            )
+        })
+        .map(clamp_reach)
+        .find(|&c| clear(c))
+        .unwrap_or(slot)
+}
+
 /// Initial placement policy. The default build puts panels side by side; the `vertical`
 /// build is the replacement compositor that stacks them. A panel that has been dragged
 /// keeps its own position; see `State::placements`.
 fn layout(surfaces: &[SurfaceInfo]) -> Vec<Quad> {
-    const PANEL_WIDTH: f32 = 0.8;
-    const GAP: f32 = 0.2;
     let n = surfaces.len() as f32;
     surfaces
         .iter()
@@ -504,13 +546,17 @@ impl State {
             .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
         self.stuck
             .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
+        for slot in &slots {
+            if !self.placements.contains_key(&slot.surface_id) {
+                let taken: Vec<Vec3> = self.placements.values().copied().collect();
+                self.placements
+                    .insert(slot.surface_id, free_spot(slot.center, &taken));
+            }
+        }
         slots
             .into_iter()
             .map(|slot| {
-                let center = *self
-                    .placements
-                    .entry(slot.surface_id)
-                    .or_insert(slot.center);
+                let center = self.placements[&slot.surface_id];
                 Quad {
                     center,
                     orientation: quat_from(self.facing(slot.surface_id, center)),
@@ -1728,6 +1774,78 @@ mod tests {
         assert_eq!(r.focus, None);
         assert_eq!(r.quads.len(), 1);
         assert_eq!(st.placements.len(), 1);
+    }
+
+    fn square(id: u32) -> SurfaceInfo {
+        SurfaceInfo {
+            id,
+            width: 256,
+            height: 256,
+        }
+    }
+
+    /// No two panels are closer than the layout's pitch allows.
+    fn apart(r: &FrameResult) -> bool {
+        r.quads.iter().enumerate().all(|(i, a)| {
+            r.quads[i + 1..]
+                .iter()
+                .all(|b| len(sub(a.center, b.center)) >= PITCH * 0.9)
+        })
+    }
+
+    #[test]
+    fn panels_that_appear_together_take_the_layout_slots() {
+        let mut st = State::default();
+        let r = st.frame(surfaces(), vec![]);
+        for q in layout(&surfaces()) {
+            assert!(near(center_of(&r, q.surface_id), q.center));
+        }
+    }
+
+    #[test]
+    fn a_panel_added_later_does_not_land_on_an_existing_one() {
+        let mut st = State::default();
+        let r0 = st.frame(surfaces(), vec![]);
+        let r = st.frame(vec![square(1), square(2), square(3)], vec![]);
+        assert!(apart(&r));
+        assert!(near(center_of(&r, 1), center_of(&r0, 1)), "old panels stay");
+        assert!(near(center_of(&r, 2), center_of(&r0, 2)), "old panels stay");
+    }
+
+    #[test]
+    fn a_panel_added_after_one_closed_does_not_land_on_the_survivor() {
+        let mut st = State::default();
+        st.frame(surfaces(), vec![]);
+        st.frame(vec![square(2)], vec![]);
+        let r = st.frame(vec![square(2), square(3)], vec![]);
+        assert!(apart(&r));
+    }
+
+    #[test]
+    fn as_many_panels_as_the_host_allows_added_one_by_one_stay_apart_and_in_reach() {
+        let mut st = State::default();
+        let mut all = vec![];
+        let mut r = st.frame(vec![], vec![]);
+        for id in 1..=16 {
+            all.push(square(id));
+            r = st.frame(all.clone(), vec![]);
+        }
+        assert_eq!(r.quads.len(), 16);
+        assert!(apart(&r));
+        assert!(r.quads.iter().all(|q| len(q.center) <= MAX_DISTANCE + 1e-4));
+    }
+
+    #[test]
+    fn free_spot_tries_the_layout_line_alternating_sides_then_the_next_row() {
+        let slot = v3(0.0, 0.0, -2.0);
+        assert!(near(free_spot(slot, &[]), slot));
+        let (along, across) = layout_axes();
+        let right = add(slot, scale(along, PITCH));
+        let left = sub(slot, scale(along, PITCH));
+        assert!(near(free_spot(slot, &[slot]), right));
+        assert!(near(free_spot(slot, &[slot, right]), left));
+        let above = add(slot, scale(across, PITCH));
+        assert!(near(free_spot(slot, &[slot, right, left]), above));
     }
 
     #[test]
