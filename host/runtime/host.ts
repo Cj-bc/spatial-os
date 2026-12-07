@@ -8,6 +8,8 @@ export const FRAME_LIMITS = {
   maxEventsPerFrame: 256,
   maxPointers: 32,
   maxQuadExtent: 100,
+  /** A four-strip frame around every surface the registry can hold. */
+  maxDecorations: 4 * SURFACE_LIMITS.maxSurfaces,
 } as const;
 
 export type CoreLoader = (component: string, path: string) => Promise<WebAssembly.Module>;
@@ -61,7 +63,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
   if (result.quads.length > SURFACE_LIMITS.maxSurfaces) throw new FrameError("too many quads");
   if (result.deliveries.length > 2 * events.length) throw new FrameError("too many deliveries");
   if (result.cursors.length > FRAME_LIMITS.maxPointers) throw new FrameError("too many cursors");
-  if (result.decorations.length > SURFACE_LIMITS.maxSurfaces) throw new FrameError("too many decorations");
+  if (result.decorations.length > FRAME_LIMITS.maxDecorations) throw new FrameError("too many decorations");
 
   const seen = new Set<number>();
   const quads = result.quads.map((quad) => {

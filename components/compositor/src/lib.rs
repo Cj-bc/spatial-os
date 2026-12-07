@@ -114,9 +114,8 @@ fn quat_from(b: Basis) -> Quat {
 /// Length of a ray drawn when it hits nothing.
 const MISS_LENGTH: f32 = 3.0;
 
-/// The drag handle is a bar just above each panel, as wide as the panel.
-const HANDLE_HEIGHT: f32 = 0.07;
-const HANDLE_GAP: f32 = 0.01;
+/// Each panel is surrounded by a frame this wide, which is what a drag grabs.
+const FRAME_WIDTH: f32 = 0.04;
 
 /// Dragging keeps a panel between these distances from the reference origin: not so far
 /// that a stray ray throws it out of reach, not so near that it ends up on the viewer.
@@ -292,15 +291,37 @@ fn intersect(quad: &Quad, surface: &SurfaceInfo, ray: &Ray, bounded: bool) -> Op
     })
 }
 
-/// Center, width and height of the drag handle belonging to a panel. It shares the
-/// panel's orientation and sits above it along the panel's own up axis.
-fn handle_rect(quad: &Quad) -> (Vec3, f32, f32) {
-    let up = basis_of(&quad.orientation).up;
-    let lift = quad.height / 2.0 + HANDLE_GAP + HANDLE_HEIGHT / 2.0;
-    (add(quad.center, scale(up, lift)), quad.width, HANDLE_HEIGHT)
+/// Center, width and height of the four strips of a panel's frame: top, bottom, left and
+/// right. They share the panel's orientation and plane. Top and bottom run the full outer
+/// width, corners included; left and right fill the height between them.
+fn frame_strips(quad: &Quad) -> [(Vec3, f32, f32); 4] {
+    let b = basis_of(&quad.orientation);
+    let (w, h, f) = (quad.width, quad.height, FRAME_WIDTH);
+    let at = |dx: f32, dy: f32| add(quad.center, add(scale(b.right, dx), scale(b.up, dy)));
+    let (x, y) = ((w + f) / 2.0, (h + f) / 2.0);
+    [
+        (at(0.0, y), w + 2.0 * f, f),
+        (at(0.0, -y), w + 2.0 * f, f),
+        (at(-x, 0.0), f, h),
+        (at(x, 0.0), f, h),
+    ]
 }
 
-/// What a ray points at first: a panel's content or its drag handle.
+/// Where a ray lands on a panel's frame: inside the frame's outer edge, outside the content.
+fn frame_hit(quad: &Quad, ray: &Ray) -> Option<PlaneHit> {
+    let (ow, oh) = (
+        quad.width + 2.0 * FRAME_WIDTH,
+        quad.height + 2.0 * FRAME_WIDTH,
+    );
+    let h = plane_hit(quad.center, &quad.orientation, ow, oh, ray).filter(inside)?;
+    // Back to the content's own 0..1 coordinates, to tell the ring from the content.
+    let u = (h.u * ow - FRAME_WIDTH) / quad.width;
+    let v = (h.v * oh - FRAME_WIDTH) / quad.height;
+    let on_content = (0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v);
+    (!on_content).then_some(h)
+}
+
+/// What a ray points at first: a panel's content or its frame, which is the drag handle.
 enum Target {
     Content(Hit),
     Handle {
@@ -326,8 +347,7 @@ fn nearest_target(quads: &[Quad], surfaces: &[SurfaceInfo], ray: &Ray) -> Option
         .filter_map(|(q, s)| intersect(q, s, ray, true))
         .map(Target::Content);
     let handles = quads.iter().filter_map(|q| {
-        let (c, w, h) = handle_rect(q);
-        let hit = plane_hit(c, &q.orientation, w, h, ray).filter(inside)?;
+        let hit = frame_hit(q, ray)?;
         Some(Target::Handle {
             surface_id: q.surface_id,
             t: hit.t,
@@ -621,20 +641,19 @@ impl State {
             .collect();
         let decorations = quads
             .iter()
-            .map(|q| {
-                let (center, width, height) = handle_rect(q);
-                let held = dragged.contains(&q.surface_id);
-                Decoration {
+            .flat_map(|q| {
+                let kind = if dragged.contains(&q.surface_id) {
+                    DecorationKind::HandleActive
+                } else {
+                    DecorationKind::Handle
+                };
+                frame_strips(q).map(|(center, width, height)| Decoration {
                     center,
                     orientation: q.orientation,
                     width,
                     height,
-                    kind: if held {
-                        DecorationKind::HandleActive
-                    } else {
-                        DecorationKind::Handle
-                    },
-                }
+                    kind,
+                })
             })
             .collect();
 
@@ -875,26 +894,27 @@ mod tests {
     }
 
     #[test]
-    fn the_handle_sits_above_a_tilted_panel_along_its_own_up_axis() {
+    fn the_top_of_the_frame_sits_above_a_tilted_panel_along_its_own_up_axis() {
         let (q, _, _) = turned_panel();
         let b = basis_of(&q.orientation);
         let (c, w, h) = handle_rect(&q);
         let rel = sub(c, q.center);
-        let lift = q.height / 2.0 + HANDLE_GAP + HANDLE_HEIGHT / 2.0;
+        let lift = q.height / 2.0 + FRAME_WIDTH / 2.0;
         assert!((dot(rel, b.up) - lift).abs() < 1e-4, "lift along up");
         assert!(dot(rel, b.right).abs() < 1e-4, "no sideways drift");
         assert!(dot(rel, b.normal).abs() < 1e-4, "same plane as the panel");
-        assert_eq!((w, h), (q.width, HANDLE_HEIGHT));
+        assert!((w - (q.width + 2.0 * FRAME_WIDTH)).abs() < 1e-6 && h == FRAME_WIDTH);
     }
 
     #[test]
-    fn each_handle_is_drawn_with_its_panels_orientation() {
+    fn each_frame_is_drawn_with_its_panels_orientation() {
         let (_, _, mut st) = turned_panel();
         let r = st.frame(surfaces(), vec![]);
-        assert_eq!(r.decorations.len(), r.quads.len());
-        for (d, q) in r.decorations.iter().zip(&r.quads) {
-            let (a, b) = (basis_of(&d.orientation), basis_of(&q.orientation));
-            assert!(near(a.right, b.right) && near(a.up, b.up) && near(a.normal, b.normal));
+        for (strips, q) in r.decorations.chunks(4).zip(&r.quads) {
+            for d in strips {
+                let (a, b) = (basis_of(&d.orientation), basis_of(&q.orientation));
+                assert!(near(a.right, b.right) && near(a.up, b.up) && near(a.normal, b.normal));
+            }
         }
     }
 
@@ -1064,19 +1084,90 @@ mod tests {
         }
     }
 
+    /// The top strip of a panel's frame, which the drag tests grab.
+    fn handle_rect(q: &Quad) -> (Vec3, f32, f32) {
+        frame_strips(q)[0]
+    }
+
     #[test]
-    fn handle_sits_above_its_panel_and_is_not_content() {
+    fn the_frame_is_four_strips_that_surround_the_panel_without_covering_it() {
         let r = State::default().frame(surfaces(), vec![]);
-        for q in &r.quads {
-            let d = r
-                .decorations
-                .iter()
-                .find(|d| (d.center.x - q.center.x).abs() < 1e-6)
-                .unwrap();
-            assert!(d.center.y - d.height / 2.0 >= q.center.y + q.height / 2.0);
-            assert_eq!(d.width, q.width);
+        assert_eq!(r.decorations.len(), 4 * r.quads.len());
+        for (q, strips) in r.quads.iter().zip(r.decorations.chunks(4)) {
+            let b = basis_of(&q.orientation);
+            let mut area = 0.0;
+            for d in strips {
+                let rel = sub(d.center, q.center);
+                let (x, y) = (dot(rel, b.right), dot(rel, b.up));
+                assert!(dot(rel, b.normal).abs() < 1e-5, "in the panel's plane");
+                let (hw, hh) = (d.width / 2.0, d.height / 2.0);
+                // Inside the outer edge of the frame...
+                assert!(x.abs() + hw <= q.width / 2.0 + FRAME_WIDTH + 1e-5);
+                assert!(y.abs() + hh <= q.height / 2.0 + FRAME_WIDTH + 1e-5);
+                // ...and clear of the content on at least one axis.
+                assert!(
+                    x.abs() - hw >= q.width / 2.0 - 1e-5 || y.abs() - hh >= q.height / 2.0 - 1e-5,
+                    "a strip does not cover the content"
+                );
+                area += d.width * d.height;
+            }
+            let ring =
+                (q.width + 2.0 * FRAME_WIDTH) * (q.height + 2.0 * FRAME_WIDTH) - q.width * q.height;
+            assert!(
+                (area - ring).abs() < 1e-5,
+                "the strips fill the ring without overlap"
+            );
         }
-        assert_eq!(r.decorations.len(), 2);
+    }
+
+    #[test]
+    fn pressing_any_side_or_corner_of_the_frame_drags_without_telling_the_app() {
+        let q = layout(&surfaces())[0].clone();
+        let (x, y) = (
+            q.width / 2.0 + FRAME_WIDTH / 2.0,
+            q.height / 2.0 + FRAME_WIDTH / 2.0,
+        );
+        for (dx, dy) in [(0.0, y), (0.0, -y), (-x, 0.0), (x, 0.0), (x, y), (-x, -y)] {
+            let mut st = State::default();
+            let r = st.frame(
+                surfaces(),
+                vec![ev(1, PointerPhase::Down, Some(aim_at(&q, dx, dy)))],
+            );
+            assert!(
+                r.deliveries.is_empty(),
+                "at ({dx}, {dy}) the app is told nothing"
+            );
+            assert_eq!(r.focus, Some(1));
+            assert!(
+                r.decorations
+                    .iter()
+                    .any(|d| matches!(d.kind, DecorationKind::HandleActive)),
+                "at ({dx}, {dy}) a drag starts"
+            );
+        }
+    }
+
+    #[test]
+    fn just_inside_the_frame_is_content_and_just_outside_it_is_nothing() {
+        let q = layout(&surfaces())[0].clone();
+        let mut st = State::default();
+        let r = st.frame(
+            surfaces(),
+            vec![ev(
+                1,
+                PointerPhase::Down,
+                Some(aim_at(&q, -q.width / 2.0 + 0.005, 0.0)),
+            )],
+        );
+        assert_eq!(summary(&r), vec![(1, 1, PointerPhase::Down)]);
+        let mut st = State::default();
+        let past = -q.width / 2.0 - FRAME_WIDTH - 0.005;
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, past, 0.0)))],
+        );
+        assert!(r.deliveries.is_empty());
+        assert_eq!(r.focus, None);
     }
 
     #[test]
@@ -1169,7 +1260,6 @@ mod tests {
             direction: sub(c, hand),
         }
     }
-
 
     /// Turns `v` by `deg` degrees about the vertical axis.
     fn yawed(v: Vec3, deg: f32) -> Vec3 {
@@ -1351,9 +1441,10 @@ mod tests {
         let b = basis_of(&q.orientation);
         assert!(near(b.normal, normalize(scale(q.center, -1.0)).unwrap()));
         assert!(b.right.y.abs() < 1e-4 && b.up.y > 0.0, "upright");
-        // Its handle follows, still drawn with the panel's orientation.
+        // Its frame follows, still drawn with the panel's orientation. The dragged panel
+        // is drawn last, and its frame's top strip comes first of its four.
         let (hc, _, _) = handle_rect(&q);
-        let handle = &d.after.decorations[d.after.decorations.len() - 1];
+        let handle = &d.after.decorations[d.after.decorations.len() - 4];
         assert!(near(handle.center, hc));
     }
 

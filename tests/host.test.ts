@@ -8,6 +8,7 @@ import {
   type CompositorModule,
   type Frame,
   FrameError,
+  FRAME_LIMITS,
   Host,
   validateFrame,
 } from "../host/runtime/host.ts";
@@ -274,6 +275,8 @@ Deno.test("compositor output is validated before use", () => {
   const ok: FrameResult = { quads: [quad], deliveries: [delivery], cursors: [], decorations: [handle] };
   const input = [ev(1, "down")];
   validateFrame(ok, r, input);
+  // A frame of four strips around every panel the registry can hold is fine.
+  validateFrame({ ...ok, decorations: Array(4 * SURFACE_LIMITS.maxSurfaces).fill(handle) }, r, input);
 
   const bad: [string, FrameResult, SpatialEvent[]?][] = [
     ["unknown surface", { ...ok, quads: [{ ...quad, surfaceId: 99 }] }],
@@ -297,7 +300,7 @@ Deno.test("compositor output is validated before use", () => {
     ["NaN decoration", { ...ok, decorations: [{ ...handle, center: v3(NaN) }] }],
     ["zero-size decoration", { ...ok, decorations: [{ ...handle, height: 0 }] }],
     ["huge decoration", { ...ok, decorations: [{ ...handle, width: 1e6 }] }],
-    ["too many decorations", { ...ok, decorations: Array(SURFACE_LIMITS.maxSurfaces + 1).fill(handle) }],
+    ["too many decorations", { ...ok, decorations: Array(FRAME_LIMITS.maxDecorations + 1).fill(handle) }],
     ["NaN cursor", {
       ...ok,
       cursors: [{ pointerId: 1, ray: { origin: v3(), direction: v3(NaN) }, end: v3(), hit: false }],

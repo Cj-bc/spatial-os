@@ -175,7 +175,8 @@ export class Renderer {
     const focused = frame.quads.find((q) => q.surface === frame.focus)?.quad;
     if (focused) {
       const { center, orientation, width, height } = focused;
-      outline.push(...corners(center, orientation, width, height, LOOP, 0.015));
+      // Outside the compositor's 4 cm frame, so the line does not fight it for depth.
+      outline.push(...corners(center, orientation, width, height, LOOP, 0.055));
     }
     // Decorations are solid strips of four vertices each, after everything else in the buffer.
     const decorations = frame.decorations.flatMap((d) => corners(d.center, d.orientation, d.width, d.height));
