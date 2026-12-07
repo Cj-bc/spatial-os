@@ -9,7 +9,7 @@ use exports::spatial::system::compositor::{
     Cursor, Decoration, DecorationKind, Delivery, FrameResult, Guest,
 };
 use spatial::system::types::{
-    PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent, SurfaceInfo, Vec3,
+    Plane, PlaneKind, PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent, SurfaceInfo, Vec3,
 };
 
 wit_bindgen::generate!({ world: "compositor-component", path: "../../wit" });
@@ -79,7 +79,12 @@ fn basis_of(q: &Quat) -> Basis {
 /// panel never rolls. Directly above or below the origin there is no horizontal, and
 /// the right axis falls back to +X.
 fn facing_origin(center: Vec3) -> Basis {
-    let normal = normalize(scale(center, -1.0)).unwrap_or(v3(0.0, 0.0, 1.0));
+    upright(normalize(scale(center, -1.0)).unwrap_or(v3(0.0, 0.0, 1.0)))
+}
+
+/// The basis of a panel whose front faces along the unit vector `normal`, turned so its
+/// right axis is horizontal, or +X when `normal` is straight up or down.
+fn upright(normal: Vec3) -> Basis {
     let right = normalize(cross(v3(0.0, 1.0, 0.0), normal)).unwrap_or(v3(1.0, 0.0, 0.0));
     Basis {
         right,
@@ -127,6 +132,63 @@ const MIN_DISTANCE: f32 = 0.5;
 /// changes the grabbed point's distance by DEPTH_GAIN times that movement.
 const ANGLE_GAIN: f32 = 1.5;
 const DEPTH_GAIN: f32 = 4.0;
+
+/// A panel stuck to a wall sits this far in front of it, so the two do not fight for depth.
+const WALL_GAP: f32 = 0.01;
+
+/// A dragged panel whose center comes this close to a wall offers to stick to it.
+const SNAP_DISTANCE: f32 = 0.15;
+
+/// A panel stuck to a wall slides along it while dragged, and comes off only when the
+/// drag would take its center further than this from the wall. Being larger than
+/// SNAP_DISTANCE, a panel just pulled off does not offer to stick again at once.
+const DETACH_DISTANCE: f32 = 0.3;
+
+/// Where a panel centered at `c` would sit on `wall`: straight across from `c`, just off
+/// the wall on the side the origin is on, flat against the wall and upright. `None` if
+/// `c` is not across from the wall itself, or the wall has no usable plane.
+fn spot_on(wall: &Plane, c: Vec3) -> Option<(Vec3, Basis)> {
+    let b = basis_of(&wall.orientation);
+    let rel = sub(c, wall.center);
+    let (x, y) = (dot(rel, b.right), dot(rel, b.up));
+    if !(x.abs() <= wall.width / 2.0 && y.abs() <= wall.height / 2.0) {
+        return None;
+    }
+    let flat = room_side(wall)?;
+    let on = add(
+        sub(c, scale(b.normal, dot(rel, b.normal))),
+        scale(flat.normal, WALL_GAP),
+    );
+    Some((on, flat))
+}
+
+/// The upright basis of a panel flat against `wall`, facing the room. The room is the
+/// side of the wall the viewer started on.
+fn room_side(wall: &Plane) -> Option<Basis> {
+    let n = basis_of(&wall.orientation).normal;
+    let room = if dot(scale(wall.center, -1.0), n) < 0.0 {
+        scale(n, -1.0)
+    } else {
+        n
+    };
+    Some(upright(normalize(room)?))
+}
+
+/// How far `c` is from the plane of `wall`, on either side.
+fn distance_to(wall: &Plane, c: Vec3) -> f32 {
+    dot(sub(c, wall.center), basis_of(&wall.orientation).normal).abs()
+}
+
+/// The wall a panel centered at `c` would stick to if released now: the nearest one
+/// within SNAP_DISTANCE that it is across from.
+fn snap_wall(planes: &[Plane], c: Vec3) -> Option<Plane> {
+    planes
+        .iter()
+        .filter(|p| p.kind == PlaneKind::Wall)
+        .filter(|p| distance_to(p, c) <= SNAP_DISTANCE && spot_on(p, c).is_some())
+        .min_by(|a, b| distance_to(a, c).total_cmp(&distance_to(b, c)))
+        .copied()
+}
 
 /// `d0` turned toward `d1` by ANGLE_GAIN times the angle between them, in the plane of the
 /// two, and no further than straight back. Directions are unit vectors.
@@ -391,6 +453,8 @@ enum Grip {
         /// updated with; pushes and pulls are added up frame by frame.
         range: f32,
         last: Ray,
+        /// The wall the panel would stick to if released now.
+        snap: Option<Plane>,
     },
 }
 
@@ -417,6 +481,11 @@ struct State {
     /// Where each live panel's center is. A panel gets its slot from `layout` when it
     /// first appears and keeps it, or wherever the user dragged it, until it goes away.
     placements: BTreeMap<u32, Vec3>,
+    /// Panels stuck to a wall, and the wall as it was when they stuck. A stuck panel
+    /// lies flat against it instead of facing the origin.
+    stuck: BTreeMap<u32, Plane>,
+    /// The room's surfaces as the backend last reported them.
+    planes: Vec<Plane>,
 }
 
 fn find<'a>(
@@ -433,6 +502,8 @@ impl State {
         let slots = layout(surfaces);
         self.placements
             .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
+        self.stuck
+            .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
         slots
             .into_iter()
             .map(|slot| {
@@ -442,11 +513,19 @@ impl State {
                     .or_insert(slot.center);
                 Quad {
                     center,
-                    orientation: quat_from(facing_origin(center)),
+                    orientation: quat_from(self.facing(slot.surface_id, center)),
                     ..slot
                 }
             })
             .collect()
+    }
+
+    /// How a panel at `center` is turned: flat on its wall if stuck, else toward the origin.
+    fn facing(&self, id: u32, center: Vec3) -> Basis {
+        self.stuck
+            .get(&id)
+            .and_then(room_side)
+            .unwrap_or_else(|| facing_origin(center))
     }
 
     fn frame(&mut self, mut surfaces: Vec<SurfaceInfo>, events: Vec<SpatialEvent>) -> FrameResult {
@@ -531,6 +610,7 @@ impl State {
                                 grab: *ray,
                                 range: len(sub(point, ray.origin)),
                                 last: *ray,
+                                snap: None,
                             };
                             self.focus = Some(surface_id);
                         }
@@ -545,10 +625,21 @@ impl State {
                         grab,
                         range,
                         last,
+                        snap,
                     },
                 ) => {
                     if ev.phase == PointerPhase::Up {
                         pointer.grip = Grip::Free;
+                        // Released while a guide showed: the panel goes where the guide was.
+                        if let Some(wall) = snap
+                            && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
+                            && let Some((on, flat)) = spot_on(&wall, q.center)
+                        {
+                            q.center = on;
+                            q.orientation = quat_from(flat);
+                            self.placements.insert(surface_id, on);
+                            self.stuck.insert(surface_id, wall);
+                        }
                     } else if let Some(ray) = &ev.target_ray
                         && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
                         && let range = pushed(range, &last, ray)
@@ -557,20 +648,37 @@ impl State {
                         // Push beyond reach is dropped rather than kept, so pulling back
                         // takes effect at once.
                         let range = (range - (len(point) - MAX_DISTANCE).max(0.0)).max(0.0);
+                        let center = sub(point, offset);
+                        let mut snap = snap;
+                        if center.x.is_finite() && center.y.is_finite() && center.z.is_finite() {
+                            let center = clamp_reach(center);
+                            // A stuck panel slides along its wall until the drag takes it
+                            // too far off; a free one offers to stick to a wall nearby.
+                            let slid = self.stuck.get(&surface_id).and_then(|wall| {
+                                (distance_to(wall, center) <= DETACH_DISTANCE)
+                                    .then(|| spot_on(wall, center))
+                                    .flatten()
+                            });
+                            let (center, basis) = match slid {
+                                Some(spot) => spot,
+                                None => {
+                                    self.stuck.remove(&surface_id);
+                                    snap = snap_wall(&self.planes, center);
+                                    (center, facing_origin(center))
+                                }
+                            };
+                            q.center = center;
+                            q.orientation = quat_from(basis);
+                            self.placements.insert(surface_id, center);
+                        }
                         pointer.grip = Grip::Dragging {
                             surface_id,
                             offset,
                             grab,
                             range,
                             last: *ray,
+                            snap,
                         };
-                        let center = sub(point, offset);
-                        if center.x.is_finite() && center.y.is_finite() && center.z.is_finite() {
-                            let center = clamp_reach(center);
-                            q.center = center;
-                            q.orientation = quat_from(facing_origin(center));
-                            self.placements.insert(surface_id, center);
-                        }
                     }
                 }
                 (PointerPhase::Move | PointerPhase::Up, Grip::Captured { surface_id, x, y }) => {
@@ -639,6 +747,36 @@ impl State {
                 _ => None,
             })
             .collect();
+        let guides: Vec<Decoration> = self
+            .pointers
+            .values()
+            .filter_map(|p| match p.grip {
+                Grip::Dragging {
+                    surface_id,
+                    snap: Some(wall),
+                    ..
+                } => Some((surface_id, wall)),
+                _ => None,
+            })
+            .filter_map(|(id, wall)| {
+                let q = quads.iter().find(|q| q.surface_id == id)?;
+                let (center, basis) = spot_on(&wall, q.center)?;
+                Some(Quad {
+                    center,
+                    orientation: quat_from(basis),
+                    ..*q
+                })
+            })
+            .flat_map(|q| {
+                frame_strips(&q).map(|(center, width, height)| Decoration {
+                    center,
+                    orientation: q.orientation,
+                    width,
+                    height,
+                    kind: DecorationKind::SnapGuide,
+                })
+            })
+            .collect();
         let decorations = quads
             .iter()
             .flat_map(|q| {
@@ -655,6 +793,7 @@ impl State {
                     kind,
                 })
             })
+            .chain(guides)
             .collect();
 
         FrameResult {
@@ -674,8 +813,15 @@ thread_local! {
 struct Component;
 
 impl Guest for Component {
-    fn frame(surfaces: Vec<SurfaceInfo>, events: Vec<SpatialEvent>) -> FrameResult {
-        STATE.with_borrow_mut(|s| s.frame(surfaces, events))
+    fn frame(
+        surfaces: Vec<SurfaceInfo>,
+        events: Vec<SpatialEvent>,
+        planes: Vec<Plane>,
+    ) -> FrameResult {
+        STATE.with_borrow_mut(|s| {
+            s.planes = planes;
+            s.frame(surfaces, events)
+        })
     }
 }
 
@@ -1761,6 +1907,266 @@ mod tests {
         );
         assert!(r.deliveries.is_empty());
         assert_eq!(r.focus, None);
+    }
+
+    // E. Snapping to walls: near a wall a guide shows where the panel will go, releasing
+    // there sticks it to the wall, and it slides along the wall until pulled well away.
+
+    /// A wall 3 m ahead, 4 m wide and 3 m tall, facing the viewer.
+    fn wall_ahead() -> Plane {
+        Plane {
+            id: 7,
+            kind: PlaneKind::Wall,
+            center: v3(0.0, 0.0, -3.0),
+            orientation: NO_ROTATION,
+            width: 4.0,
+            height: 3.0,
+        }
+    }
+
+    /// Puts panel 1 at `at`, grabs the top of its frame from the origin and holds still
+    /// for a frame. Returns the ray it was grabbed with and the frame after the hold.
+    fn hold_panel_one_at(st: &mut State, at: Vec3) -> (Ray, FrameResult) {
+        st.placements.insert(1, at);
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (c, _, _) = handle_rect(&q);
+        let grab = Ray {
+            origin: v3(0.0, 0.0, 0.0),
+            direction: c,
+        };
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(grab))]);
+        (grab, r)
+    }
+
+    fn guides(r: &FrameResult) -> Vec<&Decoration> {
+        r.decorations
+            .iter()
+            .filter(|d| matches!(d.kind, DecorationKind::SnapGuide))
+            .collect()
+    }
+
+    #[test]
+    fn dragging_far_from_any_wall_shows_no_guide() {
+        let mut st = State {
+            planes: vec![wall_ahead()],
+            ..State::default()
+        };
+        let (_, r) = hold_panel_one_at(&mut st, v3(-0.5, 0.0, -2.0));
+        assert!(guides(&r).is_empty());
+    }
+
+    #[test]
+    fn dragging_near_a_wall_shows_the_frame_the_panel_would_have_on_it() {
+        let mut st = State {
+            planes: vec![wall_ahead()],
+            ..State::default()
+        };
+        let at = v3(-0.5, 0.2, -2.9);
+        let (_, r) = hold_panel_one_at(&mut st, at);
+        let q = quad_of(&r, 1);
+        assert!(
+            near(q.center, at),
+            "the panel itself still follows the drag"
+        );
+        // Where it would go: on the wall in front of `at`, just off its surface, flat
+        // against it and upright.
+        let on_wall = Quad {
+            center: v3(at.x, at.y, -3.0 + WALL_GAP),
+            orientation: NO_ROTATION,
+            ..q
+        };
+        let want = frame_strips(&on_wall);
+        let got = guides(&r);
+        assert_eq!(got.len(), 4);
+        for (d, (c, w, h)) in got.iter().zip(want) {
+            assert!(near(d.center, c), "{:?} vs {:?}", dbg3(d.center), dbg3(c));
+            assert!((d.width - w).abs() < 1e-5 && (d.height - h).abs() < 1e-5);
+            let b = basis_of(&d.orientation);
+            assert!(near(b.normal, v3(0.0, 0.0, 1.0)) && near(b.up, v3(0.0, 1.0, 0.0)));
+        }
+    }
+
+    #[test]
+    fn beyond_the_edge_of_a_wall_shows_no_guide() {
+        let mut st = State {
+            planes: vec![wall_ahead()],
+            ..State::default()
+        };
+        let (_, r) = hold_panel_one_at(&mut st, v3(2.5, 0.0, -2.9));
+        assert!(guides(&r).is_empty());
+    }
+
+    #[test]
+    fn floors_and_ceilings_show_no_guide() {
+        for kind in [PlaneKind::Floor, PlaneKind::Ceiling, PlaneKind::Other] {
+            let mut st = State {
+                planes: vec![Plane {
+                    kind,
+                    ..wall_ahead()
+                }],
+                ..State::default()
+            };
+            let (_, r) = hold_panel_one_at(&mut st, v3(-0.5, 0.2, -2.9));
+            assert!(guides(&r).is_empty());
+        }
+    }
+
+    fn stuck_state() -> (State, Ray) {
+        let mut st = State {
+            planes: vec![wall_ahead()],
+            ..State::default()
+        };
+        let (grab, _) = hold_panel_one_at(&mut st, v3(-0.5, 0.2, -2.9));
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Up, Some(grab))]);
+        (st, grab)
+    }
+
+    #[test]
+    fn releasing_while_a_guide_shows_sticks_the_panel_flat_on_the_wall() {
+        let (mut st, _) = stuck_state();
+        let r = st.frame(surfaces(), vec![]);
+        let q = quad_of(&r, 1);
+        assert!(
+            near(q.center, v3(-0.5, 0.2, -3.0 + WALL_GAP)),
+            "{:?}",
+            dbg3(q.center)
+        );
+        let b = basis_of(&q.orientation);
+        assert!(
+            near(b.normal, v3(0.0, 0.0, 1.0)),
+            "flat against the wall, not facing the origin"
+        );
+        assert!(near(b.up, v3(0.0, 1.0, 0.0)));
+        assert!(guides(&r).is_empty(), "the guide goes away");
+    }
+
+    #[test]
+    fn cancelling_near_a_wall_does_not_stick_the_panel() {
+        let mut st = State {
+            planes: vec![wall_ahead()],
+            ..State::default()
+        };
+        let at = v3(-0.5, 0.2, -2.9);
+        hold_panel_one_at(&mut st, at);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Cancel, None)]);
+        let r = st.frame(surfaces(), vec![]);
+        let q = quad_of(&r, 1);
+        assert!(near(q.center, at));
+        assert!(near(
+            basis_of(&q.orientation).normal,
+            normalize(scale(at, -1.0)).unwrap()
+        ));
+        assert!(guides(&r).is_empty());
+    }
+
+    /// Grabs the top of stuck panel 1's frame from the origin, then moves to what
+    /// `to` makes of the grab ray. Returns the panel after the move.
+    fn drag_stuck(st: &mut State, to: impl Fn(Ray) -> Ray) -> (Quad, FrameResult) {
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (c, _, _) = handle_rect(&q);
+        let grab = Ray {
+            origin: v3(0.0, 0.0, 0.0),
+            direction: c,
+        };
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to(grab)))]);
+        (quad_of(&r, 1), r)
+    }
+
+    /// Pulls the hand back toward the body along the grab ray by `by` metres.
+    fn pulled(by: f32) -> impl Fn(Ray) -> Ray {
+        move |g| hand_moved(&g, scale(normalize(g.direction).unwrap(), -by))
+    }
+
+    #[test]
+    fn dragging_a_stuck_panel_slides_it_along_the_wall() {
+        let (mut st, _) = stuck_state();
+        let (q, r) = drag_stuck(&mut st, |g| shifted(g, 0.3, 0.1));
+        assert!(
+            (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
+            "{:?}",
+            dbg3(q.center)
+        );
+        assert!(
+            q.center.x > -0.2 && q.center.y > 0.25,
+            "it moved: {:?}",
+            dbg3(q.center)
+        );
+        assert!(near(basis_of(&q.orientation).normal, v3(0.0, 0.0, 1.0)));
+        assert!(
+            guides(&r).is_empty(),
+            "no guide while it is already on the wall"
+        );
+    }
+
+    #[test]
+    fn pulling_a_stuck_panel_a_little_keeps_it_on_the_wall() {
+        let (mut st, _) = stuck_state();
+        // The panel is pulled in by DEPTH_GAIN + 1 times the hand's movement.
+        let (q, _) = drag_stuck(&mut st, pulled(0.04));
+        assert!(
+            (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
+            "{:?}",
+            dbg3(q.center)
+        );
+    }
+
+    #[test]
+    fn pulling_a_stuck_panel_well_away_unsticks_it() {
+        let (mut st, _) = stuck_state();
+        let (q, _) = drag_stuck(&mut st, pulled(0.1));
+        assert!(q.center.z > -2.7, "came off the wall: {:?}", dbg3(q.center));
+        let b = basis_of(&q.orientation);
+        assert!(
+            near(b.normal, normalize(scale(q.center, -1.0)).unwrap()),
+            "faces the origin again"
+        );
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        assert!(q.center.z > -2.7, "and stays off it after release");
+        let b = basis_of(&q.orientation);
+        assert!(
+            near(b.normal, normalize(scale(q.center, -1.0)).unwrap()),
+            "still facing the origin"
+        );
+    }
+
+    #[test]
+    fn a_panel_sticks_facing_the_room_whichever_way_the_wall_is_reported() {
+        // The same wall, reported facing away from the viewer.
+        let away = Plane {
+            orientation: Quat {
+                x: 0.0,
+                y: 1.0,
+                z: 0.0,
+                w: 0.0,
+            },
+            ..wall_ahead()
+        };
+        let mut st = State {
+            planes: vec![away],
+            ..State::default()
+        };
+        let (grab, _) = hold_panel_one_at(&mut st, v3(-0.5, 0.2, -2.9));
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Up, Some(grab))]);
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        assert!(
+            near(q.center, v3(-0.5, 0.2, -3.0 + WALL_GAP)),
+            "{:?}",
+            dbg3(q.center)
+        );
+        let b = basis_of(&q.orientation);
+        assert!(near(b.normal, v3(0.0, 0.0, 1.0)) && near(b.up, v3(0.0, 1.0, 0.0)));
+    }
+
+    #[test]
+    fn a_stuck_panel_stays_put_when_its_wall_is_no_longer_reported() {
+        let (mut st, _) = stuck_state();
+        st.planes.clear();
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        assert!(near(q.center, v3(-0.5, 0.2, -3.0 + WALL_GAP)));
+        assert!(near(basis_of(&q.orientation).normal, v3(0.0, 0.0, 1.0)));
     }
 
     #[test]

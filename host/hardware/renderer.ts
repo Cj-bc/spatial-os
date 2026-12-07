@@ -207,6 +207,7 @@ export class Renderer {
       const tint = gl.getUniformLocation(this.#line, "tint");
       frame.decorations.forEach((d, i) => {
         if (d.kind === "handle-active") gl.uniform4f(tint, 1.0, 0.85, 0.2, 1);
+        else if (d.kind === "snap-guide") gl.uniform4f(tint, 0.3, 0.8, 1.0, 1);
         else gl.uniform4f(tint, 0.25, 0.28, 0.36, 1);
         gl.drawArrays(gl.TRIANGLE_STRIP, decorationBase + i * 4, 4);
       });

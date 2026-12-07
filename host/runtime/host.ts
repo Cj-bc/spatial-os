@@ -2,14 +2,28 @@
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
 import { bindSurfaces, type OwnerId, type Surface, SURFACE_LIMITS, SurfaceRegistry } from "../surfaces/registry.ts";
-import type { Cursor, Decoration, FrameResult, PointerEvent, Quad, Quat, SpatialEvent, SurfaceInfo } from "./types.ts";
+import type {
+  Cursor,
+  Decoration,
+  FrameResult,
+  Plane,
+  PointerEvent,
+  Quad,
+  Quat,
+  SpatialEvent,
+  SurfaceInfo,
+} from "./types.ts";
+
+const MAX_POINTERS = 32;
 
 export const FRAME_LIMITS = {
   maxEventsPerFrame: 256,
-  maxPointers: 32,
+  maxPointers: MAX_POINTERS,
   maxQuadExtent: 100,
-  /** A four-strip frame around every surface the registry can hold. */
-  maxDecorations: 4 * SURFACE_LIMITS.maxSurfaces,
+  /** Room surfaces passed to the compositor per frame. A Space Setup room has far fewer. */
+  maxPlanes: 64,
+  /** A four-strip frame around every surface the registry can hold, and a four-strip snap guide per pointer. */
+  maxDecorations: 4 * (SURFACE_LIMITS.maxSurfaces + MAX_POINTERS),
 } as const;
 
 export type CoreLoader = (component: string, path: string) => Promise<WebAssembly.Module>;
@@ -26,7 +40,7 @@ export interface AppExports {
   application: { init(): void; onPointer(event: PointerEvent): void };
 }
 export interface CompositorExports {
-  compositor: { frame(surfaces: SurfaceInfo[], events: SpatialEvent[]): FrameResult };
+  compositor: { frame(surfaces: SurfaceInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult };
 }
 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
@@ -171,15 +185,18 @@ export class Host {
     return [...this.#apps.values()];
   }
 
-  /** One frame: lifecycle, compositor, validation, delivery. Returns what to draw. */
-  frame(input: SpatialEvent[]): Frame {
+  /**
+   * One frame: lifecycle, compositor, validation, delivery. Returns what to draw.
+   * `planes` are the room's surfaces as the backend knows them, if any.
+   */
+  frame(input: SpatialEvent[], planes: Plane[] = []): Frame {
     for (const change of this.#lifecycle.splice(0)) change();
 
     const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
     const surfaces = this.registry.all().map(({ id, width, height }) => ({ id, width, height }));
     let checked: ReturnType<typeof validateFrame>;
     try {
-      checked = validateFrame(this.#compositor.frame(surfaces, events), this.registry, events);
+      checked = validateFrame(this.#compositor.frame(surfaces, events, planes.slice(0, FRAME_LIMITS.maxPlanes)), this.registry, events);
     } catch (e) {
       this.#events.onFault?.("compositor", e);
       return { quads: [], cursors: [], decorations: [] };

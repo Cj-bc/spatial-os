@@ -35,6 +35,21 @@ interface types {
         width: f32,
         height: f32,
     }
+
+    enum plane-kind { wall, floor, ceiling, other }
+
+    /// A flat surface of the real room, such as a wall, in reference space. Like a quad,
+    /// it faces +Z before `orientation` is applied, and `width` and `height` bound it
+    /// along +X and +Y. Which side of it is the room is not given. `id` stays the same
+    /// while the backend tracks the same surface.
+    record plane {
+        id: u32,
+        kind: plane-kind,
+        center: vec3,
+        orientation: quat,
+        width: f32,
+        height: f32,
+    }
 }
 
 interface surfaces {
@@ -52,7 +67,7 @@ interface application {
 }
 
 interface compositor {
-    use types.{surface-info, spatial-event, pointer-event, quad, quat, ray, vec3};
+    use types.{surface-info, spatial-event, pointer-event, quad, quat, ray, vec3, plane};
 
     record delivery { surface-id: u32, event: pointer-event }
 
@@ -64,7 +79,8 @@ interface compositor {
         hit: bool,
     }
 
-    enum decoration-kind { handle, handle-active }
+    /// `snap-guide` marks where a dragged panel will go if it is released now.
+    enum decoration-kind { handle, handle-active, snap-guide }
 
     /// A solid panel the compositor asks the backend to draw, such as a drag
     /// handle. It has no surface and never receives pixels from an app.
@@ -86,7 +102,8 @@ interface compositor {
         decorations: list<decoration>,
     }
 
-    frame: func(surfaces: list<surface-info>, events: list<spatial-event>) -> frame-result;
+    /// `planes` are the room's surfaces as the backend knows them this frame, if any.
+    frame: func(surfaces: list<surface-info>, events: list<spatial-event>, planes: list<plane>) -> frame-result;
 }
 
 world app {

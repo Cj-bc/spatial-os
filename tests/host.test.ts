@@ -12,7 +12,7 @@ import {
   Host,
   validateFrame,
 } from "../host/runtime/host.ts";
-import type { FrameResult, Ray, SpatialEvent, Vec3 } from "../host/runtime/types.ts";
+import type { FrameResult, Plane, Ray, SpatialEvent, Vec3 } from "../host/runtime/types.ts";
 import {
   bindSurfaces,
   type OwnerId,
@@ -171,6 +171,31 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
   assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
 });
 
+Deno.test("walls given to the host reach the compositor: a panel dropped near one sticks to it", async () => {
+  const { host, counter, first } = await boot();
+  const panel = first.quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
+  // A wall 10 cm behind the counter's panel, facing the viewer.
+  const wall: Plane = {
+    id: 1,
+    kind: "wall",
+    center: { x: 0, y: 0, z: panel.center.z - 0.1 },
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+    width: 4,
+    height: 3,
+  };
+  const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const handle = [...first.decorations].sort((a, b) => dist(a.center, panel.center) - dist(b.center, panel.center))[0];
+  const grab: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: handle.center };
+
+  host.frame([ev(1, "down", grab)], [wall]);
+  const held = host.frame([ev(1, "move", grab)], [wall]);
+  assertEquals(held.decorations.filter((d) => d.kind === "snap-guide").length, 4, "a guide shows on the wall");
+
+  host.frame([ev(1, "up", grab)], [wall]);
+  const after = host.frame([], [wall]).quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
+  assert(Math.abs(after.center.z - (wall.center.z + 0.01)) < 1e-4, `stuck to the wall: ${after.center.z}`);
+});
+
 Deno.test("simultaneous pointers do not interfere", async () => {
   const { host, counter, color, first } = await boot();
   const a = rayTo(first, host, counter, ...PLUS);
@@ -275,8 +300,10 @@ Deno.test("compositor output is validated before use", () => {
   const ok: FrameResult = { quads: [quad], deliveries: [delivery], cursors: [], decorations: [handle] };
   const input = [ev(1, "down")];
   validateFrame(ok, r, input);
-  // A frame of four strips around every panel the registry can hold is fine.
-  validateFrame({ ...ok, decorations: Array(4 * SURFACE_LIMITS.maxSurfaces).fill(handle) }, r, input);
+  // A frame of four strips around every panel the registry can hold, plus a four-strip
+  // snap guide for every pointer, is fine.
+  const most = 4 * (SURFACE_LIMITS.maxSurfaces + FRAME_LIMITS.maxPointers);
+  validateFrame({ ...ok, decorations: Array(most).fill(handle) }, r, input);
 
   const bad: [string, FrameResult, SpatialEvent[]?][] = [
     ["unknown surface", { ...ok, quads: [{ ...quad, surfaceId: 99 }] }],

@@ -38,6 +38,16 @@ export interface Quad {
   width: number;
   height: number;
 }
+export type PlaneKind = "wall" | "floor" | "ceiling" | "other";
+/** A flat surface of the real room. Faces +Z before `orientation`, like a quad. */
+export interface Plane {
+  id: number;
+  kind: PlaneKind;
+  center: Vec3;
+  orientation: Quat;
+  width: number;
+  height: number;
+}
 export interface Delivery {
   surfaceId: number;
   event: PointerEvent;
@@ -48,7 +58,7 @@ export interface Cursor {
   end: Vec3;
   hit: boolean;
 }
-export type DecorationKind = "handle" | "handle-active";
+export type DecorationKind = "handle" | "handle-active" | "snap-guide";
 export interface Decoration {
   center: Vec3;
   orientation: Quat;
