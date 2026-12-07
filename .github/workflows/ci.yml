@@ -54,7 +54,9 @@ jobs:
       # runner's own uid and gid keeps the checkout and the cache directories writable, and
       # files written to /work stay owned by the runner. That uid has no passwd entry in the
       # image, so HOME points at /tmp. CARGO_HOME and RUSTUP_HOME are world-writable in the
-      # image and DENO_DIR is the mounted cache, so nothing else needs to move.
+      # image. The Deno cache is mounted at /deno-cache rather than at the image's DENO_DIR,
+      # because that sits under /home/dev, which is private to uid 1000: deno failed there with
+      # "Permission denied" creating its npm cache.
       - name: Start the dev container
         run: |
           mkdir -p "$HOME/.ci-cache/cargo-registry" "$HOME/.ci-cache/deno"
@@ -63,7 +65,8 @@ jobs:
             -e HOME=/tmp \
             -v "$PWD:/work" \
             -v "$HOME/.ci-cache/cargo-registry:/usr/local/cargo/registry" \
-            -v "$HOME/.ci-cache/deno:/home/dev/.cache/deno" \
+            -e DENO_DIR=/deno-cache \
+            -v "$HOME/.ci-cache/deno:/deno-cache" \
             spatial-os-dev sleep infinity
 
       - name: cargo test
