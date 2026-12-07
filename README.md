@@ -64,13 +64,13 @@ To view the desktop mock, publish the port with `-p 8443:8443` on the `run` comm
 
 #### CI
 
-`.github/workflows/ci.yml` builds the dev image and runs `cargo test --workspace`, `deno task check`, `deno task test` and `deno task build` inside it, so the toolchain stays out of the runner. The image layers and the cargo and Deno caches are cached between runs.
+`.github/workflows/ci.yml` builds the dev image and runs `cargo test --workspace`, `deno task build`, `deno task check` and `deno task test` inside it (the build comes first because it generates `web/gen` and `tests/gen`), so the toolchain stays out of the runner. The image layers and the cargo and Deno caches are cached between runs. That job has no secrets; it hands `dist/` on as an artifact.
 
-- A push to `main` runs `deno task deploy`, which deploys to production.
-- A pull request from this repository runs `deno task preview`, which uploads a Worker version without deploying it, under the alias `pr-<number>`. The workflow posts the alias URL as a comment on the pull request and updates that comment on later pushes. The URL is the same for the life of the pull request.
+- A push to `main` runs `deno task deploy` in the `deploy` job, which deploys to production.
+- A pull request from this repository runs `deno task preview` in the `preview` job, which uploads a Worker version without deploying it, under the alias `pr-<number>`. The workflow posts the alias URL as a comment on the pull request and updates that comment on later pushes. The URL is the same for the life of the pull request.
 - A pull request from a fork, or from Dependabot, is built and tested but gets no preview, because GitHub does not give those runs the secrets.
 
-Set these repository secrets: `CLOUDFLARE_API_TOKEN`, with the "Workers Scripts: Edit" permission, and `CLOUDFLARE_ACCOUNT_ID`. The Worker must exist before the first preview, because `wrangler versions upload` refuses to create it and tells you to run `deploy` first. Merging to `main` once, or running `deno task deploy` by hand, does that.
+Only the `deploy` and `preview` jobs use the `deploy` environment, and they run nothing but wrangler on the built `dist/`. Set these as secrets of the `deploy` environment, not as repository secrets: `CLOUDFLARE_API_TOKEN`, with the "Workers Scripts: Edit" permission, and `CLOUDFLARE_ACCOUNT_ID`. The environment must let pull request branches deploy as well as `main`, or previews wait or fail. The Worker must exist before the first preview, because `wrangler versions upload` refuses to create it and tells you to run `deploy` first. Merging to `main` once, or running `deno task deploy` by hand, does that.
 
 The CI deploy and the manual one below do the same thing. Use the manual one when CI is unavailable.
 
