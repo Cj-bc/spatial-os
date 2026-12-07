@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 // Page entry: loads the components, picks the compositor named in the URL, and runs the
-// desktop backend until the user enters VR. `?compositor=vertical` swaps the compositor.
+// desktop backend until the user enters VR. `?compositor=vertical` picks the other
+// compositor at start; the side panel adds and closes apps and swaps it while running.
 import * as color from "./gen/color/color.js";
 import * as compositor from "./gen/compositor/compositor.js";
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
@@ -10,15 +11,16 @@ import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
 import { runXR, xrSupported } from "../host/hardware/xr.ts";
 import { type AppModule, type CompositorModule, Host } from "../host/runtime/host.ts";
+import { startLauncher } from "./launcher.ts";
 
 const COMPOSITORS: Record<string, CompositorModule> = {
   "compositor": compositor as unknown as CompositorModule,
   "compositor-vertical": compositorVertical as unknown as CompositorModule,
 };
-const APPS: [string, AppModule][] = [
-  ["counter", counter as unknown as AppModule],
-  ["color", color as unknown as AppModule],
-];
+const APPS: Record<string, AppModule> = {
+  "counter": counter as unknown as AppModule,
+  "color": color as unknown as AppModule,
+};
 
 const status = document.getElementById("status")!;
 const log = (msg: string) => (status.textContent = msg);
@@ -30,16 +32,25 @@ const host = await Host.create(
   name,
   COMPOSITORS[name],
   (component, path) => WebAssembly.compileStreaming(fetch(`gen/${component}/${path}`)),
-  { onFault: (who, e) => (console.error(who, e), log(`${who} faulted: ${e}`)) },
+  {
+    onFault: (who, e) => (console.error(who, e), log(`${who} faulted: ${e}`)),
+    onChange: () => redrawLauncher(),
+  },
 );
-for (const [app, module] of APPS) await host.launch(app, module);
+for (const [app, module] of Object.entries(APPS)) await host.launch(app, module);
+const redrawLauncher = startLauncher(host, { apps: APPS, compositors: COMPOSITORS }, {
+  compositor: document.getElementById("compositor") as HTMLSelectElement,
+  apps: document.getElementById("apps") as HTMLUListElement,
+  catalog: document.getElementById("catalog") as HTMLSelectElement,
+  add: document.getElementById("add") as HTMLButtonElement,
+}, log);
 
 const canvas = document.querySelector("canvas")!;
 const gl = canvas.getContext("webgl2", { xrCompatible: true, antialias: true })!;
 const renderer = new Renderer(gl);
 const input = new InputQueue();
 let stopDesktop = startDesktop(canvas, host, renderer, input);
-log(`${name} with ${APPS.map(([a]) => a).join(", ")}`);
+log("ready");
 
 const enter = document.getElementById("enter-vr") as HTMLButtonElement;
 if (await xrSupported()) {
