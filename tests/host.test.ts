@@ -113,6 +113,33 @@ Deno.test("removal cancels capture and the later stale up is suppressed", async 
   assertEquals(surfaceOf(host, counter).pixels, before, "no click, button released");
 });
 
+Deno.test("dragging a handle moves one panel and the apps see nothing", async () => {
+  const { host, counter, color, first } = await boot();
+  const counterQuad = first.quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
+  const colorQuad = first.quads.find((q) => q.surface.id === surfaceOf(host, color).id)!.quad;
+  const handle = first.decorations.find((d) => Math.abs(d.center.x - counterQuad.center.x) < 1e-6)!;
+  const aim = (dx: number, dy: number): Ray => ({
+    origin: { x: 0, y: 0, z: 0 },
+    direction: { x: handle.center.x + dx, y: handle.center.y + dy, z: handle.center.z },
+  });
+  const before = [surfaceOf(host, counter).version, surfaceOf(host, color).version];
+
+  host.frame([ev(1, "down", aim(0, 0))]);
+  const moved = host.frame([ev(1, "move", aim(0.4, 0.3)), ev(1, "up", aim(0.4, 0.3))]);
+
+  const now = (id: number) => moved.quads.find((q) => q.surface.id === id)!.quad.center;
+  const c = now(surfaceOf(host, counter).id);
+  assertEquals(Math.round((c.x - counterQuad.center.x) * 1000), 400);
+  assertEquals(Math.round((c.y - counterQuad.center.y) * 1000), 300);
+  assertEquals(now(surfaceOf(host, color).id), colorQuad.center, "the other panel stayed put");
+  assertEquals([surfaceOf(host, counter).version, surfaceOf(host, color).version], before, "no app saw input");
+
+  // A click aimed at the moved panel's button still reaches it.
+  const ray = rayTo(moved, host, counter, ...PLUS);
+  host.frame([ev(2, "down", ray), ev(2, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
 Deno.test("simultaneous pointers do not interfere", async () => {
   const { host, counter, color, first } = await boot();
   const a = rayTo(first, host, counter, ...PLUS);
@@ -212,7 +239,8 @@ Deno.test("compositor output is validated before use", () => {
   const v3 = (x = 0) => ({ x, y: 0, z: -2 });
   const quad = { surfaceId: id, center: v3(), width: 1, height: 1 };
   const delivery = { surfaceId: id, event: { pointerId: 1, phase: "down" as const, x: 1, y: 1 } };
-  const ok: FrameResult = { quads: [quad], deliveries: [delivery], cursors: [] };
+  const handle = { center: v3(), width: 1, height: 0.1, kind: "handle" as const };
+  const ok: FrameResult = { quads: [quad], deliveries: [delivery], cursors: [], decorations: [handle] };
   const input = [ev(1, "down")];
   validateFrame(ok, r, input);
 
@@ -230,6 +258,10 @@ Deno.test("compositor output is validated before use", () => {
     ["too many deliveries", { ...ok, deliveries: [delivery, delivery, delivery] }],
     ["Infinite coordinates", { ...ok, deliveries: [{ ...delivery, event: { ...delivery.event, x: Infinity } }] }],
     ["unknown focus", { ...ok, focus: 99 }],
+    ["NaN decoration", { ...ok, decorations: [{ ...handle, center: v3(NaN) }] }],
+    ["zero-size decoration", { ...ok, decorations: [{ ...handle, height: 0 }] }],
+    ["huge decoration", { ...ok, decorations: [{ ...handle, width: 1e6 }] }],
+    ["too many decorations", { ...ok, decorations: Array(SURFACE_LIMITS.maxSurfaces + 1).fill(handle) }],
     ["NaN cursor", {
       ...ok,
       cursors: [{ pointerId: 1, ray: { origin: v3(), direction: v3(NaN) }, end: v3(), hit: false }],

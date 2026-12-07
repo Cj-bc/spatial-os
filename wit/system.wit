@@ -58,12 +58,25 @@ interface compositor {
         hit: bool,
     }
 
+    enum decoration-kind { handle, handle-active }
+
+    /// A solid panel the compositor asks the backend to draw, such as a drag
+    /// handle. It has no surface and never receives pixels from an app.
+    record decoration {
+        center: vec3,
+        width: f32,
+        height: f32,
+        kind: decoration-kind,
+    }
+
     record frame-result {
         /// Back to front.
         quads: list<quad>,
         deliveries: list<delivery>,
         cursors: list<cursor>,
         focus: option<u32>,
+        /// Drawn after the quads.
+        decorations: list<decoration>,
     }
 
     frame: func(surfaces: list<surface-info>, events: list<spatial-event>) -> frame-result;

@@ -2,7 +2,7 @@
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
 import { bindSurfaces, type OwnerId, type Surface, SURFACE_LIMITS, SurfaceRegistry } from "../surfaces/registry.ts";
-import type { Cursor, FrameResult, PointerEvent, Quad, SpatialEvent, SurfaceInfo } from "./types.ts";
+import type { Cursor, Decoration, FrameResult, PointerEvent, Quad, SpatialEvent, SurfaceInfo } from "./types.ts";
 
 export const FRAME_LIMITS = {
   maxEventsPerFrame: 256,
@@ -43,6 +43,7 @@ export interface Frame {
   quads: { surface: Surface; quad: Quad }[];
   cursors: Cursor[];
   focus?: Surface;
+  decorations: Decoration[];
 }
 
 export class FrameError extends Error {
@@ -58,6 +59,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
   if (result.quads.length > SURFACE_LIMITS.maxSurfaces) throw new FrameError("too many quads");
   if (result.deliveries.length > 2 * events.length) throw new FrameError("too many deliveries");
   if (result.cursors.length > FRAME_LIMITS.maxPointers) throw new FrameError("too many cursors");
+  if (result.decorations.length > SURFACE_LIMITS.maxSurfaces) throw new FrameError("too many decorations");
 
   const seen = new Set<number>();
   const quads = result.quads.map((quad) => {
@@ -83,6 +85,14 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     return { owner: surface.owner, event: d.event };
   });
 
+  for (const d of result.decorations) {
+    const max = FRAME_LIMITS.maxQuadExtent;
+    if (!finiteVec(d.center) || !finite(d.width, d.height)) throw new FrameError("non-finite decoration");
+    if (!(d.width > 0 && d.height > 0 && d.width <= max && d.height <= max)) {
+      throw new FrameError("decoration size out of range");
+    }
+  }
+
   for (const c of result.cursors) {
     if (!finiteVec(c.end) || !finiteVec(c.ray.origin) || !finiteVec(c.ray.direction)) {
       throw new FrameError("non-finite cursor");
@@ -94,7 +104,10 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     focus = registry.get(result.focus as Surface["id"]);
     if (!focus) throw new FrameError(`focus on unknown surface ${result.focus}`);
   }
-  return { frame: { quads, cursors: result.cursors, focus } satisfies Frame, deliveries };
+  return {
+    frame: { quads, cursors: result.cursors, focus, decorations: result.decorations } satisfies Frame,
+    deliveries,
+  };
 }
 
 export interface HostEvents {
@@ -163,7 +176,7 @@ export class Host {
       checked = validateFrame(this.#compositor.frame(surfaces, events), this.registry, events);
     } catch (e) {
       this.#events.onFault?.("compositor", e);
-      return { quads: [], cursors: [] };
+      return { quads: [], cursors: [], decorations: [] };
     }
 
     for (const { owner, event } of checked.deliveries) {

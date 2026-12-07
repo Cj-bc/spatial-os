@@ -5,7 +5,9 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use exports::spatial::system::compositor::{Cursor, Delivery, FrameResult, Guest};
+use exports::spatial::system::compositor::{
+    Cursor, Decoration, DecorationKind, Delivery, FrameResult, Guest,
+};
 use spatial::system::types::{
     PointerEvent, PointerPhase, Quad, Ray, SpatialEvent, SurfaceInfo, Vec3,
 };
@@ -15,8 +17,17 @@ wit_bindgen::generate!({ world: "compositor-component", path: "../../wit" });
 /// Length of a ray drawn when it hits nothing.
 const MISS_LENGTH: f32 = 3.0;
 
-/// Placement policy. The default build puts panels side by side; the `vertical`
-/// build is the replacement compositor that stacks them.
+/// The drag handle is a bar just above each panel, as wide as the panel.
+const HANDLE_HEIGHT: f32 = 0.07;
+const HANDLE_GAP: f32 = 0.01;
+
+/// Dragging cannot take a panel farther than this from the reference origin, so a
+/// stray ray cannot throw a panel out of reach.
+const MAX_DISTANCE: f32 = 6.0;
+
+/// Initial placement policy. The default build puts panels side by side; the `vertical`
+/// build is the replacement compositor that stacks them. A panel that has been dragged
+/// keeps its own position; see `State::placements`.
 fn layout(surfaces: &[SurfaceInfo]) -> Vec<Quad> {
     const PANEL_WIDTH: f32 = 0.8;
     const GAP: f32 = 0.2;
@@ -59,45 +70,111 @@ struct Hit {
     y: f32,
 }
 
-/// Intersects a ray with a quad's plane. `bounded` rejects points outside the panel,
-/// which is how hit testing works; captured pointers keep mapping outside it.
-fn intersect(quad: &Quad, surface: &SurfaceInfo, ray: &Ray, bounded: bool) -> Option<Hit> {
+/// Where a ray meets the plane of an axis-aligned rectangle. `u` and `v` run from 0 to 1
+/// from the rectangle's top-left corner.
+struct PlaneHit {
+    t: f32,
+    point: Vec3,
+    u: f32,
+    v: f32,
+}
+
+fn plane_hit(center: &Vec3, width: f32, height: f32, ray: &Ray) -> Option<PlaneHit> {
     let d = &ray.direction;
     let o = &ray.origin;
     if d.z == 0.0 {
         return None;
     }
-    let t = (quad.center.z - o.z) / d.z;
+    let t = (center.z - o.z) / d.z;
     if !(t > 0.0 && t.is_finite()) {
         return None;
     }
     let point = Vec3 {
         x: o.x + t * d.x,
         y: o.y + t * d.y,
-        z: quad.center.z,
+        z: center.z,
     };
-    let left = quad.center.x - quad.width / 2.0;
-    let top = quad.center.y + quad.height / 2.0;
-    let u = (point.x - left) / quad.width;
-    let v = (top - point.y) / quad.height;
-    if bounded && !((0.0..=1.0).contains(&u) && (0.0..=1.0).contains(&v)) {
+    if !(point.x.is_finite() && point.y.is_finite()) {
+        return None;
+    }
+    Some(PlaneHit {
+        t,
+        point,
+        u: (point.x - (center.x - width / 2.0)) / width,
+        v: ((center.y + height / 2.0) - point.y) / height,
+    })
+}
+
+fn inside(h: &PlaneHit) -> bool {
+    (0.0..=1.0).contains(&h.u) && (0.0..=1.0).contains(&h.v)
+}
+
+/// Intersects a ray with a quad's plane. `bounded` rejects points outside the panel,
+/// which is how hit testing works; captured pointers keep mapping outside it.
+fn intersect(quad: &Quad, surface: &SurfaceInfo, ray: &Ray, bounded: bool) -> Option<Hit> {
+    let h = plane_hit(&quad.center, quad.width, quad.height, ray)?;
+    if bounded && !inside(&h) {
         return None;
     }
     Some(Hit {
         surface_id: quad.surface_id,
-        t,
-        point,
-        x: u * surface.width as f32,
-        y: v * surface.height as f32,
+        t: h.t,
+        point: h.point,
+        x: h.u * surface.width as f32,
+        y: h.v * surface.height as f32,
     })
 }
 
-fn nearest_hit(quads: &[Quad], surfaces: &[SurfaceInfo], ray: &Ray) -> Option<Hit> {
-    quads
+/// Center, width and height of the drag handle belonging to a panel.
+fn handle_rect(quad: &Quad) -> (Vec3, f32, f32) {
+    (
+        Vec3 {
+            x: quad.center.x,
+            y: quad.center.y + quad.height / 2.0 + HANDLE_GAP + HANDLE_HEIGHT / 2.0,
+            z: quad.center.z,
+        },
+        quad.width,
+        HANDLE_HEIGHT,
+    )
+}
+
+/// What a ray points at first: a panel's content or its drag handle.
+enum Target {
+    Content(Hit),
+    Handle {
+        surface_id: u32,
+        t: f32,
+        point: Vec3,
+    },
+}
+
+impl Target {
+    fn t(&self) -> f32 {
+        match self {
+            Target::Content(h) => h.t,
+            Target::Handle { t, .. } => *t,
+        }
+    }
+}
+
+fn nearest_target(quads: &[Quad], surfaces: &[SurfaceInfo], ray: &Ray) -> Option<Target> {
+    let content = quads
         .iter()
         .zip(surfaces)
         .filter_map(|(q, s)| intersect(q, s, ray, true))
-        .min_by(|a, b| a.t.total_cmp(&b.t))
+        .map(Target::Content);
+    let handles = quads.iter().filter_map(|q| {
+        let (c, w, h) = handle_rect(q);
+        let hit = plane_hit(&c, w, h, ray).filter(inside)?;
+        Some(Target::Handle {
+            surface_id: q.surface_id,
+            t: hit.t,
+            point: hit.point,
+        })
+    });
+    content
+        .chain(handles)
+        .min_by(|a, b| a.t().total_cmp(&b.t()))
 }
 
 fn at(ray: &Ray, t: f32) -> Vec3 {
@@ -111,11 +188,25 @@ fn at(ray: &Ray, t: f32) -> Vec3 {
     }
 }
 
-/// A pointer is either hovering or captured by the surface it went down on.
+/// A pointer is hovering, captured by the surface it went down on, or dragging a
+/// panel by its handle. A drag keeps the offset from the panel's center to the point
+/// that was grabbed, so the panel does not jump to the ray.
 #[derive(Clone, Copy)]
 enum Grip {
     Free,
     Captured { surface_id: u32, x: f32, y: f32 },
+    Dragging { surface_id: u32, dx: f32, dy: f32 },
+}
+
+impl Grip {
+    fn surface_id(self) -> Option<u32> {
+        match self {
+            Grip::Free => None,
+            Grip::Captured { surface_id, .. } | Grip::Dragging { surface_id, .. } => {
+                Some(surface_id)
+            }
+        }
+    }
 }
 
 struct Pointer {
@@ -127,28 +218,53 @@ struct Pointer {
 struct State {
     pointers: BTreeMap<u32, Pointer>,
     focus: Option<u32>,
+    /// Where each live panel's center is. A panel gets its slot from `layout` when it
+    /// first appears and keeps it, or wherever the user dragged it, until it goes away.
+    placements: BTreeMap<u32, Vec3>,
+}
+
+fn find<'a>(
+    quads: &'a [Quad],
+    surfaces: &'a [SurfaceInfo],
+    id: u32,
+) -> Option<(&'a Quad, &'a SurfaceInfo)> {
+    quads.iter().zip(surfaces).find(|(q, _)| q.surface_id == id)
 }
 
 impl State {
+    /// Panels in surface-ID order at their current positions.
+    fn place(&mut self, surfaces: &[SurfaceInfo]) -> Vec<Quad> {
+        let slots = layout(surfaces);
+        self.placements
+            .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
+        slots
+            .into_iter()
+            .map(|slot| {
+                let center = *self
+                    .placements
+                    .entry(slot.surface_id)
+                    .or_insert(slot.center);
+                Quad { center, ..slot }
+            })
+            .collect()
+    }
+
     fn frame(&mut self, mut surfaces: Vec<SurfaceInfo>, events: Vec<SpatialEvent>) -> FrameResult {
         surfaces.sort_by_key(|s| s.id);
-        let quads = layout(&surfaces);
-        let find = |id: u32| {
-            quads
-                .iter()
-                .zip(&surfaces)
-                .find(|(q, _)| q.surface_id == id)
-        };
+        let mut quads = self.place(&surfaces);
 
-        // A surface that went away releases its captures and focus.
+        // A surface that went away releases its captures, drags and focus.
         for p in self.pointers.values_mut() {
-            if let Grip::Captured { surface_id, .. } = p.grip
-                && find(surface_id).is_none()
+            if let Some(id) = p.grip.surface_id()
+                && find(&quads, &surfaces, id).is_none()
             {
                 p.grip = Grip::Free;
             }
         }
-        if self.focus.is_some_and(|f| find(f).is_none()) {
+        if self
+            .focus
+            .is_some_and(|f| find(&quads, &surfaces, f).is_none())
+        {
             self.focus = None;
         }
 
@@ -187,25 +303,62 @@ impl State {
             }
             match (ev.phase, pointer.grip) {
                 (PointerPhase::Down, grip) => {
-                    // A second down without an up supersedes the first press.
+                    // A second down without an up supersedes the first press or drag.
                     if let Grip::Captured { surface_id, x, y } = grip {
                         deliver(surface_id, id, PointerPhase::Cancel, x, y);
-                        pointer.grip = Grip::Free;
                     }
+                    pointer.grip = Grip::Free;
                     let Some(ray) = &ev.target_ray else { continue };
-                    if let Some(h) = nearest_hit(&quads, &surfaces, ray) {
-                        pointer.grip = Grip::Captured {
-                            surface_id: h.surface_id,
-                            x: h.x,
-                            y: h.y,
+                    match nearest_target(&quads, &surfaces, ray) {
+                        Some(Target::Content(h)) => {
+                            pointer.grip = Grip::Captured {
+                                surface_id: h.surface_id,
+                                x: h.x,
+                                y: h.y,
+                            };
+                            self.focus = Some(h.surface_id);
+                            deliver(h.surface_id, id, PointerPhase::Down, h.x, h.y);
+                        }
+                        // The handle belongs to the compositor: the app is told nothing.
+                        Some(Target::Handle {
+                            surface_id, point, ..
+                        }) => {
+                            let (q, _) = find(&quads, &surfaces, surface_id)
+                                .expect("handles belong to live panels");
+                            pointer.grip = Grip::Dragging {
+                                surface_id,
+                                dx: point.x - q.center.x,
+                                dy: point.y - q.center.y,
+                            };
+                            self.focus = Some(surface_id);
+                        }
+                        None => {}
+                    }
+                }
+                (PointerPhase::Move | PointerPhase::Up, Grip::Dragging { surface_id, dx, dy }) => {
+                    if ev.phase == PointerPhase::Up {
+                        pointer.grip = Grip::Free;
+                    } else if let Some(ray) = &ev.target_ray
+                        && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
+                        && let Some(h) = plane_hit(&q.center, q.width, q.height, ray)
+                    {
+                        let mut c = Vec3 {
+                            x: h.point.x - dx,
+                            y: h.point.y - dy,
+                            z: q.center.z,
                         };
-                        self.focus = Some(h.surface_id);
-                        deliver(h.surface_id, id, PointerPhase::Down, h.x, h.y);
+                        let len = (c.x * c.x + c.y * c.y + c.z * c.z).sqrt();
+                        if len > MAX_DISTANCE {
+                            let s = MAX_DISTANCE / len;
+                            (c.x, c.y, c.z) = (c.x * s, c.y * s, c.z * s);
+                        }
+                        q.center = c;
+                        self.placements.insert(surface_id, c);
                     }
                 }
                 (PointerPhase::Move | PointerPhase::Up, Grip::Captured { surface_id, x, y }) => {
-                    let (q, s) =
-                        find(surface_id).expect("captures on vanished surfaces were released");
+                    let (q, s) = find(&quads, &surfaces, surface_id)
+                        .expect("captures on vanished surfaces were released");
                     let (x, y) = match &ev.target_ray {
                         Some(ray) => intersect(q, s, ray, false).map_or((x, y), |h| (h.x, h.y)),
                         None => (x, y),
@@ -227,14 +380,18 @@ impl State {
             .iter()
             .filter_map(|(&pointer_id, p)| {
                 let ray = p.ray?;
-                let hit = match p.grip {
-                    Grip::Captured { surface_id, .. } => {
-                        find(surface_id).and_then(|(q, s)| intersect(q, s, &ray, false))
-                    }
-                    Grip::Free => nearest_hit(&quads, &surfaces, &ray),
+                // Where the ray ends. A held pointer keeps following its panel's plane.
+                let end = match p.grip.surface_id() {
+                    Some(id) => find(&quads, &surfaces, id)
+                        .and_then(|(q, s)| intersect(q, s, &ray, false))
+                        .map(|h| h.point),
+                    None => nearest_target(&quads, &surfaces, &ray).map(|t| match t {
+                        Target::Content(h) => h.point,
+                        Target::Handle { point, .. } => point,
+                    }),
                 };
-                let (end, hit) = match hit {
-                    Some(h) => (h.point, true),
+                let (end, hit) = match end {
+                    Some(point) => (point, true),
                     None => (at(&ray, MISS_LENGTH), false),
                 };
                 Some(Cursor {
@@ -254,11 +411,38 @@ impl State {
             quads.push(focused);
         }
 
+        let dragged: Vec<u32> = self
+            .pointers
+            .values()
+            .filter_map(|p| match p.grip {
+                Grip::Dragging { surface_id, .. } => Some(surface_id),
+                _ => None,
+            })
+            .collect();
+        let decorations = quads
+            .iter()
+            .map(|q| {
+                let (center, width, height) = handle_rect(q);
+                let held = dragged.contains(&q.surface_id);
+                Decoration {
+                    center,
+                    width,
+                    height,
+                    kind: if held {
+                        DecorationKind::HandleActive
+                    } else {
+                        DecorationKind::Handle
+                    },
+                }
+            })
+            .collect();
+
         FrameResult {
             quads,
             deliveries,
             cursors,
             focus: self.focus,
+            decorations,
         }
     }
 }
@@ -425,7 +609,234 @@ mod tests {
                 z: -1.0,
             },
         };
-        assert_eq!(nearest_hit(&[far, near], &s, &ray).unwrap().surface_id, 2);
+        match nearest_target(&[far, near], &s, &ray) {
+            Some(Target::Content(h)) => assert_eq!(h.surface_id, 2),
+            _ => panic!("expected a content hit"),
+        }
+    }
+
+    /// Ray from the origin toward the drag handle of surface `id` at its default
+    /// position, offset by `dx` metres sideways.
+    fn ray_to_handle(id: u32, dx: f32) -> Ray {
+        let q = layout(&surfaces())
+            .into_iter()
+            .find(|q| q.surface_id == id)
+            .unwrap();
+        let (c, _, _) = handle_rect(&q);
+        Ray {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            direction: Vec3 {
+                x: c.x + dx,
+                y: c.y,
+                z: c.z,
+            },
+        }
+    }
+
+    fn center_of(r: &FrameResult, id: u32) -> Vec3 {
+        r.quads.iter().find(|q| q.surface_id == id).unwrap().center
+    }
+
+    /// A ray along `base` that is shifted by (dx, dy) metres at the panel plane.
+    fn shifted(base: Ray, dx: f32, dy: f32) -> Ray {
+        Ray {
+            origin: base.origin,
+            direction: Vec3 {
+                x: base.direction.x + dx,
+                y: base.direction.y + dy,
+                z: base.direction.z,
+            },
+        }
+    }
+
+    #[test]
+    fn handle_sits_above_its_panel_and_is_not_content() {
+        let r = State::default().frame(surfaces(), vec![]);
+        for q in &r.quads {
+            let d = r
+                .decorations
+                .iter()
+                .find(|d| (d.center.x - q.center.x).abs() < 1e-6)
+                .unwrap();
+            assert!(d.center.y - d.height / 2.0 >= q.center.y + q.height / 2.0);
+            assert_eq!(d.width, q.width);
+        }
+        assert_eq!(r.decorations.len(), 2);
+    }
+
+    #[test]
+    fn pressing_a_handle_drags_without_telling_the_app() {
+        let mut st = State::default();
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(ray_to_handle(1, 0.0)))],
+        );
+        assert!(r.deliveries.is_empty());
+        assert_eq!(r.focus, Some(1));
+        assert!(
+            r.decorations
+                .iter()
+                .any(|d| matches!(d.kind, DecorationKind::HandleActive))
+        );
+        let before = center_of(&r, 1);
+        let moved = shifted(ray_to_handle(1, 0.0), 0.0, 0.0);
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(moved))]);
+        assert!(r.deliveries.is_empty());
+        let after = center_of(&r, 1);
+        assert!((after.x - before.x).abs() < 1e-4 && (after.y - before.y).abs() < 1e-4);
+    }
+
+    #[test]
+    fn drag_keeps_the_grab_offset_and_survives_release() {
+        let mut st = State::default();
+        // Grab the handle 0.1 m right of its center.
+        let grab = ray_to_handle(1, 0.1);
+        let start = center_of(&st.frame(surfaces(), vec![]), 1);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        // The ray moves 0.5 m right and 0.25 m up at the panel plane. Test rays are
+        // unnormalized and point at the plane with t = 1, so a shift is in metres there.
+        let r = st.frame(
+            surfaces(),
+            vec![
+                ev(1, PointerPhase::Move, Some(shifted(grab, 0.5, 0.25))),
+                ev(1, PointerPhase::Up, Some(shifted(grab, 0.5, 0.25))),
+            ],
+        );
+        let c = center_of(&r, 1);
+        assert!(
+            (c.x - (start.x + 0.5)).abs() < 1e-3,
+            "x {} vs {}",
+            c.x,
+            start.x
+        );
+        assert!(
+            (c.y - (start.y + 0.25)).abs() < 1e-3,
+            "y {} vs {}",
+            c.y,
+            start.y
+        );
+        assert_eq!(c.z, start.z);
+        assert!(
+            r.decorations
+                .iter()
+                .all(|d| matches!(d.kind, DecorationKind::Handle)),
+            "release ends the drag"
+        );
+        // The panel stays where it was dropped, and the other one did not move.
+        let r = st.frame(surfaces(), vec![]);
+        assert_eq!(center_of(&r, 1).x, c.x);
+        assert_eq!(center_of(&r, 2).x, layout(&surfaces())[1].center.x);
+    }
+
+    #[test]
+    fn moved_panel_is_hit_at_its_new_place() {
+        let mut st = State::default();
+        let grab = ray_to_handle(1, 0.0);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        st.frame(
+            surfaces(),
+            vec![
+                ev(1, PointerPhase::Move, Some(shifted(grab, 0.0, -1.0))),
+                ev(1, PointerPhase::Up, Some(shifted(grab, 0.0, -1.0))),
+            ],
+        );
+        let c = center_of(&st.frame(surfaces(), vec![]), 1);
+        let aim = Ray {
+            origin: Vec3 {
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+            },
+            direction: c,
+        };
+        let r = st.frame(surfaces(), vec![ev(2, PointerPhase::Down, Some(aim))]);
+        assert_eq!(summary(&r), vec![(1, 2, PointerPhase::Down)]);
+        // Its old spot now hits nothing.
+        let old = ray_to(1, 0.0, 0.0);
+        let r = st.frame(surfaces(), vec![ev(3, PointerPhase::Down, Some(old))]);
+        assert!(r.deliveries.is_empty());
+    }
+
+    #[test]
+    fn cancel_stops_a_drag_and_keeps_the_panel_where_it_is() {
+        let mut st = State::default();
+        let grab = ray_to_handle(1, 0.0);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let r = st.frame(
+            surfaces(),
+            vec![
+                ev(1, PointerPhase::Move, Some(shifted(grab, 0.3, 0.0))),
+                ev(1, PointerPhase::Cancel, None),
+                ev(1, PointerPhase::Move, Some(shifted(grab, 2.0, 0.0))),
+            ],
+        );
+        assert!(r.deliveries.is_empty());
+        let x = center_of(&r, 1).x;
+        assert!((x - (layout(&surfaces())[0].center.x + 0.3)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_drag_cannot_throw_a_panel_out_of_reach() {
+        let mut st = State::default();
+        let grab = ray_to_handle(1, 0.0);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Move, Some(shifted(grab, 500.0, 500.0)))],
+        );
+        let c = center_of(&r, 1);
+        assert!((c.x * c.x + c.y * c.y + c.z * c.z).sqrt() <= MAX_DISTANCE + 1e-3);
+        assert!(c.x.is_finite() && c.y.is_finite() && c.z.is_finite());
+    }
+
+    #[test]
+    fn closing_a_dragged_panel_ends_the_drag_and_forgets_its_place() {
+        let mut st = State::default();
+        let grab = ray_to_handle(1, 0.0);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let only_two = vec![SurfaceInfo {
+            id: 2,
+            width: 256,
+            height: 256,
+        }];
+        let r = st.frame(
+            only_two,
+            vec![ev(1, PointerPhase::Move, Some(shifted(grab, 1.0, 0.0)))],
+        );
+        assert_eq!(r.focus, None);
+        assert_eq!(r.quads.len(), 1);
+        assert_eq!(st.placements.len(), 1);
+    }
+
+    #[test]
+    fn two_pointers_drag_two_panels_independently() {
+        let mut st = State::default();
+        let (g1, g2) = (ray_to_handle(1, 0.0), ray_to_handle(2, 0.0));
+        st.frame(
+            surfaces(),
+            vec![
+                ev(1, PointerPhase::Down, Some(g1)),
+                ev(2, PointerPhase::Down, Some(g2)),
+            ],
+        );
+        let r = st.frame(
+            surfaces(),
+            vec![
+                ev(1, PointerPhase::Move, Some(shifted(g1, 0.0, 0.5))),
+                ev(2, PointerPhase::Move, Some(shifted(g2, 0.0, -0.5))),
+            ],
+        );
+        let (a, b) = (center_of(&r, 1), center_of(&r, 2));
+        let (da, db) = (
+            &layout(&surfaces())[0].center,
+            &layout(&surfaces())[1].center,
+        );
+        assert!((a.y - (da.y + 0.5)).abs() < 1e-3);
+        assert!((b.y - (db.y - 0.5)).abs() < 1e-3);
     }
 
     #[test]

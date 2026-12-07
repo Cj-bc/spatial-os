@@ -41,9 +41,17 @@ export interface Cursor {
   end: Vec3;
   hit: boolean;
 }
+export type DecorationKind = "handle" | "handle-active";
+export interface Decoration {
+  center: Vec3;
+  width: number;
+  height: number;
+  kind: DecorationKind;
+}
 export interface FrameResult {
   quads: Quad[];
   deliveries: Delivery[];
   cursors: Cursor[];
   focus?: number;
+  decorations: Decoration[];
 }

@@ -80,11 +80,13 @@ host/hardware ──events──▶ host/runtime ──frame(surfaces, events)�
 ```
 
 - **`wit/system.wit`** is the contract. Apps get the `app` world: they import `surfaces` and export `application`. The compositor gets `compositor-component`: it imports nothing and exports `frame`.
-- **Compositor** (`components/compositor`) owns placement, hit testing, pointer capture, focus and draw order. Each frame it receives a surface snapshot and ordered input, and returns quads, per-surface deliveries, cursors and focus. Nothing calls back into it during a frame, so there is no reentrancy.
+- **Compositor** (`components/compositor`) owns placement, hit testing, pointer capture, focus and draw order. Each frame it receives a surface snapshot and ordered input, and returns quads, per-surface deliveries, cursors, focus and decorations. Nothing calls back into it during a frame, so there is no reentrancy.
 - **Apps** (`components/apps/*`) draw their own 256×256 RGBA pixels with a shared bitmap-font helper (`components/gfx`). A click is a down and an up inside the same button. A cancel resets it.
 - **Host runtime** (`host/runtime/host.ts`) instantiates each component with an import object built for that instance. It calls the compositor once per frame, rejects bad output, delivers events to the owning app, and applies launches and terminations at the start of the next frame.
 - **Surface registry** (`host/surfaces/registry.ts`) assigns surface IDs that are never reused and keeps them away from apps. It checks dimensions, exact byte counts and quotas, and ties every surface to its owner.
 - **Hardware backend** (`host/hardware`) turns XR input sources or the mouse into rays and ordered edges, and draws the validated frame in WebGL2. It makes no placement or hit decisions. XR renders both eyes from the same compositor output.
+
+Dragging. Every panel has a handle bar above it, which the compositor returns as a decoration (a solid rectangle with no surface). A press on the handle starts a drag, and the app is told nothing. The panel keeps the offset between its center and the grabbed point, follows the ray on its own plane, and stays where it was dropped. The compositor limits how far from the origin a panel can go. A cancel, a removed pointer or a closed app ends the drag. Panels get their first position from the layout policy and keep it afterwards.
 
 Input semantics. `selectstart` and `selectend` become down and up, carrying the ray from the event's own frame. `select` is ignored. Edges keep their arrival order and come before the frame's pose samples, so a press and release between frames survive. Removing a source, losing tracking, hiding the session or ending it sends a cancel. An up with no matching down afterwards is dropped. Pointer IDs come from the `XRInputSource` object and stay stable for the session. Rays use `targetRaySpace` pointing along local -Z, never the grip or hand joints.
 
@@ -107,7 +109,7 @@ What is not claimed:
 
 - **This is not isolation from hostile code.** WIT is an interface, not a security boundary. Every component runs on the page's main thread, so a component that loops forever hangs the page. There are no memory limits or execution budgets. The jco glue and the browser are trusted.
 - **The compositor is privileged.** It sees all surfaces and all input. It is not a general app.
-- **Next steps.** In this order: window dragging, panel orientation (panels face the viewer), then zero-copy textures. After those come worker isolation, execution budgets, memory limits and a permissions UI, which are needed before running code that is not built from this repo.
+- **Next steps.** In this order: panel orientation (panels face the viewer), then zero-copy textures. Window dragging is implemented and covered by tests, but not yet tried on the Quest 3. After those come worker isolation, execution budgets, memory limits and a permissions UI, which are needed before running code that is not built from this repo.
 
 ## Verification status
 

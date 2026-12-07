@@ -175,8 +175,16 @@ export class Renderer {
         outline.push(c.x + x * (w / 2 + m), c.y + y * (h / 2 + m), c.z);
       }
     }
+    // Decorations are solid strips of four vertices each, after everything else in the buffer.
+    const decorations: number[] = [];
+    for (const { center: c, width: w, height: h } of frame.decorations) {
+      for (const [x, y] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
+        decorations.push(c.x + x * (w / 2), c.y + y * (h / 2), c.z);
+      }
+    }
+    const decorationBase = (lines.length + points.length + outline.length) / 3;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.#lineBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...lines, ...points, ...outline]), gl.STREAM_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...lines, ...points, ...outline, ...decorations]), gl.STREAM_DRAW);
 
     for (const v of views) {
       gl.viewport(v.viewport.x, v.viewport.y, v.viewport.width, v.viewport.height);
@@ -196,6 +204,11 @@ export class Renderer {
       gl.bindVertexArray(this.#lineVao);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.#line, "viewProj"), false, viewProj);
       const tint = gl.getUniformLocation(this.#line, "tint");
+      frame.decorations.forEach((d, i) => {
+        if (d.kind === "handle-active") gl.uniform4f(tint, 1.0, 0.85, 0.2, 1);
+        else gl.uniform4f(tint, 0.25, 0.28, 0.36, 1);
+        gl.drawArrays(gl.TRIANGLE_STRIP, decorationBase + i * 4, 4);
+      });
       gl.uniform4f(tint, 0.9, 0.9, 1.0, 1);
       gl.drawArrays(gl.LINES, 0, lines.length / 3);
       frame.cursors.forEach((c, i) => {
