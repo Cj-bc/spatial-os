@@ -123,6 +123,28 @@ const HANDLE_GAP: f32 = 0.01;
 const MAX_DISTANCE: f32 = 6.0;
 const MIN_DISTANCE: f32 = 0.5;
 
+/// A drag is amplified so a small movement of the hand goes a long way. Turning the ray
+/// swings the grabbed point by ANGLE_GAIN times as much; moving the hand along the grab
+/// direction changes the grabbed point's distance by DEPTH_GAIN times the movement.
+const ANGLE_GAIN: f32 = 1.5;
+const DEPTH_GAIN: f32 = 4.0;
+
+/// Where the grabbed point is when the pointer has moved from `grab` to `ray`, given that
+/// it was `range` from the grab ray's origin. `None` if the ray has no direction.
+fn drag_point(grab: &Ray, range: f32, ray: &Ray) -> Option<Vec3> {
+    let d0 = normalize(grab.direction)?;
+    let d1 = normalize(ray.direction)?;
+    let dir = normalize(add(d0, scale(sub(d1, d0), ANGLE_GAIN)))?;
+    let range = (range + DEPTH_GAIN * dot(sub(ray.origin, grab.origin), d0)).max(0.0);
+    Some(at(
+        &Ray {
+            origin: ray.origin,
+            direction: dir,
+        },
+        range,
+    ))
+}
+
 /// Keeps a dragged panel's center within reach of the origin, along its own direction.
 fn clamp_reach(c: Vec3) -> Vec3 {
     let l = len(c);
@@ -316,6 +338,8 @@ enum Grip {
     Dragging {
         surface_id: u32,
         offset: Vec3,
+        /// The ray the handle was grabbed with, and how far along it the point was.
+        grab: Ray,
         range: f32,
     },
 }
@@ -454,6 +478,7 @@ impl State {
                             pointer.grip = Grip::Dragging {
                                 surface_id,
                                 offset: sub(point, q.center),
+                                grab: *ray,
                                 range: len(sub(point, ray.origin)),
                             };
                             self.focus = Some(surface_id);
@@ -466,6 +491,7 @@ impl State {
                     Grip::Dragging {
                         surface_id,
                         offset,
+                        grab,
                         range,
                     },
                 ) => {
@@ -473,10 +499,9 @@ impl State {
                         pointer.grip = Grip::Free;
                     } else if let Some(ray) = &ev.target_ray
                         && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
-                        && normalize(ray.direction).is_some()
+                        && let Some(point) = drag_point(&grab, range, ray)
                     {
-                        // The grabbed point rides the ray at the distance it was grabbed.
-                        let center = sub(at(ray, range), offset);
+                        let center = sub(point, offset);
                         if center.x.is_finite() && center.y.is_finite() && center.z.is_finite() {
                             let center = clamp_reach(center);
                             q.center = center;
@@ -513,7 +538,7 @@ impl State {
                 // content maps onto the panel's plane even outside its edges, and a drag
                 // rides at the distance it grabbed.
                 let end = match p.grip {
-                    Grip::Dragging { range, .. } => Some(at(&ray, range)),
+                    Grip::Dragging { grab, range, .. } => drag_point(&grab, range, &ray),
                     Grip::Captured { surface_id, .. } => find(&quads, &surfaces, surface_id)
                         .and_then(|(q, s)| intersect(q, s, &ray, false))
                         .map(|h| h.point),
@@ -1082,19 +1107,68 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_moves_the_panel_so_the_grabbed_point_stays_under_the_ray() {
+    fn a_drag_swings_the_grabbed_point_further_than_the_ray_turns() {
         let d = a_drag();
         let p = add(quad_of(&d.after, 1).center, d.offset);
-        let on_ray = normalize(d.to.direction).unwrap();
+        let d0 = normalize(ray_to_handle(1, 0.1).direction).unwrap();
+        let d1 = normalize(d.to.direction).unwrap();
+        // The deviation from the grabbed direction is multiplied by ANGLE_GAIN.
+        let want = normalize(add(d0, scale(sub(d1, d0), ANGLE_GAIN))).unwrap();
         assert!(
-            near(normalize(p).unwrap(), on_ray),
+            near(normalize(p).unwrap(), want),
             "grabbed point {:?}",
             dbg3(p)
         );
     }
 
     #[test]
-    fn a_drag_keeps_the_grabbed_point_at_the_distance_it_was_grabbed() {
+    fn a_drag_that_does_not_move_the_ray_leaves_the_panel_where_it_is() {
+        let grab = ray_to_handle(1, 0.1);
+        let d = drag_panel_one(grab, grab);
+        assert!(near(quad_of(&d.after, 1).center, d.before.center));
+    }
+
+    /// The grab ray with its origin moved by `by`, still pointing the same way.
+    fn hand_moved(grab: &Ray, by: Vec3) -> Ray {
+        Ray {
+            origin: add(grab.origin, by),
+            direction: grab.direction,
+        }
+    }
+
+    #[test]
+    fn pushing_the_hand_along_the_ray_sends_the_panel_further_away() {
+        let grab = ray_to_handle(1, 0.0);
+        let along = normalize(grab.direction).unwrap();
+        let push = 0.2;
+        let d = drag_panel_one(grab, hand_moved(&grab, scale(along, push)));
+        let p = add(quad_of(&d.after, 1).center, d.offset);
+        // The grabbed point is where the hand now is, plus the range grown by the gain.
+        let want = push + DEPTH_GAIN * push + d.range;
+        assert!((len(p) - want).abs() < 1e-3, "{} vs {}", len(p), want);
+    }
+
+    #[test]
+    fn pulling_the_hand_back_brings_the_panel_closer() {
+        let grab = ray_to_handle(1, 0.0);
+        let along = normalize(grab.direction).unwrap();
+        let d = drag_panel_one(grab, hand_moved(&grab, scale(along, -0.1)));
+        let p = add(quad_of(&d.after, 1).center, d.offset);
+        assert!(len(p) < d.range);
+    }
+
+    #[test]
+    fn a_drag_never_pulls_the_grabbed_point_behind_the_hand() {
+        let grab = ray_to_handle(1, 0.0);
+        let along = normalize(grab.direction).unwrap();
+        let d = drag_panel_one(grab, hand_moved(&grab, scale(along, -50.0)));
+        let c = quad_of(&d.after, 1).center;
+        assert!(c.x.is_finite() && c.y.is_finite() && c.z.is_finite());
+        assert!(len(c) >= MIN_DISTANCE - 1e-3);
+    }
+
+    #[test]
+    fn a_drag_with_a_still_hand_keeps_the_grabbed_point_at_the_distance_it_was_grabbed() {
         let d = a_drag();
         let p = add(quad_of(&d.after, 1).center, d.offset);
         assert!((len(p) - d.range).abs() < 1e-3, "{} vs {}", len(p), d.range);
@@ -1278,11 +1352,15 @@ mod tests {
                 ev(2, PointerPhase::Move, Some(t2)),
             ],
         );
-        for (id, o, t) in [(1, o1, t1), (2, o2, t2)] {
+        for (id, o, g, t) in [(1, o1, g1, t1), (2, o2, g2, t2)] {
             let p = add(center_of(&r, id), o);
-            let on_ray = normalize(t.direction).unwrap();
+            let (d0, d1) = (
+                normalize(g.direction).unwrap(),
+                normalize(t.direction).unwrap(),
+            );
+            let want = normalize(add(d0, scale(sub(d1, d0), ANGLE_GAIN))).unwrap();
             assert!(
-                near(normalize(p).unwrap(), on_ray),
+                near(normalize(p).unwrap(), want),
                 "panel {id} follows its own pointer"
             );
         }
