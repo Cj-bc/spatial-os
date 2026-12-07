@@ -124,10 +124,8 @@ const MAX_DISTANCE: f32 = 6.0;
 const MIN_DISTANCE: f32 = 0.5;
 
 /// A drag is amplified so a small movement of the hand goes a long way. Turning the ray
-/// swings the grabbed point by ANGLE_GAIN times the angle; reaching out or pulling in
-/// changes the grabbed point's distance by DEPTH_GAIN times the change in how far the hand
-/// is from the reference origin (where the viewer started). Swinging an arm sideways keeps
-/// that distance, so it does not push or pull the panel.
+/// swings the grabbed point by ANGLE_GAIN times the angle; moving the hand along the ray
+/// changes the grabbed point's distance by DEPTH_GAIN times that movement.
 const ANGLE_GAIN: f32 = 1.5;
 const DEPTH_GAIN: f32 = 4.0;
 
@@ -143,14 +141,28 @@ fn swing(d0: Vec3, d1: Vec3) -> Vec3 {
     add(scale(d0, a.cos()), scale(side, a.sin()))
 }
 
-/// Where the grabbed point is when the pointer has moved from `grab` to `ray`, given that
-/// it was `range` from the grab ray's origin. `None` if the ray has no direction.
+/// The grabbed point's distance from the hand after the hand moves from `last` to `ray`.
+/// Only movement along the ray counts, taken frame by frame along the direction halfway
+/// between the two rays. A hand ray points from the shoulder through the hand, so an arm
+/// swinging about the shoulder moves the hand across the ray, and that does not push or
+/// pull. The distance stays within reach, so a push past the limit does not wind up.
+fn pushed(range: f32, last: &Ray, ray: &Ray) -> f32 {
+    let Some(mid) = normalize(last.direction)
+        .zip(normalize(ray.direction))
+        .and_then(|(a, b)| normalize(add(a, b)))
+    else {
+        return range;
+    };
+    let push = dot(sub(ray.origin, last.origin), mid);
+    (range + DEPTH_GAIN * push).clamp(0.0, MAX_DISTANCE)
+}
+
+/// Where the grabbed point is, `range` along the grab direction swung by the turn from
+/// `grab` to `ray`, from where the hand now is. `None` if the ray has no direction.
 fn drag_point(grab: &Ray, range: f32, ray: &Ray) -> Option<Vec3> {
     let d0 = normalize(grab.direction)?;
     let d1 = normalize(ray.direction)?;
     let dir = swing(d0, d1);
-    let reach = len(ray.origin) - len(grab.origin);
-    let range = (range + DEPTH_GAIN * reach).max(0.0);
     Some(at(
         &Ray {
             origin: ray.origin,
@@ -353,9 +365,12 @@ enum Grip {
     Dragging {
         surface_id: u32,
         offset: Vec3,
-        /// The ray the handle was grabbed with, and how far along it the point was.
+        /// The ray the handle was grabbed with; turns are measured from its direction.
         grab: Ray,
+        /// How far the grabbed point is from the hand now, and the ray it was last
+        /// updated with; pushes and pulls are added up frame by frame.
         range: f32,
+        last: Ray,
     },
 }
 
@@ -495,6 +510,7 @@ impl State {
                                 offset: sub(point, q.center),
                                 grab: *ray,
                                 range: len(sub(point, ray.origin)),
+                                last: *ray,
                             };
                             self.focus = Some(surface_id);
                         }
@@ -508,14 +524,26 @@ impl State {
                         offset,
                         grab,
                         range,
+                        last,
                     },
                 ) => {
                     if ev.phase == PointerPhase::Up {
                         pointer.grip = Grip::Free;
                     } else if let Some(ray) = &ev.target_ray
                         && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
+                        && let range = pushed(range, &last, ray)
                         && let Some(point) = drag_point(&grab, range, ray)
                     {
+                        // Push beyond reach is dropped rather than kept, so pulling back
+                        // takes effect at once.
+                        let range = (range - (len(point) - MAX_DISTANCE).max(0.0)).max(0.0);
+                        pointer.grip = Grip::Dragging {
+                            surface_id,
+                            offset,
+                            grab,
+                            range,
+                            last: *ray,
+                        };
                         let center = sub(point, offset);
                         if center.x.is_finite() && center.y.is_finite() && center.z.is_finite() {
                             let center = clamp_reach(center);
@@ -1142,32 +1170,85 @@ mod tests {
         }
     }
 
-    /// Turns a vector a quarter turn about the vertical axis.
-    fn quarter_turn(v: Vec3) -> Vec3 {
-        v3(v.z, v.y, -v.x)
+
+    /// Turns `v` by `deg` degrees about the vertical axis.
+    fn yawed(v: Vec3, deg: f32) -> Vec3 {
+        let (s, c) = deg.to_radians().sin_cos();
+        v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
+    }
+
+    /// Grabs the handle of panel 1 with `grab`, moves through `path` one frame each, and
+    /// returns the grabbed point's distance from the last ray's origin, and the distance it
+    /// had from the grab ray's origin.
+    fn range_after(grab: Ray, path: &[Ray]) -> (f32, f32) {
+        let before = quad_of(&State::default().frame(surfaces(), vec![]), 1);
+        let point = grabbed_point(&before, &grab);
+        let offset = sub(point, before.center);
+        let mut st = State::default();
+        let mut r = st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        for ray in path {
+            r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(*ray))]);
+        }
+        let p = add(quad_of(&r, 1).center, offset);
+        (
+            len(sub(p, path.last().unwrap().origin)),
+            len(sub(point, grab.origin)),
+        )
     }
 
     #[test]
-    fn swinging_the_hand_around_the_body_keeps_the_panel_at_the_same_distance_from_the_hand() {
-        // The hand turns a quarter turn about the viewer, as an arm sweeping sideways does:
-        // it moves along an arc but stays as far from the viewer as before.
-        let hand = v3(0.0, 0.0, -0.4);
-        let grab = aim_from(hand);
-        let (before, to) = (
-            quad_of(&State::default().frame(surfaces(), vec![]), 1),
-            Ray {
-                origin: quarter_turn(grab.origin),
-                direction: quarter_turn(grab.direction),
-            },
-        );
-        let range = len(sub(grabbed_point(&before, &grab), hand));
+    fn swinging_an_arm_about_the_shoulder_keeps_the_panel_at_the_same_distance_from_the_hand() {
+        // A hand ray points from the shoulder through the hand. Swinging the arm sideways,
+        // across the body or away from it, moves the hand along an arc about the shoulder,
+        // which also changes how far the hand is from the viewer's head.
+        let shoulder = v3(0.2, -0.25, 0.0);
+        let (c, _, _) = handle_rect(&layout(&surfaces())[0]);
+        let arm = scale(normalize(sub(c, shoulder)).unwrap(), 0.45);
+        let grab = Ray {
+            origin: add(shoulder, arm),
+            direction: arm,
+        };
+        for side in [1.0, -1.0] {
+            let path: Vec<Ray> = (1..=30)
+                .map(|i| {
+                    let a = yawed(arm, side * 3.0 * i as f32);
+                    Ray {
+                        origin: add(shoulder, a),
+                        direction: a,
+                    }
+                })
+                .collect();
+            let (got, want) = range_after(grab, &path);
+            assert!((got - want).abs() < 1e-3, "side {side}: {got} vs {want}");
+        }
+    }
+
+    #[test]
+    fn a_push_far_past_reach_does_not_wind_up() {
+        // Pushing well beyond the furthest a panel can go and then pulling back a little
+        // brings the panel in at once; it does not first have to unwind the extra push.
+        let grab = aim_from(v3(0.0, 0.0, -0.4));
+        let along = normalize(grab.direction).unwrap();
         let mut st = State::default();
         st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to))]);
-        let offset = sub(grabbed_point(&before, &grab), before.center);
-        let p = add(quad_of(&r, 1).center, offset);
-        let got = len(sub(p, to.origin));
-        assert!((got - range).abs() < 1e-3, "{got} vs {range}");
+        let mv = |st: &mut State, by: f32| {
+            let r = st.frame(
+                surfaces(),
+                vec![ev(
+                    1,
+                    PointerPhase::Move,
+                    Some(hand_moved(&grab, scale(along, by))),
+                )],
+            );
+            len(center_of(&r, 1))
+        };
+        let far = mv(&mut st, 2.0);
+        assert!(
+            (far - MAX_DISTANCE).abs() < 1e-3,
+            "pushed to the limit: {far}"
+        );
+        let pulled = mv(&mut st, 1.9);
+        assert!(pulled < far - 0.2, "{pulled} vs {far}");
     }
 
     #[test]
@@ -1233,19 +1314,10 @@ mod tests {
     #[test]
     fn pulling_the_hand_back_toward_the_body_brings_the_panel_closer() {
         let grab = aim_from(v3(0.0, 0.0, -0.4));
-        let to = Ray {
-            origin: v3(0.0, 0.0, -0.1),
-            direction: grab.direction,
-        };
-        let before = quad_of(&State::default().frame(surfaces(), vec![]), 1);
-        let offset = sub(grabbed_point(&before, &grab), before.center);
-        let range = len(sub(grabbed_point(&before, &grab), grab.origin));
-        let mut st = State::default();
-        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to))]);
-        let p = add(quad_of(&r, 1).center, offset);
+        let along = normalize(grab.direction).unwrap();
+        let (got, range) = range_after(grab, &[hand_moved(&grab, scale(along, -0.3))]);
         let want = range - DEPTH_GAIN * 0.3;
-        assert!((len(sub(p, to.origin)) - want).abs() < 1e-3);
+        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
     }
 
     #[test]
