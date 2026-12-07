@@ -42,6 +42,7 @@ export interface AppExports {
 export interface CompositorExports {
   compositor: { frame(surfaces: SurfaceInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult };
 }
+type CompositorInstance = { name: string; exports: CompositorExports & { _util: { stop(): void } } };
 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
 export type AppModule = ComponentModule<SurfacesImport, AppExports>;
@@ -133,6 +134,8 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
 export interface HostEvents {
   /** A component misbehaved. The host has already contained it. */
   onFault?(what: string, error: unknown): void;
+  /** Apps started or stopped, or the compositor was replaced, at the start of this frame. */
+  onChange?(): void;
 }
 
 export class Host {
@@ -140,11 +143,17 @@ export class Host {
   readonly #apps = new Map<OwnerId, App>();
   /** Lifecycle changes wait for the next frame so no component sees them mid-frame. */
   #lifecycle: (() => void)[] = [];
-  #compositor: CompositorExports["compositor"];
+  #compositor: CompositorInstance;
+  /**
+   * Presses the compositor has started and not yet ended, by pointer and then by app,
+   * with where the last event put them. Kept so the host can cancel them when the
+   * compositor that knows about them goes away.
+   */
+  readonly #pressed = new Map<number, Map<OwnerId, PointerEvent>>();
   #loadCore: CoreLoader;
   #events: HostEvents;
 
-  private constructor(compositor: CompositorExports["compositor"], loadCore: CoreLoader, events: HostEvents) {
+  private constructor(compositor: CompositorInstance, loadCore: CoreLoader, events: HostEvents) {
     this.#compositor = compositor;
     this.#loadCore = loadCore;
     this.#events = events;
@@ -152,7 +161,32 @@ export class Host {
 
   static async create(name: string, compositor: CompositorModule, loadCore: CoreLoader, events: HostEvents = {}) {
     const exports = await compositor.instantiate((p) => loadCore(name, p), {});
-    return new Host(exports.compositor, loadCore, events);
+    return new Host({ name, exports }, loadCore, events);
+  }
+
+  /** Name of the compositor in use. A replacement shows here once it has taken over. */
+  get compositorName(): string {
+    return this.#compositor.name;
+  }
+
+  /**
+   * Instantiates another compositor now; it takes over at the start of the next frame.
+   * It starts with none of the old one's state, so panels go back to its initial
+   * layout, and presses and drags in progress end. Apps get a cancel for every press
+   * the old compositor had delivered and not ended.
+   */
+  async replaceCompositor(name: string, module: CompositorModule): Promise<void> {
+    const exports = await module.instantiate((p) => this.#loadCore(name, p), {});
+    this.#lifecycle.push(() => {
+      const old = this.#compositor;
+      this.#compositor = { name, exports };
+      this.#cancelPresses();
+      try {
+        old.exports._util.stop();
+      } catch (e) {
+        this.#events.onFault?.(old.name, e);
+      }
+    });
   }
 
   /** Instantiates an app now; it is initialized at the start of the next frame. */
@@ -173,6 +207,7 @@ export class Host {
     this.#lifecycle.push(() => {
       const app = this.#apps.get(owner);
       this.#apps.delete(owner);
+      for (const owners of this.#pressed.values()) owners.delete(owner);
       try {
         app?.exports._util.stop();
       } finally {
@@ -190,23 +225,54 @@ export class Host {
    * `planes` are the room's surfaces as the backend knows them, if any.
    */
   frame(input: SpatialEvent[], planes: Plane[] = []): Frame {
-    for (const change of this.#lifecycle.splice(0)) change();
+    const changes = this.#lifecycle.splice(0);
+    for (const change of changes) change();
+    if (changes.length) this.#events.onChange?.();
 
     const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
     const surfaces = this.registry.all().map(({ id, width, height }) => ({ id, width, height }));
     let checked: ReturnType<typeof validateFrame>;
     try {
-      checked = validateFrame(this.#compositor.frame(surfaces, events, planes.slice(0, FRAME_LIMITS.maxPlanes)), this.registry, events);
+      checked = validateFrame(
+        this.#compositor.exports.compositor.frame(surfaces, events, planes.slice(0, FRAME_LIMITS.maxPlanes)),
+        this.registry,
+        events,
+      );
     } catch (e) {
-      this.#events.onFault?.("compositor", e);
+      this.#events.onFault?.(this.#compositor.name, e);
       return { quads: [], cursors: [], decorations: [] };
     }
 
     for (const { owner, event } of checked.deliveries) {
+      this.#trackPress(owner, event);
       const app = this.#apps.get(owner);
       if (app) this.#guard(app, () => app.exports.application.onPointer(event));
     }
     return checked.frame;
+  }
+
+  #trackPress(owner: OwnerId, event: PointerEvent) {
+    const owners = this.#pressed.get(event.pointerId);
+    if (event.phase === "down") {
+      if (owners) owners.set(owner, event);
+      else this.#pressed.set(event.pointerId, new Map([[owner, event]]));
+    } else if (event.phase === "move") {
+      if (owners?.has(owner)) owners.set(owner, event);
+    } else {
+      owners?.delete(owner);
+    }
+    if (owners?.size === 0) this.#pressed.delete(event.pointerId);
+  }
+
+  /** Ends every open press with a cancel where it was last seen. */
+  #cancelPresses() {
+    const open = [...this.#pressed.values()].flatMap((owners) => [...owners]);
+    this.#pressed.clear();
+    for (const [owner, last] of open) {
+      const app = this.#apps.get(owner);
+      const event: PointerEvent = { ...last, phase: "cancel" };
+      if (app) this.#guard(app, () => app.exports.application.onPointer(event));
+    }
   }
 
   /** Runs a call into an app; a trap or rejected host call terminates that app only. */
