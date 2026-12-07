@@ -1,7 +1,16 @@
 // Trusted host runtime. Instantiates components with explicit per-instance imports,
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
-import { bindSurfaces, type OwnerId, type Surface, SURFACE_LIMITS, SurfaceRegistry } from "../surfaces/registry.ts";
+import {
+  bindSurfaces,
+  bindVolumes,
+  type OwnerId,
+  type Surface,
+  SURFACE_LIMITS,
+  SurfaceRegistry,
+  type Volume,
+  VOLUME_LIMITS,
+} from "../surfaces/registry.ts";
 import type {
   Cursor,
   Decoration,
@@ -12,6 +21,9 @@ import type {
   Quat,
   SpatialEvent,
   SurfaceInfo,
+  VolumeInfo,
+  VolumePlacement,
+  VolumePointerEvent,
 } from "./types.ts";
 
 const MAX_POINTERS = 32;
@@ -22,8 +34,11 @@ export const FRAME_LIMITS = {
   maxQuadExtent: 100,
   /** Room surfaces passed to the compositor per frame. A Space Setup room has far fewer. */
   maxPlanes: 64,
-  /** A four-strip frame around every surface the registry can hold, and a four-strip snap guide per pointer. */
-  maxDecorations: 4 * (SURFACE_LIMITS.maxSurfaces + MAX_POINTERS),
+  /**
+   * A four-strip frame around every surface the registry can hold, a four-strip snap guide
+   * per pointer, and a plate under every volume.
+   */
+  maxDecorations: 4 * (SURFACE_LIMITS.maxSurfaces + MAX_POINTERS) + VOLUME_LIMITS.maxVolumes,
 } as const;
 
 export type CoreLoader = (component: string, path: string) => Promise<WebAssembly.Module>;
@@ -38,13 +53,20 @@ export interface ComponentModule<Imports, Exports> {
 
 export interface AppExports {
   application: { init(): void; onPointer(event: PointerEvent): void };
+  /** Only apps of the `volume-app` world have it. */
+  volumeApplication?: { onVolumePointer(event: VolumePointerEvent): void };
 }
 export interface CompositorExports {
-  compositor: { frame(surfaces: SurfaceInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult };
+  compositor: {
+    frame(surfaces: SurfaceInfo[], volumes: VolumeInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult;
+  };
 }
 
-type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
-export type AppModule = ComponentModule<SurfacesImport, AppExports>;
+type AppImports = {
+  "spatial:system/surfaces": ReturnType<typeof bindSurfaces>;
+  "spatial:system/volumes": ReturnType<typeof bindVolumes>;
+};
+export type AppModule = ComponentModule<AppImports, AppExports>;
 // The compositor world imports nothing, so it gets an empty import object.
 export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
 
@@ -57,10 +79,13 @@ export interface App {
 /** A frame the backend can draw. Every ID in it refers to a live surface. */
 export interface Frame {
   quads: { surface: Surface; quad: Quad }[];
+  volumes: { volume: Volume; placement: VolumePlacement }[];
   cursors: Cursor[];
-  focus?: Surface;
+  focus?: Surface | Volume;
   decorations: Decoration[];
 }
+
+const EMPTY_FRAME: Frame = { quads: [], volumes: [], cursors: [], decorations: [] };
 
 export class FrameError extends Error {
   override name = "FrameError";
@@ -78,6 +103,8 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
   if (result.deliveries.length > 2 * events.length) throw new FrameError("too many deliveries");
   if (result.cursors.length > FRAME_LIMITS.maxPointers) throw new FrameError("too many cursors");
   if (result.decorations.length > FRAME_LIMITS.maxDecorations) throw new FrameError("too many decorations");
+  if (result.volumes.length > VOLUME_LIMITS.maxVolumes) throw new FrameError("too many volumes");
+  if (result.volumeDeliveries.length > 2 * events.length) throw new FrameError("too many volume deliveries");
 
   const seen = new Set<number>();
   const quads = result.quads.map((quad) => {
@@ -104,6 +131,30 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     return { owner: surface.owner, event: d.event };
   });
 
+  const placed = new Set<number>();
+  const volumes = result.volumes.map((placement) => {
+    const volume = registry.getVolume(placement.volumeId as Volume["id"]);
+    if (!volume) throw new FrameError(`placement for unknown volume ${placement.volumeId}`);
+    if (placed.has(placement.volumeId)) throw new FrameError(`volume ${placement.volumeId} drawn twice`);
+    placed.add(placement.volumeId);
+    if (!finiteVec(placement.center)) throw new FrameError("non-finite volume placement");
+    if (!unitQuat(placement.orientation)) throw new FrameError("volume orientation is not a unit quaternion");
+    return { volume, placement };
+  });
+
+  const volumeDeliveries = result.volumeDeliveries.map((d) => {
+    const volume = registry.getVolume(d.volumeId as Volume["id"]);
+    if (!volume) throw new FrameError(`delivery to unknown volume ${d.volumeId}`);
+    if (!pointers.has(d.event.pointerId)) {
+      throw new FrameError(`delivery for pointer ${d.event.pointerId} not in input`);
+    }
+    const { ray, point } = d.event;
+    if (!finiteVec(ray.origin) || !finiteVec(ray.direction) || (point && !finiteVec(point))) {
+      throw new FrameError("non-finite volume delivery");
+    }
+    return { owner: volume.owner, event: d.event };
+  });
+
   for (const d of result.decorations) {
     const max = FRAME_LIMITS.maxQuadExtent;
     if (!finiteVec(d.center) || !finite(d.width, d.height)) throw new FrameError("non-finite decoration");
@@ -119,14 +170,15 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     }
   }
 
-  let focus: Surface | undefined;
+  let focus: Surface | Volume | undefined;
   if (result.focus !== undefined) {
-    focus = registry.get(result.focus as Surface["id"]);
-    if (!focus) throw new FrameError(`focus on unknown surface ${result.focus}`);
+    focus = registry.get(result.focus as Surface["id"]) ?? registry.getVolume(result.focus as Volume["id"]);
+    if (!focus) throw new FrameError(`focus on unknown surface or volume ${result.focus}`);
   }
   return {
-    frame: { quads, cursors: result.cursors, focus, decorations: result.decorations } satisfies Frame,
+    frame: { quads, volumes, cursors: result.cursors, focus, decorations: result.decorations } satisfies Frame,
     deliveries,
+    volumeDeliveries,
   };
 }
 
@@ -158,7 +210,11 @@ export class Host {
   /** Instantiates an app now; it is initialized at the start of the next frame. */
   async launch(name: string, module: AppModule): Promise<OwnerId> {
     const owner = this.registry.newOwner();
-    const imports = { "spatial:system/surfaces": bindSurfaces(this.registry, owner) };
+    // Every app gets both imports; the build's allowlist decides which worlds may use volumes.
+    const imports = {
+      "spatial:system/surfaces": bindSurfaces(this.registry, owner),
+      "spatial:system/volumes": bindVolumes(this.registry, owner),
+    };
     const exports = await module.instantiate((p) => this.#loadCore(name, p), imports);
     this.#lifecycle.push(() => {
       const app = { name, owner, exports };
@@ -194,17 +250,25 @@ export class Host {
 
     const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
     const surfaces = this.registry.all().map(({ id, width, height }) => ({ id, width, height }));
+    // The compositor sees each volume's box and collider, never what it draws.
+    const volumes = this.registry.volumes().map(({ id, size, collider }) => ({ id, size, collider }));
     let checked: ReturnType<typeof validateFrame>;
     try {
-      checked = validateFrame(this.#compositor.frame(surfaces, events, planes.slice(0, FRAME_LIMITS.maxPlanes)), this.registry, events);
+      const result = this.#compositor.frame(surfaces, volumes, events, planes.slice(0, FRAME_LIMITS.maxPlanes));
+      checked = validateFrame(result, this.registry, events);
     } catch (e) {
       this.#events.onFault?.("compositor", e);
-      return { quads: [], cursors: [], decorations: [] };
+      return EMPTY_FRAME;
     }
 
     for (const { owner, event } of checked.deliveries) {
       const app = this.#apps.get(owner);
       if (app) this.#guard(app, () => app.exports.application.onPointer(event));
+    }
+    for (const { owner, event } of checked.volumeDeliveries) {
+      const app = this.#apps.get(owner);
+      const handler = app?.exports.volumeApplication;
+      if (app && handler) this.#guard(app, () => handler.onVolumePointer(event));
     }
     return checked.frame;
   }

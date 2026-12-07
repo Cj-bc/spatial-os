@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["components/compositor", "components/apps/counter", "components/apps/color", "components/gfx", "tests/fixtures"]
+members = ["components/compositor", "components/apps/counter", "components/apps/color", "components/apps/cube", "components/gfx", "tests/fixtures"]
 
 [workspace.package]
 edition = "2024"

@@ -5,6 +5,7 @@ import * as color from "./gen/color/color.js";
 import * as compositor from "./gen/compositor/compositor.js";
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
+import * as cube from "./gen/cube/cube.js";
 import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
@@ -18,6 +19,7 @@ const COMPOSITORS: Record<string, CompositorModule> = {
 const APPS: [string, AppModule][] = [
   ["counter", counter as unknown as AppModule],
   ["color", color as unknown as AppModule],
+  ["cube", cube as unknown as AppModule],
 ];
 
 const status = document.getElementById("status")!;
