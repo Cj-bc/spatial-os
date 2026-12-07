@@ -1,6 +1,8 @@
 # spatial-os
 experimental spatial os using wasm for portability and security. project name is not decided yet.
 
+**Status: proof of concept.** WebAssembly components (apps and a replaceable compositor) run on a small trusted host in the browser. The same host runs as a desktop mock and in WebXR, and it has been confirmed on a Quest 3. It is not a security boundary against hostile code yet. See [Threat model and limitations](#threat-model-and-limitations).
+
 ## Development environment
 
 The toolchain runs inside a container so that build tools and npm code never run on the host. On Windows the runtime is `wslc`. On Linux use whichever of `podman` or `docker` you have. The commands below take the same arguments in all three.
@@ -105,7 +107,7 @@ What is not claimed:
 
 - **This is not isolation from hostile code.** WIT is an interface, not a security boundary. Every component runs on the page's main thread, so a component that loops forever hangs the page. There are no memory limits or execution budgets. The jco glue and the browser are trusted.
 - **The compositor is privileged.** It sees all surfaces and all input. It is not a general app.
-- **Next steps.** Worker isolation, execution budgets, memory limits, a permissions UI, window dragging, panel orientation and zero-copy textures are all left for later.
+- **Next steps.** In this order: window dragging, panel orientation (panels face the viewer), then zero-copy textures. After those come worker isolation, execution budgets, memory limits and a permissions UI, which are needed before running code that is not built from this repo.
 
 ## Verification status
 
@@ -118,4 +120,7 @@ Measured on the dev machine (Windows 11, `wslc`, headless Edge with SwiftShader 
 | Build rejects the `rogue` fixture's unauthorized import | pass |
 | Browser: all three components instantiate and render, and both compositors render with the same host | pass (screenshots) |
 | Browser: real mouse clicks reach only the target app (`tests/browser/click.ts`) | pass |
-| Quest 3 controllers and hand pinch | **not tested yet**, no headset was available. The XR path has run only in code review, never on a device. |
+| Quest 3 (Quest Browser, Enter VR) | **works on a real device**, confirmed by the author by hand. The three apps render in the headset and take input. |
+| Quest 3 details | **not recorded**: which input was tried (controller, hand pinch or both), USB or Wi-Fi, frame rate, and ray alignment. Fill these in the next time the headset is on. |
+
+The automated checks above run without a headset. The Quest 3 result is a manual check, and nothing in CI covers the XR path.
