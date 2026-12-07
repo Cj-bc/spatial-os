@@ -2,8 +2,9 @@
 // rays from each input source. Controllers and hand pinch both arrive as select events.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
-import type { Ray } from "../runtime/types.ts";
+import type { Plane, Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
+import { planeFromXR } from "./math.ts";
 import type { Renderer } from "./renderer.ts";
 
 // Minimal WebXR typing: only what this backend touches.
@@ -22,8 +23,16 @@ interface XRInputSource {
   handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
 }
+/** WebXR plane detection. On Quest these are the room's surfaces from Space Setup. */
+interface XRPlane {
+  planeSpace: unknown;
+  polygon: { x: number; z: number }[];
+  orientation?: "horizontal" | "vertical";
+  semanticLabel?: string;
+}
 interface XRFrame {
   session: XRSession;
+  detectedPlanes?: Iterable<XRPlane>;
   getPose(space: unknown, base: unknown): XRPose | undefined;
   getViewerPose(base: unknown): { views: XRView[] } | undefined;
 }
@@ -72,7 +81,8 @@ export function poseRay(pose: XRPose): Ray {
 export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Renderer, input: InputQueue) {
   const session = await xr!.requestSession(mode, {
     requiredFeatures: ["local"],
-    optionalFeatures: ["hand-tracking"],
+    // Planes need the user's Space Setup and their consent; without them there are none.
+    optionalFeatures: ["hand-tracking", "plane-detection"],
   });
   await (gl as WebGL2RenderingContext & { makeXRCompatible(): Promise<void> }).makeXRCompatible();
   const layer = new XRWebGLLayer(session, gl);
@@ -89,6 +99,21 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
   const edgeRay = (e: XRInputSourceEvent) => {
     const pose = e.frame.getPose(e.inputSource.targetRaySpace, space);
     return pose && poseRay(pose);
+  };
+
+  // Session-local plane IDs, one per XRPlane object for as long as the browser tracks it.
+  const planeIds = new WeakMap<XRPlane, number>();
+  let nextPlaneId = 1;
+  const planesOf = (frame: XRFrame): Plane[] => {
+    const planes: Plane[] = [];
+    for (const p of frame.detectedPlanes ?? []) {
+      const pose = frame.getPose(p.planeSpace, space);
+      if (!pose || p.polygon.length === 0) continue;
+      let id = planeIds.get(p);
+      if (id === undefined) planeIds.set(p, id = nextPlaneId++);
+      planes.push({ id, ...planeFromXR(pose.transform.matrix, p.polygon, p.orientation, p.semanticLabel) });
+    }
+    return planes;
   };
 
   const on = (type: string, h: (e: never) => void) => session.addEventListener(type, h as EventListener);
@@ -117,7 +142,7 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
       else input.lose(idOf(source), t);
     }
     const viewer = frame.getViewerPose(space);
-    const out = host.frame(input.drain());
+    const out = host.frame(input.drain(), planesOf(frame));
     if (!viewer) return;
     renderer.draw(
       out,

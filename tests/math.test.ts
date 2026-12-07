@@ -1,6 +1,6 @@
 import { assert, assertEquals } from "@std/assert";
-import { axes, corners, LOOP, STRIP } from "../host/hardware/math.ts";
-import type { Vec3 } from "../host/runtime/types.ts";
+import { axes, corners, LOOP, planeFromXR, quatFromAxes, STRIP } from "../host/hardware/math.ts";
+import type { Quat, Vec3 } from "../host/runtime/types.ts";
 
 const IDENTITY = { x: 0, y: 0, z: 0, w: 1 };
 const QUARTER_TURN_ABOUT_Y = { x: 0, y: Math.SQRT1_2, z: 0, w: Math.SQRT1_2 };
@@ -47,6 +47,73 @@ Deno.test("grow pushes every edge out in the panel's own plane", () => {
   assertEquals(c.length, 12);
   assertNear(point(c, 0), { x: 0, y: -1.5, z: -0.5 }, "bottom-left");
   assertNear(point(c, 2), { x: 0, y: 1.5, z: -3.5 }, "top-right");
+});
+
+// XR planes: the plane's own space has its normal along +Y and its polygon in the x-z plane.
+
+/** Column-major pose with the given axes as columns and `at` as the translation. */
+const pose = (x: Vec3, y: Vec3, z: Vec3, at: Vec3) =>
+  new Float32Array([x.x, x.y, x.z, 0, y.x, y.y, y.z, 0, z.x, z.y, z.z, 0, at.x, at.y, at.z, 1]);
+const rect = (x0: number, x1: number, z0: number, z1: number) => [
+  { x: x0, z: z0 },
+  { x: x1, z: z0 },
+  { x: x1, z: z1 },
+  { x: x0, z: z1 },
+];
+const normalOf = (q: Quat) => {
+  const { right: r, up: u } = axes(q);
+  return { x: r.y * u.z - r.z * u.y, y: r.z * u.x - r.x * u.z, z: r.x * u.y - r.y * u.x };
+};
+
+Deno.test("an XR wall becomes a plane centered on its polygon, facing along its normal", () => {
+  // A wall 3 m ahead whose normal (its own +Y) points back at the viewer.
+  const matrix = pose({ x: 1, y: 0, z: 0 }, { x: 0, y: 0, z: 1 }, { x: 0, y: -1, z: 0 }, { x: 0, y: 1, z: -3 });
+  // Off-center along its own z, which runs downward here.
+  const p = planeFromXR(matrix, rect(-2, 2, -1, 2), "vertical", "wall");
+  assertEquals(p.kind, "wall");
+  assertNear(p.center, { x: 0, y: 0.5, z: -3 }, "center");
+  assert(Math.abs(p.width - 4) < 1e-6 && Math.abs(p.height - 3) < 1e-6, `${p.width} x ${p.height}`);
+  assertNear(normalOf(p.orientation), { x: 0, y: 0, z: 1 }, "normal");
+  assertNear(axes(p.orientation).right, { x: 1, y: 0, z: 0 }, "right");
+  assert(Math.abs(Math.hypot(p.orientation.x, p.orientation.y, p.orientation.z, p.orientation.w) - 1) < 1e-6);
+});
+
+Deno.test("quatFromAxes gives back the axes it was built from, half turns included", () => {
+  const v = (x: number, y: number, z: number) => ({ x, y, z });
+  // No turn, then half turns about Y, X and Z: each takes a different branch.
+  for (
+    const [r, u] of [
+      [v(1, 0, 0), v(0, 1, 0)],
+      [v(-1, 0, 0), v(0, 1, 0)],
+      [v(1, 0, 0), v(0, -1, 0)],
+      [v(-1, 0, 0), v(0, -1, 0)],
+      [v(0, 0, -1), v(0, 1, 0)],
+    ]
+  ) {
+    const n = { x: r.y * u.z - r.z * u.y, y: r.z * u.x - r.x * u.z, z: r.x * u.y - r.y * u.x };
+    const q = quatFromAxes(r, u, n);
+    assertNear(axes(q).right, r, "right");
+    assertNear(axes(q).up, u, "up");
+  }
+});
+
+Deno.test("an XR floor faces up", () => {
+  const matrix = pose({ x: 1, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 }, { x: 0, y: -1.5, z: 0 });
+  const p = planeFromXR(matrix, rect(-1, 1, -2, 2), "horizontal", "floor");
+  assertEquals(p.kind, "floor");
+  assertNear(normalOf(p.orientation), { x: 0, y: 1, z: 0 }, "normal");
+  assert(Math.abs(p.width - 2) < 1e-6 && Math.abs(p.height - 4) < 1e-6);
+});
+
+Deno.test("XR plane kinds come from the semantic label, or failing that from the orientation", () => {
+  const m = pose({ x: 1, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 }, { x: 0, y: 0, z: 0 });
+  const kind = (o: "horizontal" | "vertical" | undefined, label?: string) => planeFromXR(m, rect(0, 1, 0, 1), o, label).kind;
+  assertEquals(kind("vertical", "wall"), "wall");
+  assertEquals(kind("horizontal", "ceiling"), "ceiling");
+  assertEquals(kind("vertical", "door"), "other", "a labelled door is not a wall");
+  assertEquals(kind("vertical"), "wall", "an unlabelled vertical plane");
+  assertEquals(kind("horizontal"), "other");
+  assertEquals(kind(undefined), "other");
 });
 
 Deno.test("strip and loop orders cover the same four corners", () => {
