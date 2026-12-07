@@ -22,10 +22,16 @@ interface types {
 
     record surface-info { id: u32, width: u32, height: u32 }
 
-    /// Axis-aligned panel in reference space, facing +Z.
+    /// Unit quaternion. Rotates a panel about its center.
+    record quat { x: f32, y: f32, z: f32, w: f32 }
+
+    /// Panel in reference space. Before `orientation` is applied it faces +Z, with
+    /// width along +X and height along +Y. The surface's top-left pixel is at the
+    /// panel's top-left corner as seen from the front.
     record quad {
         surface-id: u32,
         center: vec3,
+        orientation: quat,
         width: f32,
         height: f32,
     }
@@ -46,7 +52,7 @@ interface application {
 }
 
 interface compositor {
-    use types.{surface-info, spatial-event, pointer-event, quad, ray, vec3};
+    use types.{surface-info, spatial-event, pointer-event, quad, quat, ray, vec3};
 
     record delivery { surface-id: u32, event: pointer-event }
 
@@ -64,6 +70,7 @@ interface compositor {
     /// handle. It has no surface and never receives pixels from an app.
     record decoration {
         center: vec3,
+        orientation: quat,
         width: f32,
         height: f32,
         kind: decoration-kind,

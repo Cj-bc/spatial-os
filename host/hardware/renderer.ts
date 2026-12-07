@@ -2,6 +2,7 @@
 // decides nothing about placement or hits. Desktop and XR share it; each supplies views.
 import type { Frame } from "../runtime/host.ts";
 import type { SurfaceId } from "../surfaces/registry.ts";
+import { axes, corners, LOOP } from "./math.ts";
 
 export type Mat4 = Float32Array;
 
@@ -37,11 +38,13 @@ const QUAD_VS = `#version 300 es
 in vec2 corner;
 uniform mat4 viewProj;
 uniform vec3 center;
+uniform vec3 right;
+uniform vec3 up;
 uniform vec2 size;
 out vec2 uv;
 void main() {
   uv = vec2(corner.x + 0.5, 0.5 - corner.y);
-  gl_Position = viewProj * vec4(center + vec3(corner * size, 0.0), 1.0);
+  gl_Position = viewProj * vec4(center + right * (corner.x * size.x) + up * (corner.y * size.y), 1.0);
 }`;
 
 const QUAD_FS = `#version 300 es
@@ -169,19 +172,11 @@ export class Renderer {
     const outline: number[] = [];
     const focused = frame.quads.find((q) => q.surface === frame.focus)?.quad;
     if (focused) {
-      const { center: c, width: w, height: h } = focused;
-      const m = 0.015;
-      for (const [x, y] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
-        outline.push(c.x + x * (w / 2 + m), c.y + y * (h / 2 + m), c.z);
-      }
+      const { center, orientation, width, height } = focused;
+      outline.push(...corners(center, orientation, width, height, LOOP, 0.015));
     }
     // Decorations are solid strips of four vertices each, after everything else in the buffer.
-    const decorations: number[] = [];
-    for (const { center: c, width: w, height: h } of frame.decorations) {
-      for (const [x, y] of [[-1, -1], [1, -1], [-1, 1], [1, 1]]) {
-        decorations.push(c.x + x * (w / 2), c.y + y * (h / 2), c.z);
-      }
-    }
+    const decorations = frame.decorations.flatMap((d) => corners(d.center, d.orientation, d.width, d.height));
     const decorationBase = (lines.length + points.length + outline.length) / 3;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.#lineBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...lines, ...points, ...outline, ...decorations]), gl.STREAM_DRAW);
@@ -196,6 +191,9 @@ export class Renderer {
       for (const { surface, quad } of frame.quads) {
         gl.bindTexture(gl.TEXTURE_2D, this.#textures.get(surface.id)!.texture);
         gl.uniform3f(gl.getUniformLocation(this.#quad, "center"), quad.center.x, quad.center.y, quad.center.z);
+        const { right, up } = axes(quad.orientation);
+        gl.uniform3f(gl.getUniformLocation(this.#quad, "right"), right.x, right.y, right.z);
+        gl.uniform3f(gl.getUniformLocation(this.#quad, "up"), up.x, up.y, up.z);
         gl.uniform2f(gl.getUniformLocation(this.#quad, "size"), quad.width, quad.height);
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }

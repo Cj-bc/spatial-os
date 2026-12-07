@@ -25,9 +25,16 @@ export interface SurfaceInfo {
   width: number;
   height: number;
 }
+export interface Quat {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
 export interface Quad {
   surfaceId: number;
   center: Vec3;
+  orientation: Quat;
   width: number;
   height: number;
 }
@@ -44,6 +51,7 @@ export interface Cursor {
 export type DecorationKind = "handle" | "handle-active";
 export interface Decoration {
   center: Vec3;
+  orientation: Quat;
   width: number;
   height: number;
   kind: DecorationKind;

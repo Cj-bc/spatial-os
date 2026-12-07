@@ -2,6 +2,7 @@
 // Run `deno task build` first.
 import { assert, assertEquals, assertNotEquals, assertRejects, assertThrows } from "@std/assert";
 import { InputQueue } from "../host/hardware/input.ts";
+import { axes } from "../host/hardware/math.ts";
 import {
   type AppModule,
   type CompositorModule,
@@ -10,7 +11,7 @@ import {
   Host,
   validateFrame,
 } from "../host/runtime/host.ts";
-import type { FrameResult, Ray, SpatialEvent } from "../host/runtime/types.ts";
+import type { FrameResult, Ray, SpatialEvent, Vec3 } from "../host/runtime/types.ts";
 import {
   bindSurfaces,
   type OwnerId,
@@ -41,12 +42,16 @@ const surfaceOf = (host: Host, owner: OwnerId) => host.registry.ownedBy(owner)[0
 function rayTo(frame: Frame, host: Host, owner: OwnerId, px: number, py: number): Ray {
   const s = surfaceOf(host, owner);
   const { quad } = frame.quads.find((q) => q.surface.id === s.id)!;
+  // Panels are turned to face the origin, so measure along the panel's own axes.
+  const { right, up } = axes(quad.orientation);
+  const dx = (px / s.width - 0.5) * quad.width;
+  const dy = (0.5 - py / s.height) * quad.height;
   return {
     origin: { x: 0, y: 0, z: 0 },
     direction: {
-      x: quad.center.x + (px / s.width - 0.5) * quad.width,
-      y: quad.center.y + (0.5 - py / s.height) * quad.height,
-      z: quad.center.z,
+      x: quad.center.x + right.x * dx + up.x * dy,
+      y: quad.center.y + right.y * dx + up.y * dy,
+      z: quad.center.z + right.z * dx + up.z * dy,
     },
   };
 }
@@ -113,26 +118,41 @@ Deno.test("removal cancels capture and the later stale up is suppressed", async 
   assertEquals(surfaceOf(host, counter).pixels, before, "no click, button released");
 });
 
-Deno.test("dragging a handle moves one panel and the apps see nothing", async () => {
+Deno.test("dragging a handle moves one panel along the ray and the apps see nothing", async () => {
   const { host, counter, color, first } = await boot();
-  const counterQuad = first.quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
-  const colorQuad = first.quads.find((q) => q.surface.id === surfaceOf(host, color).id)!.quad;
-  const handle = first.decorations.find((d) => Math.abs(d.center.x - counterQuad.center.x) < 1e-6)!;
-  const aim = (dx: number, dy: number): Ray => ({
-    origin: { x: 0, y: 0, z: 0 },
-    direction: { x: handle.center.x + dx, y: handle.center.y + dy, z: handle.center.z },
-  });
-  const before = [surfaceOf(host, counter).version, surfaceOf(host, color).version];
+  const quadOf = (f: Frame, owner: OwnerId) => f.quads.find((q) => q.surface.id === surfaceOf(host, owner).id)!.quad;
+  const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const unit = (v: Vec3): Vec3 => {
+    const l = Math.hypot(v.x, v.y, v.z);
+    return { x: v.x / l, y: v.y / l, z: v.z / l };
+  };
+  const near = (a: Vec3, b: Vec3) => dist(a, b) < 1e-4;
 
-  host.frame([ev(1, "down", aim(0, 0))]);
-  const moved = host.frame([ev(1, "move", aim(0.4, 0.3)), ev(1, "up", aim(0.4, 0.3))]);
+  const counterBefore = quadOf(first, counter);
+  const colorBefore = quadOf(first, color);
+  // The counter's handle is the decoration closest to its panel.
+  const handle = [...first.decorations].sort((a, b) => dist(a.center, counterBefore.center) - dist(b.center, counterBefore.center))[0];
+  const origin = { x: 0, y: 0, z: 0 };
+  const grab: Ray = { origin, direction: handle.center };
+  const to: Ray = { origin, direction: { x: handle.center.x + 0.4, y: handle.center.y + 0.3, z: handle.center.z } };
+  const offset = { x: handle.center.x - counterBefore.center.x, y: handle.center.y - counterBefore.center.y, z: handle.center.z - counterBefore.center.z };
+  const range = Math.hypot(handle.center.x, handle.center.y, handle.center.z);
+  const versions = [surfaceOf(host, counter).version, surfaceOf(host, color).version];
 
-  const now = (id: number) => moved.quads.find((q) => q.surface.id === id)!.quad.center;
-  const c = now(surfaceOf(host, counter).id);
-  assertEquals(Math.round((c.x - counterQuad.center.x) * 1000), 400);
-  assertEquals(Math.round((c.y - counterQuad.center.y) * 1000), 300);
-  assertEquals(now(surfaceOf(host, color).id), colorQuad.center, "the other panel stayed put");
-  assertEquals([surfaceOf(host, counter).version, surfaceOf(host, color).version], before, "no app saw input");
+  host.frame([ev(1, "down", grab)]);
+  const moved = host.frame([ev(1, "move", to), ev(1, "up", to)]);
+
+  const now = quadOf(moved, counter);
+  const grabbed = { x: now.center.x + offset.x, y: now.center.y + offset.y, z: now.center.z + offset.z };
+  assert(near(unit(grabbed), unit(to.direction)), "the grabbed point is on the ray");
+  assert(Math.abs(Math.hypot(grabbed.x, grabbed.y, grabbed.z) - range) < 1e-3, "at the distance it was grabbed");
+  assertEquals(quadOf(moved, color).center, colorBefore.center, "the other panel stayed put");
+  assertEquals([surfaceOf(host, counter).version, surfaceOf(host, color).version], versions, "no app saw input");
+
+  // The panel turned to face the origin from its new place.
+  const { right, up } = axes(now.orientation);
+  const normal = { x: right.y * up.z - right.z * up.y, y: right.z * up.x - right.x * up.z, z: right.x * up.y - right.y * up.x };
+  assert(near(normal, unit({ x: -now.center.x, y: -now.center.y, z: -now.center.z })), "faces the origin");
 
   // A click aimed at the moved panel's button still reaches it.
   const ray = rayTo(moved, host, counter, ...PLUS);
@@ -237,9 +257,10 @@ Deno.test("compositor output is validated before use", () => {
   const r = new SurfaceRegistry();
   const id = r.create(r.newOwner(), 4, 4);
   const v3 = (x = 0) => ({ x, y: 0, z: -2 });
-  const quad = { surfaceId: id, center: v3(), width: 1, height: 1 };
+  const turn = { x: 0, y: 0, z: 0, w: 1 };
+  const quad = { surfaceId: id, center: v3(), orientation: turn, width: 1, height: 1 };
   const delivery = { surfaceId: id, event: { pointerId: 1, phase: "down" as const, x: 1, y: 1 } };
-  const handle = { center: v3(), width: 1, height: 0.1, kind: "handle" as const };
+  const handle = { center: v3(), orientation: turn, width: 1, height: 0.1, kind: "handle" as const };
   const ok: FrameResult = { quads: [quad], deliveries: [delivery], cursors: [], decorations: [handle] };
   const input = [ev(1, "down")];
   validateFrame(ok, r, input);
@@ -258,6 +279,11 @@ Deno.test("compositor output is validated before use", () => {
     ["too many deliveries", { ...ok, deliveries: [delivery, delivery, delivery] }],
     ["Infinite coordinates", { ...ok, deliveries: [{ ...delivery, event: { ...delivery.event, x: Infinity } }] }],
     ["unknown focus", { ...ok, focus: 99 }],
+    ["quad rotation that scales", { ...ok, quads: [{ ...quad, orientation: { ...turn, w: 2 } }] }],
+    ["quad rotation of zero", { ...ok, quads: [{ ...quad, orientation: { x: 0, y: 0, z: 0, w: 0 } }] }],
+    ["quad rotation with NaN", { ...ok, quads: [{ ...quad, orientation: { ...turn, x: NaN } }] }],
+    ["decoration rotation that scales", { ...ok, decorations: [{ ...handle, orientation: { ...turn, w: 2 } }] }],
+    ["decoration rotation with Infinity", { ...ok, decorations: [{ ...handle, orientation: { ...turn, y: Infinity } }] }],
     ["NaN decoration", { ...ok, decorations: [{ ...handle, center: v3(NaN) }] }],
     ["zero-size decoration", { ...ok, decorations: [{ ...handle, height: 0 }] }],
     ["huge decoration", { ...ok, decorations: [{ ...handle, width: 1e6 }] }],

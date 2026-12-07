@@ -2,7 +2,7 @@
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
 import { bindSurfaces, type OwnerId, type Surface, SURFACE_LIMITS, SurfaceRegistry } from "../surfaces/registry.ts";
-import type { Cursor, Decoration, FrameResult, PointerEvent, Quad, SpatialEvent, SurfaceInfo } from "./types.ts";
+import type { Cursor, Decoration, FrameResult, PointerEvent, Quad, Quat, SpatialEvent, SurfaceInfo } from "./types.ts";
 
 export const FRAME_LIMITS = {
   maxEventsPerFrame: 256,
@@ -52,6 +52,8 @@ export class FrameError extends Error {
 
 const finite = (...n: number[]) => n.every(Number.isFinite);
 const finiteVec = (v: { x: number; y: number; z: number }) => finite(v.x, v.y, v.z);
+/** A finite quaternion that is a rotation, not a scale. */
+const unitQuat = (q: Quat) => finite(q.x, q.y, q.z, q.w) && Math.abs(Math.hypot(q.x, q.y, q.z, q.w) - 1) <= 0.01;
 
 /** Checks compositor output against the registry and this frame's input. Throws FrameError. */
 export function validateFrame(result: FrameResult, registry: SurfaceRegistry, events: SpatialEvent[]) {
@@ -69,6 +71,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     seen.add(quad.surfaceId);
     const max = FRAME_LIMITS.maxQuadExtent;
     if (!finiteVec(quad.center) || !finite(quad.width, quad.height)) throw new FrameError("non-finite quad");
+    if (!unitQuat(quad.orientation)) throw new FrameError("quad orientation is not a unit quaternion");
     if (!(quad.width > 0 && quad.height > 0 && quad.width <= max && quad.height <= max)) {
       throw new FrameError("quad size out of range");
     }
@@ -88,6 +91,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
   for (const d of result.decorations) {
     const max = FRAME_LIMITS.maxQuadExtent;
     if (!finiteVec(d.center) || !finite(d.width, d.height)) throw new FrameError("non-finite decoration");
+    if (!unitQuat(d.orientation)) throw new FrameError("decoration orientation is not a unit quaternion");
     if (!(d.width > 0 && d.height > 0 && d.width <= max && d.height <= max)) {
       throw new FrameError("decoration size out of range");
     }

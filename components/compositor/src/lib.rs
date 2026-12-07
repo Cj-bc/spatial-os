@@ -9,10 +9,107 @@ use exports::spatial::system::compositor::{
     Cursor, Decoration, DecorationKind, Delivery, FrameResult, Guest,
 };
 use spatial::system::types::{
-    PointerEvent, PointerPhase, Quad, Ray, SpatialEvent, SurfaceInfo, Vec3,
+    PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent, SurfaceInfo, Vec3,
 };
 
 wit_bindgen::generate!({ world: "compositor-component", path: "../../wit" });
+
+const fn v3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+fn add(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+fn sub(a: Vec3, b: Vec3) -> Vec3 {
+    v3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+fn scale(a: Vec3, s: f32) -> Vec3 {
+    v3(a.x * s, a.y * s, a.z * s)
+}
+
+fn dot(a: Vec3, b: Vec3) -> f32 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+fn cross(a: Vec3, b: Vec3) -> Vec3 {
+    v3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    )
+}
+
+fn len(a: Vec3) -> f32 {
+    dot(a, a).sqrt()
+}
+
+fn normalize(a: Vec3) -> Option<Vec3> {
+    let l = len(a);
+    (l > 1e-6 && l.is_finite()).then(|| scale(a, 1.0 / l))
+}
+
+/// A panel's axes in reference space. `right` and `up` lie in its plane and `normal`
+/// points out of its front.
+#[derive(Clone, Copy)]
+struct Basis {
+    right: Vec3,
+    up: Vec3,
+    normal: Vec3,
+}
+
+/// Rotates `v` by the unit quaternion `q`: v + 2 * cross(q.xyz, cross(q.xyz, v) + w * v).
+fn rotate(q: &Quat, v: Vec3) -> Vec3 {
+    let u = v3(q.x, q.y, q.z);
+    add(v, scale(cross(u, add(cross(u, v), scale(v, q.w))), 2.0))
+}
+
+fn basis_of(q: &Quat) -> Basis {
+    Basis {
+        right: rotate(q, v3(1.0, 0.0, 0.0)),
+        up: rotate(q, v3(0.0, 1.0, 0.0)),
+        normal: rotate(q, v3(0.0, 0.0, 1.0)),
+    }
+}
+
+/// The upright basis of a panel at `center` that faces the reference origin, which is
+/// where the viewer started. "Upright" means its right axis stays horizontal, so the
+/// panel never rolls. Directly above or below the origin there is no horizontal, and
+/// the right axis falls back to +X.
+fn facing_origin(center: Vec3) -> Basis {
+    let normal = normalize(scale(center, -1.0)).unwrap_or(v3(0.0, 0.0, 1.0));
+    let right = normalize(cross(v3(0.0, 1.0, 0.0), normal)).unwrap_or(v3(1.0, 0.0, 0.0));
+    Basis {
+        right,
+        up: cross(normal, right),
+        normal,
+    }
+}
+
+/// The rotation whose matrix has the basis vectors as its columns. Picks the largest
+/// diagonal term to divide by, which keeps it stable for every orientation.
+fn quat_from(b: Basis) -> Quat {
+    let (m00, m10, m20) = (b.right.x, b.right.y, b.right.z);
+    let (m01, m11, m21) = (b.up.x, b.up.y, b.up.z);
+    let (m02, m12, m22) = (b.normal.x, b.normal.y, b.normal.z);
+    let trace = m00 + m11 + m22;
+    let (x, y, z, w) = if trace > 0.0 {
+        let s = (trace + 1.0).sqrt() * 2.0;
+        ((m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, s / 4.0)
+    } else if m00 > m11 && m00 > m22 {
+        let s = (1.0 + m00 - m11 - m22).sqrt() * 2.0;
+        (s / 4.0, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s)
+    } else if m11 > m22 {
+        let s = (1.0 + m11 - m00 - m22).sqrt() * 2.0;
+        ((m01 + m10) / s, s / 4.0, (m12 + m21) / s, (m02 - m20) / s)
+    } else {
+        let s = (1.0 + m22 - m00 - m11).sqrt() * 2.0;
+        ((m02 + m20) / s, (m12 + m21) / s, s / 4.0, (m10 - m01) / s)
+    };
+    Quat { x, y, z, w }
+}
 
 /// Length of a ray drawn when it hits nothing.
 const MISS_LENGTH: f32 = 3.0;
@@ -21,9 +118,23 @@ const MISS_LENGTH: f32 = 3.0;
 const HANDLE_HEIGHT: f32 = 0.07;
 const HANDLE_GAP: f32 = 0.01;
 
-/// Dragging cannot take a panel farther than this from the reference origin, so a
-/// stray ray cannot throw a panel out of reach.
+/// Dragging keeps a panel between these distances from the reference origin: not so far
+/// that a stray ray throws it out of reach, not so near that it ends up on the viewer.
 const MAX_DISTANCE: f32 = 6.0;
+const MIN_DISTANCE: f32 = 0.5;
+
+/// Keeps a dragged panel's center within reach of the origin, along its own direction.
+fn clamp_reach(c: Vec3) -> Vec3 {
+    let l = len(c);
+    if l > MAX_DISTANCE {
+        scale(c, MAX_DISTANCE / l)
+    } else if l < MIN_DISTANCE {
+        // At the origin itself there is no direction to keep; put the panel in front.
+        normalize(c).map_or(v3(0.0, 0.0, -MIN_DISTANCE), |d| scale(d, MIN_DISTANCE))
+    } else {
+        c
+    }
+}
 
 /// Initial placement policy. The default build puts panels side by side; the `vertical`
 /// build is the replacement compositor that stacks them. A panel that has been dragged
@@ -55,6 +166,7 @@ fn layout(surfaces: &[SurfaceInfo]) -> Vec<Quad> {
             Quad {
                 surface_id: s.id,
                 center,
+                orientation: quat_from(facing_origin(center)),
                 width,
                 height,
             }
@@ -79,29 +191,35 @@ struct PlaneHit {
     v: f32,
 }
 
-fn plane_hit(center: &Vec3, width: f32, height: f32, ray: &Ray) -> Option<PlaneHit> {
-    let d = &ray.direction;
-    let o = &ray.origin;
-    if d.z == 0.0 {
+fn plane_hit(
+    center: Vec3,
+    orientation: &Quat,
+    width: f32,
+    height: f32,
+    ray: &Ray,
+) -> Option<PlaneHit> {
+    let b = basis_of(orientation);
+    let (o, d) = (ray.origin, ray.direction);
+    let denom = dot(d, b.normal);
+    let dl = len(d);
+    // A ray (nearly) parallel to the plane, or with no direction, never meets it.
+    if !(dl > 0.0 && denom.abs() > 1e-6 * dl) {
         return None;
     }
-    let t = (center.z - o.z) / d.z;
+    let t = dot(sub(center, o), b.normal) / denom;
     if !(t > 0.0 && t.is_finite()) {
         return None;
     }
-    let point = Vec3 {
-        x: o.x + t * d.x,
-        y: o.y + t * d.y,
-        z: center.z,
-    };
-    if !(point.x.is_finite() && point.y.is_finite()) {
+    let point = add(o, scale(d, t));
+    if !(point.x.is_finite() && point.y.is_finite() && point.z.is_finite()) {
         return None;
     }
+    let rel = sub(point, center);
     Some(PlaneHit {
         t,
         point,
-        u: (point.x - (center.x - width / 2.0)) / width,
-        v: ((center.y + height / 2.0) - point.y) / height,
+        u: (dot(rel, b.right) + width / 2.0) / width,
+        v: (height / 2.0 - dot(rel, b.up)) / height,
     })
 }
 
@@ -112,7 +230,7 @@ fn inside(h: &PlaneHit) -> bool {
 /// Intersects a ray with a quad's plane. `bounded` rejects points outside the panel,
 /// which is how hit testing works; captured pointers keep mapping outside it.
 fn intersect(quad: &Quad, surface: &SurfaceInfo, ray: &Ray, bounded: bool) -> Option<Hit> {
-    let h = plane_hit(&quad.center, quad.width, quad.height, ray)?;
+    let h = plane_hit(quad.center, &quad.orientation, quad.width, quad.height, ray)?;
     if bounded && !inside(&h) {
         return None;
     }
@@ -125,17 +243,12 @@ fn intersect(quad: &Quad, surface: &SurfaceInfo, ray: &Ray, bounded: bool) -> Op
     })
 }
 
-/// Center, width and height of the drag handle belonging to a panel.
+/// Center, width and height of the drag handle belonging to a panel. It shares the
+/// panel's orientation and sits above it along the panel's own up axis.
 fn handle_rect(quad: &Quad) -> (Vec3, f32, f32) {
-    (
-        Vec3 {
-            x: quad.center.x,
-            y: quad.center.y + quad.height / 2.0 + HANDLE_GAP + HANDLE_HEIGHT / 2.0,
-            z: quad.center.z,
-        },
-        quad.width,
-        HANDLE_HEIGHT,
-    )
+    let up = basis_of(&quad.orientation).up;
+    let lift = quad.height / 2.0 + HANDLE_GAP + HANDLE_HEIGHT / 2.0;
+    (add(quad.center, scale(up, lift)), quad.width, HANDLE_HEIGHT)
 }
 
 /// What a ray points at first: a panel's content or its drag handle.
@@ -165,7 +278,7 @@ fn nearest_target(quads: &[Quad], surfaces: &[SurfaceInfo], ray: &Ray) -> Option
         .map(Target::Content);
     let handles = quads.iter().filter_map(|q| {
         let (c, w, h) = handle_rect(q);
-        let hit = plane_hit(&c, w, h, ray).filter(inside)?;
+        let hit = plane_hit(c, &q.orientation, w, h, ray).filter(inside)?;
         Some(Target::Handle {
             surface_id: q.surface_id,
             t: hit.t,
@@ -189,13 +302,22 @@ fn at(ray: &Ray, t: f32) -> Vec3 {
 }
 
 /// A pointer is hovering, captured by the surface it went down on, or dragging a
-/// panel by its handle. A drag keeps the offset from the panel's center to the point
-/// that was grabbed, so the panel does not jump to the ray.
+/// panel by its handle. A drag remembers the offset from the panel's center to the
+/// grabbed point and how far along the ray that point was, so the panel does not jump
+/// to the ray and then follows where the ray points.
 #[derive(Clone, Copy)]
 enum Grip {
     Free,
-    Captured { surface_id: u32, x: f32, y: f32 },
-    Dragging { surface_id: u32, dx: f32, dy: f32 },
+    Captured {
+        surface_id: u32,
+        x: f32,
+        y: f32,
+    },
+    Dragging {
+        surface_id: u32,
+        offset: Vec3,
+        range: f32,
+    },
 }
 
 impl Grip {
@@ -244,7 +366,11 @@ impl State {
                     .placements
                     .entry(slot.surface_id)
                     .or_insert(slot.center);
-                Quad { center, ..slot }
+                Quad {
+                    center,
+                    orientation: quat_from(facing_origin(center)),
+                    ..slot
+                }
             })
             .collect()
     }
@@ -327,33 +453,36 @@ impl State {
                                 .expect("handles belong to live panels");
                             pointer.grip = Grip::Dragging {
                                 surface_id,
-                                dx: point.x - q.center.x,
-                                dy: point.y - q.center.y,
+                                offset: sub(point, q.center),
+                                range: len(sub(point, ray.origin)),
                             };
                             self.focus = Some(surface_id);
                         }
                         None => {}
                     }
                 }
-                (PointerPhase::Move | PointerPhase::Up, Grip::Dragging { surface_id, dx, dy }) => {
+                (
+                    PointerPhase::Move | PointerPhase::Up,
+                    Grip::Dragging {
+                        surface_id,
+                        offset,
+                        range,
+                    },
+                ) => {
                     if ev.phase == PointerPhase::Up {
                         pointer.grip = Grip::Free;
                     } else if let Some(ray) = &ev.target_ray
                         && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
-                        && let Some(h) = plane_hit(&q.center, q.width, q.height, ray)
+                        && normalize(ray.direction).is_some()
                     {
-                        let mut c = Vec3 {
-                            x: h.point.x - dx,
-                            y: h.point.y - dy,
-                            z: q.center.z,
-                        };
-                        let len = (c.x * c.x + c.y * c.y + c.z * c.z).sqrt();
-                        if len > MAX_DISTANCE {
-                            let s = MAX_DISTANCE / len;
-                            (c.x, c.y, c.z) = (c.x * s, c.y * s, c.z * s);
+                        // The grabbed point rides the ray at the distance it was grabbed.
+                        let center = sub(at(ray, range), offset);
+                        if center.x.is_finite() && center.y.is_finite() && center.z.is_finite() {
+                            let center = clamp_reach(center);
+                            q.center = center;
+                            q.orientation = quat_from(facing_origin(center));
+                            self.placements.insert(surface_id, center);
                         }
-                        q.center = c;
-                        self.placements.insert(surface_id, c);
                     }
                 }
                 (PointerPhase::Move | PointerPhase::Up, Grip::Captured { surface_id, x, y }) => {
@@ -380,12 +509,15 @@ impl State {
             .iter()
             .filter_map(|(&pointer_id, p)| {
                 let ray = p.ray?;
-                // Where the ray ends. A held pointer keeps following its panel's plane.
-                let end = match p.grip.surface_id() {
-                    Some(id) => find(&quads, &surfaces, id)
+                // Where the ray ends. A held pointer keeps following its panel: a press on
+                // content maps onto the panel's plane even outside its edges, and a drag
+                // rides at the distance it grabbed.
+                let end = match p.grip {
+                    Grip::Dragging { range, .. } => Some(at(&ray, range)),
+                    Grip::Captured { surface_id, .. } => find(&quads, &surfaces, surface_id)
                         .and_then(|(q, s)| intersect(q, s, &ray, false))
                         .map(|h| h.point),
-                    None => nearest_target(&quads, &surfaces, &ray).map(|t| match t {
+                    Grip::Free => nearest_target(&quads, &surfaces, &ray).map(|t| match t {
                         Target::Content(h) => h.point,
                         Target::Handle { point, .. } => point,
                     }),
@@ -426,6 +558,7 @@ impl State {
                 let held = dragged.contains(&q.surface_id);
                 Decoration {
                     center,
+                    orientation: q.orientation,
                     width,
                     height,
                     kind: if held {
@@ -465,6 +598,13 @@ export!(Component);
 mod tests {
     use super::*;
 
+    const NO_ROTATION: Quat = Quat {
+        x: 0.0,
+        y: 0.0,
+        z: 0.0,
+        w: 1.0,
+    };
+
     fn surfaces() -> Vec<SurfaceInfo> {
         vec![
             SurfaceInfo {
@@ -482,23 +622,22 @@ mod tests {
 
     /// Ray from the origin toward the center of surface `id` under the current layout,
     /// offset by (dx, dy) metres on the panel plane.
+    /// Ray from the origin to the point (dx, dy) metres from the center of `q`, measured
+    /// along the panel's own right and up axes, wherever the panel is turned.
+    fn aim_at(q: &Quad, dx: f32, dy: f32) -> Ray {
+        let b = basis_of(&q.orientation);
+        Ray {
+            origin: v3(0.0, 0.0, 0.0),
+            direction: add(q.center, add(scale(b.right, dx), scale(b.up, dy))),
+        }
+    }
+
     fn ray_to(id: u32, dx: f32, dy: f32) -> Ray {
         let q = layout(&surfaces())
             .into_iter()
             .find(|q| q.surface_id == id)
             .unwrap();
-        Ray {
-            origin: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            direction: Vec3 {
-                x: q.center.x + dx,
-                y: q.center.y + dy,
-                z: q.center.z,
-            },
-        }
+        aim_at(&q, dx, dy)
     }
 
     fn ev(pointer_id: u32, phase: PointerPhase, ray: Option<Ray>) -> SpatialEvent {
@@ -514,6 +653,215 @@ mod tests {
             .iter()
             .map(|d| (d.surface_id, d.event.pointer_id, d.event.phase))
             .collect()
+    }
+
+    // ---- Orientation: panels face the origin (the viewer's starting position). ----
+
+    fn near(a: Vec3, b: Vec3) -> bool {
+        (a.x - b.x).abs() < 1e-4 && (a.y - b.y).abs() < 1e-4 && (a.z - b.z).abs() < 1e-4
+    }
+
+    // A. Reading axes out of a quaternion.
+
+    #[test]
+    fn the_identity_rotation_leaves_a_panel_facing_plus_z() {
+        let b = basis_of(&NO_ROTATION);
+        assert!(near(b.right, v3(1.0, 0.0, 0.0)));
+        assert!(near(b.up, v3(0.0, 1.0, 0.0)));
+        assert!(near(b.normal, v3(0.0, 0.0, 1.0)));
+    }
+
+    #[test]
+    fn a_quarter_turn_about_y_swings_the_right_axis_to_minus_z() {
+        let s = std::f32::consts::FRAC_1_SQRT_2;
+        let b = basis_of(&Quat {
+            x: 0.0,
+            y: s,
+            z: 0.0,
+            w: s,
+        });
+        assert!(
+            near(b.right, v3(0.0, 0.0, -1.0)),
+            "right was {:?}",
+            dbg3(b.right)
+        );
+        assert!(near(b.up, v3(0.0, 1.0, 0.0)));
+        assert!(
+            near(b.normal, v3(1.0, 0.0, 0.0)),
+            "normal was {:?}",
+            dbg3(b.normal)
+        );
+    }
+
+    fn dbg3(a: Vec3) -> (f32, f32, f32) {
+        (a.x, a.y, a.z)
+    }
+
+    // B. Where a panel is, it faces the origin and does not roll.
+
+    #[test]
+    fn every_panel_faces_the_origin_and_stays_upright() {
+        let r = State::default().frame(surfaces(), vec![]);
+        for q in &r.quads {
+            let b = basis_of(&q.orientation);
+            let to_origin = normalize(scale(q.center, -1.0)).unwrap();
+            assert!(
+                near(b.normal, to_origin),
+                "panel {} normal {:?}",
+                q.surface_id,
+                dbg3(b.normal)
+            );
+            assert!(b.right.y.abs() < 1e-4, "right axis must stay horizontal");
+            assert!(b.up.y > 0.0, "up must stay up");
+        }
+    }
+
+    #[test]
+    fn a_panel_straight_ahead_needs_no_rotation() {
+        let one = vec![surfaces()[0]];
+        let r = State::default().frame(one, vec![]);
+        let o = r.quads[0].orientation;
+        assert!(o.x.abs() < 1e-4 && o.y.abs() < 1e-4 && o.z.abs() < 1e-4);
+        assert!((o.w.abs() - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn orientations_are_unit_quaternions_for_every_direction() {
+        for dir in directions() {
+            let q = quat_from(facing_origin(scale(dir, 2.0)));
+            let norm = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+            assert!(
+                (norm - 1.0).abs() < 1e-4,
+                "dir {:?}: |q| = {norm}",
+                dbg3(dir)
+            );
+        }
+    }
+
+    #[test]
+    fn quat_from_and_basis_of_agree_for_every_direction() {
+        for dir in directions() {
+            let want = facing_origin(scale(dir, 2.0));
+            let got = basis_of(&quat_from(want));
+            assert!(near(got.right, want.right), "dir {:?} right", dbg3(dir));
+            assert!(near(got.up, want.up), "dir {:?} up", dbg3(dir));
+            assert!(near(got.normal, want.normal), "dir {:?} normal", dbg3(dir));
+        }
+    }
+
+    // C. Hit testing and the handle follow the panel's turn.
+
+    /// Surface 1 placed up and to the left, so it is both turned and tilted. Returns its
+    /// quad as the compositor draws it, and the other state with it.
+    fn turned_panel() -> (Quad, SurfaceInfo, State) {
+        let mut st = State::default();
+        st.placements.insert(1, v3(-1.5, 1.0, -1.0));
+        let r = st.frame(vec![surfaces()[0]], vec![]);
+        let q = r.quads.into_iter().next().unwrap();
+        (q, surfaces()[0], st)
+    }
+
+    #[test]
+    fn a_panel_placed_elsewhere_faces_the_origin_from_there() {
+        let (q, _, _) = turned_panel();
+        let b = basis_of(&q.orientation);
+        let to_origin = normalize(scale(q.center, -1.0)).unwrap();
+        assert!(near(b.normal, to_origin), "normal {:?}", dbg3(b.normal));
+        assert!(b.right.y.abs() < 1e-4 && b.up.y > 0.0, "upright");
+        // Guard for the tests below: this panel really is turned and tilted.
+        assert!(b.normal.x > 0.3 && b.normal.y < -0.3);
+    }
+
+    #[test]
+    fn pixels_map_correctly_on_a_panel_that_is_turned_and_tilted() {
+        let (q, s, _) = turned_panel();
+        let px = |dx: f32, dy: f32| {
+            let h = intersect(&q, &s, &aim_at(&q, dx, dy), true).expect("should hit");
+            (h.x.round(), h.y.round())
+        };
+        assert_eq!(px(0.0, 0.0), (128.0, 128.0));
+        assert_eq!(px(-0.39, 0.39), (3.0, 3.0));
+        assert_eq!(px(0.39, -0.39), (253.0, 253.0));
+    }
+
+    #[test]
+    fn just_outside_a_turned_panels_edge_is_a_miss() {
+        let (q, s, _) = turned_panel();
+        for (dx, dy) in [(0.41, 0.0), (-0.41, 0.0), (0.0, 0.41), (0.0, -0.41)] {
+            assert!(
+                intersect(&q, &s, &aim_at(&q, dx, dy), true).is_none(),
+                "({dx}, {dy}) should miss"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ray_along_a_turned_panels_own_right_axis_is_parallel_and_misses() {
+        let (q, s, _) = turned_panel();
+        let right = basis_of(&q.orientation).right;
+        let ray = Ray {
+            origin: v3(0.0, 0.0, 0.0),
+            direction: right,
+        };
+        assert!(intersect(&q, &s, &ray, false).is_none());
+    }
+
+    #[test]
+    fn the_handle_sits_above_a_tilted_panel_along_its_own_up_axis() {
+        let (q, _, _) = turned_panel();
+        let b = basis_of(&q.orientation);
+        let (c, w, h) = handle_rect(&q);
+        let rel = sub(c, q.center);
+        let lift = q.height / 2.0 + HANDLE_GAP + HANDLE_HEIGHT / 2.0;
+        assert!((dot(rel, b.up) - lift).abs() < 1e-4, "lift along up");
+        assert!(dot(rel, b.right).abs() < 1e-4, "no sideways drift");
+        assert!(dot(rel, b.normal).abs() < 1e-4, "same plane as the panel");
+        assert_eq!((w, h), (q.width, HANDLE_HEIGHT));
+    }
+
+    #[test]
+    fn each_handle_is_drawn_with_its_panels_orientation() {
+        let (_, _, mut st) = turned_panel();
+        let r = st.frame(surfaces(), vec![]);
+        assert_eq!(r.decorations.len(), r.quads.len());
+        for (d, q) in r.decorations.iter().zip(&r.quads) {
+            let (a, b) = (basis_of(&d.orientation), basis_of(&q.orientation));
+            assert!(near(a.right, b.right) && near(a.up, b.up) && near(a.normal, b.normal));
+        }
+    }
+
+    #[test]
+    fn the_handle_of_a_tilted_panel_can_be_pressed_where_it_is_drawn() {
+        let (q, _, mut st) = turned_panel();
+        let (c, _, _) = handle_rect(&q);
+        let aim = Ray {
+            origin: v3(0.0, 0.0, 0.0),
+            direction: c,
+        };
+        let r = st.frame(
+            vec![surfaces()[0]],
+            vec![ev(1, PointerPhase::Down, Some(aim))],
+        );
+        assert!(r.deliveries.is_empty(), "the app is told nothing");
+        assert!(matches!(
+            r.decorations[0].kind,
+            DecorationKind::HandleActive
+        ));
+    }
+
+    /// Straight ahead, sideways, behind, diagonal, and straight up and down, where
+    /// "horizontal" is undefined.
+    fn directions() -> Vec<Vec3> {
+        vec![
+            v3(0.0, 0.0, -1.0),
+            v3(1.0, 0.0, 0.0),
+            v3(-1.0, 0.0, 0.0),
+            v3(0.0, 0.0, 1.0),
+            v3(-1.0, 0.5, -1.0),
+            v3(0.3, -0.7, -0.2),
+            v3(0.0, 1.0, 0.0),
+            v3(0.0, -1.0, 0.0),
+        ]
     }
 
     #[test]
@@ -584,6 +932,7 @@ mod tests {
                 y: 0.0,
                 z: -1.0,
             },
+            orientation: NO_ROTATION,
             width: 1.0,
             height: 1.0,
         };
@@ -594,6 +943,7 @@ mod tests {
                 y: 0.0,
                 z: -3.0,
             },
+            orientation: NO_ROTATION,
             width: 1.0,
             height: 1.0,
         };
@@ -623,17 +973,10 @@ mod tests {
             .find(|q| q.surface_id == id)
             .unwrap();
         let (c, _, _) = handle_rect(&q);
+        let right = basis_of(&q.orientation).right;
         Ray {
-            origin: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            direction: Vec3 {
-                x: c.x + dx,
-                y: c.y,
-                z: c.z,
-            },
+            origin: v3(0.0, 0.0, 0.0),
+            direction: add(c, scale(right, dx)),
         }
     }
 
@@ -690,107 +1033,205 @@ mod tests {
         assert!((after.x - before.x).abs() < 1e-4 && (after.y - before.y).abs() < 1e-4);
     }
 
-    #[test]
-    fn drag_keeps_the_grab_offset_and_survives_release() {
-        let mut st = State::default();
-        // Grab the handle 0.1 m right of its center.
+    // D. Dragging: the grabbed point rides the ray at the distance it was grabbed, and
+    // the panel turns to face the origin from wherever it ends up.
+
+    /// The point on the handle of `q` that the `grab` ray lands on.
+    fn grabbed_point(q: &Quad, grab: &Ray) -> Vec3 {
+        let (c, w, h) = handle_rect(q);
+        plane_hit(c, &q.orientation, w, h, grab)
+            .expect("the grab ray should land on the handle")
+            .point
+    }
+
+    fn quad_of(r: &FrameResult, id: u32) -> Quad {
+        r.quads.iter().find(|q| q.surface_id == id).unwrap().clone()
+    }
+
+    /// One pointer grabs the handle of panel 1 with `grab`, then moves to `to`.
+    struct Drag {
+        state: State,
+        before: Quad,
+        /// From the panel's center to the point that was grabbed.
+        offset: Vec3,
+        /// How far from the origin the grabbed point was.
+        range: f32,
+        after: FrameResult,
+        to: Ray,
+    }
+
+    fn drag_panel_one(grab: Ray, to: Ray) -> Drag {
+        let mut state = State::default();
+        let before = quad_of(&state.frame(surfaces(), vec![]), 1);
+        let point = grabbed_point(&before, &grab);
+        state.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let after = state.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        Drag {
+            offset: sub(point, before.center),
+            range: len(point),
+            state,
+            before,
+            after,
+            to,
+        }
+    }
+
+    fn a_drag() -> Drag {
         let grab = ray_to_handle(1, 0.1);
-        let start = center_of(&st.frame(surfaces(), vec![]), 1);
-        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        // The ray moves 0.5 m right and 0.25 m up at the panel plane. Test rays are
-        // unnormalized and point at the plane with t = 1, so a shift is in metres there.
-        let r = st.frame(
-            surfaces(),
-            vec![
-                ev(1, PointerPhase::Move, Some(shifted(grab, 0.5, 0.25))),
-                ev(1, PointerPhase::Up, Some(shifted(grab, 0.5, 0.25))),
-            ],
-        );
-        let c = center_of(&r, 1);
-        assert!(
-            (c.x - (start.x + 0.5)).abs() < 1e-3,
-            "x {} vs {}",
-            c.x,
-            start.x
-        );
-        assert!(
-            (c.y - (start.y + 0.25)).abs() < 1e-3,
-            "y {} vs {}",
-            c.y,
-            start.y
-        );
-        assert_eq!(c.z, start.z);
-        assert!(
-            r.decorations
-                .iter()
-                .all(|d| matches!(d.kind, DecorationKind::Handle)),
-            "release ends the drag"
-        );
-        // The panel stays where it was dropped, and the other one did not move.
-        let r = st.frame(surfaces(), vec![]);
-        assert_eq!(center_of(&r, 1).x, c.x);
-        assert_eq!(center_of(&r, 2).x, layout(&surfaces())[1].center.x);
+        drag_panel_one(grab, shifted(grab, 0.5, 0.25))
     }
 
     #[test]
-    fn moved_panel_is_hit_at_its_new_place() {
-        let mut st = State::default();
-        let grab = ray_to_handle(1, 0.0);
-        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        st.frame(
-            surfaces(),
-            vec![
-                ev(1, PointerPhase::Move, Some(shifted(grab, 0.0, -1.0))),
-                ev(1, PointerPhase::Up, Some(shifted(grab, 0.0, -1.0))),
-            ],
+    fn a_drag_moves_the_panel_so_the_grabbed_point_stays_under_the_ray() {
+        let d = a_drag();
+        let p = add(quad_of(&d.after, 1).center, d.offset);
+        let on_ray = normalize(d.to.direction).unwrap();
+        assert!(
+            near(normalize(p).unwrap(), on_ray),
+            "grabbed point {:?}",
+            dbg3(p)
         );
-        let c = center_of(&st.frame(surfaces(), vec![]), 1);
-        let aim = Ray {
-            origin: Vec3 {
-                x: 0.0,
-                y: 0.0,
-                z: 0.0,
-            },
-            direction: c,
-        };
-        let r = st.frame(surfaces(), vec![ev(2, PointerPhase::Down, Some(aim))]);
+    }
+
+    #[test]
+    fn a_drag_keeps_the_grabbed_point_at_the_distance_it_was_grabbed() {
+        let d = a_drag();
+        let p = add(quad_of(&d.after, 1).center, d.offset);
+        assert!((len(p) - d.range).abs() < 1e-3, "{} vs {}", len(p), d.range);
+    }
+
+    #[test]
+    fn a_dragged_panel_turns_to_face_the_origin_from_its_new_place() {
+        let d = a_drag();
+        let q = quad_of(&d.after, 1);
+        assert!(
+            !near(q.center, d.before.center),
+            "the panel should have moved"
+        );
+        let b = basis_of(&q.orientation);
+        assert!(near(b.normal, normalize(scale(q.center, -1.0)).unwrap()));
+        assert!(b.right.y.abs() < 1e-4 && b.up.y > 0.0, "upright");
+        // Its handle follows, still drawn with the panel's orientation.
+        let (hc, _, _) = handle_rect(&q);
+        let handle = &d.after.decorations[d.after.decorations.len() - 1];
+        assert!(near(handle.center, hc));
+    }
+
+    #[test]
+    fn while_dragging_the_cursor_ends_on_the_grabbed_point() {
+        let d = a_drag();
+        let p = add(quad_of(&d.after, 1).center, d.offset);
+        let cursor = &d.after.cursors[0];
+        assert!(cursor.hit, "a held pointer is on its target");
+        assert!(
+            near(cursor.end, p),
+            "cursor end {:?} vs {:?}",
+            dbg3(cursor.end),
+            dbg3(p)
+        );
+    }
+
+    #[test]
+    fn releasing_ends_the_drag_and_the_panel_stays_put() {
+        let mut d = a_drag();
+        let moved = quad_of(&d.after, 1).center;
+        let up = ev(1, PointerPhase::Up, Some(d.to));
+        let r = d.state.frame(surfaces(), vec![up]);
+        assert!(
+            r.decorations
+                .iter()
+                .all(|h| matches!(h.kind, DecorationKind::Handle)),
+            "release ends the drag"
+        );
+        let r = d.state.frame(surfaces(), vec![]);
+        assert!(
+            near(center_of(&r, 1), moved),
+            "panel stays where it was dropped"
+        );
+        assert!(
+            near(center_of(&r, 2), layout(&surfaces())[1].center),
+            "the other panel did not move"
+        );
+    }
+
+    #[test]
+    fn a_moved_panel_is_hit_at_its_new_place_and_not_the_old_one() {
+        let mut d = a_drag();
+        let now = quad_of(&d.after, 1);
+        let r = d.state.frame(
+            surfaces(),
+            vec![ev(2, PointerPhase::Down, Some(aim_at(&now, 0.0, 0.0)))],
+        );
         assert_eq!(summary(&r), vec![(1, 2, PointerPhase::Down)]);
-        // Its old spot now hits nothing.
-        let old = ray_to(1, 0.0, 0.0);
-        let r = st.frame(surfaces(), vec![ev(3, PointerPhase::Down, Some(old))]);
-        assert!(r.deliveries.is_empty());
+        let r = d.state.frame(
+            surfaces(),
+            vec![ev(3, PointerPhase::Down, Some(ray_to(1, 0.0, 0.0)))],
+        );
+        assert!(r.deliveries.is_empty(), "its old spot now hits nothing");
     }
 
     #[test]
     fn cancel_stops_a_drag_and_keeps_the_panel_where_it_is() {
-        let mut st = State::default();
         let grab = ray_to_handle(1, 0.0);
-        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        let r = st.frame(
+        let to = shifted(grab, 0.3, 0.0);
+        let mut d = drag_panel_one(grab, to);
+        let moved = quad_of(&d.after, 1).center;
+        let r = d.state.frame(
             surfaces(),
             vec![
-                ev(1, PointerPhase::Move, Some(shifted(grab, 0.3, 0.0))),
                 ev(1, PointerPhase::Cancel, None),
                 ev(1, PointerPhase::Move, Some(shifted(grab, 2.0, 0.0))),
             ],
         );
         assert!(r.deliveries.is_empty());
-        let x = center_of(&r, 1).x;
-        assert!((x - (layout(&surfaces())[0].center.x + 0.3)).abs() < 1e-3);
+        assert!(near(center_of(&r, 1), moved));
     }
 
     #[test]
-    fn a_drag_cannot_throw_a_panel_out_of_reach() {
-        let mut st = State::default();
+    fn a_wild_drag_leaves_the_panel_finite_and_within_reach() {
         let grab = ray_to_handle(1, 0.0);
-        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        let r = st.frame(
-            surfaces(),
-            vec![ev(1, PointerPhase::Move, Some(shifted(grab, 500.0, 500.0)))],
-        );
-        let c = center_of(&r, 1);
-        assert!((c.x * c.x + c.y * c.y + c.z * c.z).sqrt() <= MAX_DISTANCE + 1e-3);
-        assert!(c.x.is_finite() && c.y.is_finite() && c.z.is_finite());
+        for wild in [shifted(grab, 500.0, 500.0), shifted(grab, -9.0, 9.0)] {
+            let c = quad_of(&drag_panel_one(grab, wild).after, 1).center;
+            assert!(c.x.is_finite() && c.y.is_finite() && c.z.is_finite());
+            assert!((MIN_DISTANCE - 1e-3..=MAX_DISTANCE + 1e-3).contains(&len(c)));
+        }
+    }
+
+    #[test]
+    fn a_degenerate_drag_ray_is_ignored() {
+        let grab = ray_to_handle(1, 0.0);
+        let still = Ray {
+            origin: grab.origin,
+            direction: v3(0.0, 0.0, 0.0),
+        };
+        let d = drag_panel_one(grab, still);
+        assert!(near(quad_of(&d.after, 1).center, d.before.center));
+    }
+
+    #[test]
+    fn clamp_reach_leaves_a_panel_alone_when_it_is_in_range() {
+        let c = v3(1.0, 0.5, -2.0);
+        assert!(near(clamp_reach(c), c));
+    }
+
+    #[test]
+    fn clamp_reach_pulls_a_far_panel_back_along_its_direction() {
+        let c = clamp_reach(v3(0.0, 0.0, -60.0));
+        assert!(near(c, v3(0.0, 0.0, -MAX_DISTANCE)));
+    }
+
+    #[test]
+    fn clamp_reach_pushes_a_near_panel_out_along_its_direction() {
+        let c = clamp_reach(v3(0.0, 0.05, 0.0));
+        assert!(near(c, v3(0.0, MIN_DISTANCE, 0.0)));
+    }
+
+    #[test]
+    fn clamp_reach_puts_a_panel_at_the_origin_in_front_of_the_viewer() {
+        assert!(near(
+            clamp_reach(v3(0.0, 0.0, 0.0)),
+            v3(0.0, 0.0, -MIN_DISTANCE)
+        ));
     }
 
     #[test]
@@ -815,7 +1256,11 @@ mod tests {
     #[test]
     fn two_pointers_drag_two_panels_independently() {
         let mut st = State::default();
+        let r0 = st.frame(surfaces(), vec![]);
+        let (q1, q2) = (quad_of(&r0, 1), quad_of(&r0, 2));
         let (g1, g2) = (ray_to_handle(1, 0.0), ray_to_handle(2, 0.0));
+        let o1 = sub(grabbed_point(&q1, &g1), q1.center);
+        let o2 = sub(grabbed_point(&q2, &g2), q2.center);
         st.frame(
             surfaces(),
             vec![
@@ -823,20 +1268,24 @@ mod tests {
                 ev(2, PointerPhase::Down, Some(g2)),
             ],
         );
+        // Sideways as well as up and down: a turned panel's plane only differs from the
+        // flat one when the ray moves sideways.
+        let (t1, t2) = (shifted(g1, 0.4, 0.5), shifted(g2, -0.4, -0.5));
         let r = st.frame(
             surfaces(),
             vec![
-                ev(1, PointerPhase::Move, Some(shifted(g1, 0.0, 0.5))),
-                ev(2, PointerPhase::Move, Some(shifted(g2, 0.0, -0.5))),
+                ev(1, PointerPhase::Move, Some(t1)),
+                ev(2, PointerPhase::Move, Some(t2)),
             ],
         );
-        let (a, b) = (center_of(&r, 1), center_of(&r, 2));
-        let (da, db) = (
-            &layout(&surfaces())[0].center,
-            &layout(&surfaces())[1].center,
-        );
-        assert!((a.y - (da.y + 0.5)).abs() < 1e-3);
-        assert!((b.y - (db.y - 0.5)).abs() < 1e-3);
+        for (id, o, t) in [(1, o1, t1), (2, o2, t2)] {
+            let p = add(center_of(&r, id), o);
+            let on_ray = normalize(t.direction).unwrap();
+            assert!(
+                near(normalize(p).unwrap(), on_ray),
+                "panel {id} follows its own pointer"
+            );
+        }
     }
 
     #[test]

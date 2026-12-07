@@ -86,7 +86,9 @@ host/hardware ──events──▶ host/runtime ──frame(surfaces, events)�
 - **Surface registry** (`host/surfaces/registry.ts`) assigns surface IDs that are never reused and keeps them away from apps. It checks dimensions, exact byte counts and quotas, and ties every surface to its owner.
 - **Hardware backend** (`host/hardware`) turns XR input sources or the mouse into rays and ordered edges, and draws the validated frame in WebGL2. It makes no placement or hit decisions. XR renders both eyes from the same compositor output.
 
-Dragging. Every panel has a handle bar above it, which the compositor returns as a decoration (a solid rectangle with no surface). A press on the handle starts a drag, and the app is told nothing. The panel keeps the offset between its center and the grabbed point, follows the ray on its own plane, and stays where it was dropped. The compositor limits how far from the origin a panel can go. A cancel, a removed pointer or a closed app ends the drag. Panels get their first position from the layout policy and keep it afterwards.
+Dragging. Every panel has a handle bar above it, which the compositor returns as a decoration (a solid rectangle with no surface). A press on the handle starts a drag, and the app is told nothing. The grabbed point rides the ray at the distance it was grabbed, so a controller can move a panel sideways, up and down, and in and out. The panel keeps the offset between its center and the grabbed point, so it does not jump to the ray, and it stays where it was dropped. The compositor keeps a panel between 0.5 m and 6 m from the origin. A cancel, a removed pointer or a closed app ends the drag. Panels get their first position from the layout policy and keep it afterwards.
+
+Orientation. Every panel faces the reference origin, which is where the viewer started, and stays upright: its width axis is always horizontal, so it never rolls. The compositor works this out from the panel's position and returns it as a unit quaternion on each quad and decoration. The host rejects anything that is not finite and unit length. Hit testing, pixel mapping and the drag handle all follow the turned plane. Panels do not follow the viewer's head after that; only the starting position matters. Straight above or below the origin there is no horizontal, and the width axis falls back to +X.
 
 Input semantics. `selectstart` and `selectend` become down and up, carrying the ray from the event's own frame. `select` is ignored. Edges keep their arrival order and come before the frame's pose samples, so a press and release between frames survive. Removing a source, losing tracking, hiding the session or ending it sends a cancel. An up with no matching down afterwards is dropped. Pointer IDs come from the `XRInputSource` object and stay stable for the session. Rays use `targetRaySpace` pointing along local -Z, never the grip or hand joints.
 
@@ -109,7 +111,7 @@ What is not claimed:
 
 - **This is not isolation from hostile code.** WIT is an interface, not a security boundary. Every component runs on the page's main thread, so a component that loops forever hangs the page. There are no memory limits or execution budgets. The jco glue and the browser are trusted.
 - **The compositor is privileged.** It sees all surfaces and all input. It is not a general app.
-- **Next steps.** In this order: panel orientation (panels face the viewer), then zero-copy textures. Window dragging is implemented and covered by tests, but not yet tried on the Quest 3. After those come worker isolation, execution budgets, memory limits and a permissions UI, which are needed before running code that is not built from this repo.
+- **Next steps.** Zero-copy textures is next. Window dragging and panel orientation are implemented and covered by tests, but have not been tried on the Quest 3 yet. The WebGL drawing of turned panels has no automated test; only its geometry does. After those come worker isolation, execution budgets, memory limits and a permissions UI, which are needed before running code that is not built from this repo.
 
 ## Verification status
 
@@ -123,6 +125,7 @@ Measured on the dev machine (Windows 11, `wslc`, headless Edge with SwiftShader 
 | Browser: all three components instantiate and render, and both compositors render with the same host | pass (screenshots) |
 | Browser: real mouse clicks reach only the target app (`tests/browser/click.ts`) | pass |
 | Quest 3 (Quest Browser, Enter VR) | **works on a real device**, confirmed by the author by hand. The three apps render in the headset and take input. |
+| Quest 3, dragging and turned panels | **not tested yet**. They were added after the Quest 3 run above. |
 | Quest 3 details | **not recorded**: which input was tried (controller, hand pinch or both), USB or Wi-Fi, frame rate, and ray alignment. Fill these in the next time the headset is on. |
 
 The automated checks above run without a headset. The Quest 3 result is a manual check, and nothing in CI covers the XR path.
