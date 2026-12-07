@@ -144,7 +144,17 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
 
   const now = quadOf(moved, counter);
   const grabbed = { x: now.center.x + offset.x, y: now.center.y + offset.y, z: now.center.z + offset.z };
-  assert(near(unit(grabbed), unit(to.direction)), "the grabbed point is on the ray");
+  // The compositor amplifies the turn: the grabbed point swings past the ray, in the same
+  // direction, and with a still hand stays at the distance it was grabbed.
+  const angle = (a: Vec3, b: Vec3) => {
+    const [ua, ub] = [unit(a), unit(b)];
+    return Math.acos(Math.min(1, ua.x * ub.x + ua.y * ub.y + ua.z * ub.z));
+  };
+  assert(angle(grab.direction, grabbed) > angle(grab.direction, to.direction) + 0.01, "swung past the ray");
+  assert(
+    Math.abs(angle(grab.direction, grabbed) - angle(grab.direction, to.direction) - angle(to.direction, grabbed)) < 1e-3,
+    "in the same direction as the ray turned",
+  );
   assert(Math.abs(Math.hypot(grabbed.x, grabbed.y, grabbed.z) - range) < 1e-3, "at the distance it was grabbed");
   assertEquals(quadOf(moved, color).center, colorBefore.center, "the other panel stayed put");
   assertEquals([surfaceOf(host, counter).version, surfaceOf(host, color).version], versions, "no app saw input");
