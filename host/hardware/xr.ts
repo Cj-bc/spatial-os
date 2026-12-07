@@ -19,6 +19,7 @@ interface XRView {
   transform: XRRigidTransform;
 }
 interface XRInputSource {
+  handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
 }
 interface XRFrame {
@@ -78,10 +79,13 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
   session.updateRenderState({ baseLayer: layer });
   const space = await session.requestReferenceSpace("local");
 
-  // Session-local pointer IDs, stable for as long as the source object lives.
+  // Session-local pointer IDs. A hand keeps its ID when the browser drops and recreates its
+  // source after tracking loss, so a held press can resume; other sources get one per object.
+  const HANDS = { left: 1, right: 2 } as const;
   const ids = new WeakMap<XRInputSource, number>();
-  let nextId = 1;
-  const idOf = (s: XRInputSource) => ids.get(s) ?? (ids.set(s, nextId++), nextId - 1);
+  let nextId = 3;
+  const idOf = (s: XRInputSource) =>
+    s.handedness !== "none" ? HANDS[s.handedness] : ids.get(s) ?? (ids.set(s, nextId++), nextId - 1);
   const edgeRay = (e: XRInputSourceEvent) => {
     const pose = e.frame.getPose(e.inputSource.targetRaySpace, space);
     return pose && poseRay(pose);
@@ -91,7 +95,7 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
   on("selectstart", (e: XRInputSourceEvent) => input.down(idOf(e.inputSource), edgeRay(e)));
   on("selectend", (e: XRInputSourceEvent) => input.up(idOf(e.inputSource), edgeRay(e)));
   on("inputsourceschange", (e: Event & { removed: XRInputSource[] }) => {
-    for (const s of e.removed) input.remove(idOf(s));
+    for (const s of e.removed) input.lose(idOf(s), performance.now());
   });
   on("visibilitychange", () => session.visibilityState === "visible" || input.removeAll());
 
@@ -103,13 +107,14 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     })
   );
 
-  const onFrame = (_t: number, frame: XRFrame) => {
+  const onFrame = (t: number, frame: XRFrame) => {
     session.requestAnimationFrame(onFrame);
+    input.expire(t);
     for (const source of session.inputSources) {
       const pose = frame.getPose(source.targetRaySpace, space);
-      // Tracking loss cancels like removal; a later sample re-adds the pointer.
+      // Tracking loss holds a press for a grace period; a later sample resumes it.
       if (pose) input.sample(idOf(source), poseRay(pose));
-      else input.remove(idOf(source));
+      else input.lose(idOf(source), t);
     }
     const viewer = frame.getViewerPose(space);
     const out = host.frame(input.drain());

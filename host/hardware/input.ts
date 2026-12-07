@@ -2,11 +2,16 @@
 // come before the frame's pose samples, so a press and release between frames survive.
 import type { Ray, SpatialEvent } from "../runtime/types.ts";
 
+/** How long a pressed pointer waits for its tracking to come back before it is cancelled. */
+export const GRACE_MS = 1500;
+
 export class InputQueue {
   #edges: SpatialEvent[] = [];
   #samples = new Map<number, Ray>();
   #pressed = new Set<number>();
   #known = new Set<number>();
+  /** Pressed pointers whose tracking is lost, with the time it was lost. */
+  #lost = new Map<number, number>();
 
   down(pointerId: number, ray?: Ray) {
     this.#known.add(pointerId);
@@ -18,18 +23,38 @@ export class InputQueue {
   up(pointerId: number, ray?: Ray) {
     if (!this.#pressed.delete(pointerId)) return;
     this.#edges.push({ pointerId, phase: "up", targetRay: ray });
+    // Nothing left to hold for a pointer that is not tracked: forget it after the release.
+    if (this.#lost.has(pointerId)) this.remove(pointerId);
   }
 
   /** The pointer's pose this frame. Only the latest sample per pointer is kept. */
   sample(pointerId: number, ray: Ray) {
     this.#known.add(pointerId);
+    this.#lost.delete(pointerId);
     this.#samples.set(pointerId, ray);
   }
 
-  /** Source removed or tracking lost: cancel any press and forget the pointer. */
+  /**
+   * Tracking lost (a hand left the cameras' view, say). A pressed pointer is held at its last
+   * pose until tracking returns or `GRACE_MS` passes; an unpressed one has nothing to hold.
+   */
+  lose(pointerId: number, now: number) {
+    if (this.#pressed.has(pointerId)) this.#lost.set(pointerId, this.#lost.get(pointerId) ?? now);
+    else this.remove(pointerId);
+  }
+
+  /** Cancels the pointers that have been lost for the whole grace period. */
+  expire(now: number) {
+    for (const [id, since] of this.#lost) {
+      if (now - since >= GRACE_MS) this.remove(id);
+    }
+  }
+
+  /** Source removed for good: cancel any press and forget the pointer. */
   remove(pointerId: number) {
     if (!this.#known.delete(pointerId)) return;
     this.#pressed.delete(pointerId);
+    this.#lost.delete(pointerId);
     this.#samples.delete(pointerId);
     this.#edges.push({ pointerId, phase: "cancel" });
   }

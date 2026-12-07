@@ -1,7 +1,7 @@
 // End-to-end tests: real transpiled components, the real host, synthetic input.
 // Run `deno task build` first.
 import { assert, assertEquals, assertNotEquals, assertRejects, assertThrows } from "@std/assert";
-import { InputQueue } from "../host/hardware/input.ts";
+import { GRACE_MS, InputQueue } from "../host/hardware/input.ts";
 import { axes } from "../host/hardware/math.ts";
 import {
   type AppModule,
@@ -312,4 +312,58 @@ Deno.test("input queue keeps edge order, then pose samples, and drops stale ups"
   q.up(2, ray);
   assertEquals(phases(q.drain()), ["2:cancel"]);
   assertEquals(q.drain(), []);
+});
+
+Deno.test("a pressed pointer that loses tracking is held for a grace period, then cancelled", () => {
+  const q = new InputQueue();
+  const ray: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } };
+  const phases = (es: SpatialEvent[]) => es.map((e) => `${e.pointerId}:${e.phase}`);
+  q.down(1, ray);
+  q.drain();
+  q.lose(1, 1000);
+  q.expire(1000 + GRACE_MS - 1);
+  assertEquals(q.drain(), [], "still held inside the grace period");
+  q.expire(1000 + GRACE_MS);
+  assertEquals(phases(q.drain()), ["1:cancel"]);
+});
+
+Deno.test("losing a pointer again each frame does not extend the grace period", () => {
+  const q = new InputQueue();
+  const ray: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } };
+  q.down(1, ray);
+  q.drain();
+  for (let t = 1000; t < 1000 + GRACE_MS; t += 100) q.lose(1, t);
+  q.expire(1000 + GRACE_MS);
+  assertEquals(q.drain().map((e) => e.phase), ["cancel"]);
+});
+
+Deno.test("a pointer whose tracking returns in time keeps its press", () => {
+  const q = new InputQueue();
+  const ray: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } };
+  q.down(1, ray);
+  q.drain();
+  q.lose(1, 1000);
+  q.sample(1, ray);
+  q.expire(1000 + GRACE_MS * 10);
+  assertEquals(q.drain().map((e) => e.phase), ["move"]);
+  q.up(1, ray);
+  assertEquals(q.drain().map((e) => e.phase), ["up"], "the press survived the loss");
+});
+
+Deno.test("a pointer that is not pressed is dropped at once when tracking is lost", () => {
+  const q = new InputQueue();
+  const ray: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } };
+  q.sample(1, ray);
+  q.drain();
+  q.lose(1, 1000);
+  assertEquals(q.drain().map((e) => e.phase), ["cancel"]);
+});
+
+Deno.test("a release while tracking is lost is delivered, and then the lost pointer is forgotten", () => {
+  const q = new InputQueue();
+  const ray: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } };
+  q.down(1, ray);
+  q.lose(1, 1000);
+  q.up(1);
+  assertEquals(q.drain().map((e) => e.phase), ["down", "up", "cancel"]);
 });
