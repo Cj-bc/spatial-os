@@ -11,6 +11,8 @@ import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
 import { runXR, xrSupported } from "../host/hardware/xr.ts";
 import { type AppModule, type CompositorModule, Host } from "../host/runtime/host.ts";
+import { cachedCoreLoader } from "./cores.ts";
+import cores from "./gen/cores.json" with { type: "json" };
 import { startLauncher } from "./launcher.ts";
 
 const COMPOSITORS: Record<string, CompositorModule> = {
@@ -28,10 +30,11 @@ const log = (msg: string) => (status.textContent = msg);
 const name = new URLSearchParams(location.search).get("compositor") === "vertical"
   ? "compositor-vertical"
   : "compositor";
+const loadCore = cachedCoreLoader("gen");
 const host = await Host.create(
   name,
   COMPOSITORS[name],
-  (component, path) => WebAssembly.compileStreaming(fetch(`gen/${component}/${path}`)),
+  loadCore,
   {
     onFault: (who, e) => (console.error(who, e), log(`${who} faulted: ${e}`)),
     onChange: () => redrawLauncher(),
@@ -51,6 +54,9 @@ const renderer = new Renderer(gl);
 const input = new InputQueue();
 let stopDesktop = startDesktop(canvas, host, renderer, input);
 log("ready");
+// Compile what has not been used yet, such as the other compositor, while nothing is
+// waiting on it, so its first launch is as quick as later ones.
+loadCore.preload(cores);
 
 const enter = document.getElementById("enter-vr") as HTMLButtonElement;
 if (await xrSupported()) {
