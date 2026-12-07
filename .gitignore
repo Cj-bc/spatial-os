@@ -18,3 +18,7 @@ build/
 dist/
 web/gen/
 tests/gen/
+
+# Wrangler / npm
+.wrangler/
+node_modules/

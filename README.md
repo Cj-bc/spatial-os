@@ -14,6 +14,7 @@ The toolchain runs inside a container so that build tools and npm code never run
 | wit-bindgen (crate) | 0.64.0 | component `Cargo.toml` files |
 | Deno | 2.9.8 | `Containerfile` |
 | @bytecodealliance/jco-transpile | 0.25.0 | `Containerfile` (`$JCO_TRANSPILE`) |
+| wrangler | 4.171.0 | `deno.json` |
 
 Components target `wasm32-unknown-unknown` and are wrapped with `wasm-tools component new`. That keeps WASI imports out of them, which the host relies on to reject unexpected imports.
 
@@ -56,6 +57,27 @@ The first build needs network access to fetch crates, JSR packages and esbuild. 
 To view the desktop mock, publish the port with `-p 8443:8443` on the `run` command and open `http://localhost:8443/`. Add `?compositor=vertical` to load the replacement compositor. The host code is the same either way.
 
 `tests/browser/click.ts` checks the page in a real browser from the host machine. Start a Chromium-family browser with `--remote-debugging-port=9333` on `http://localhost:8443/`, then run `deno run --no-config --allow-net=127.0.0.1:9333 --allow-write=. tests/browser/click.ts out.png`. It clicks with real mouse events and fails unless the counter reads 2 and the swatch is blue.
+
+### Deploy to Cloudflare Workers
+
+`dist/` is a static site, so it deploys as Workers Static Assets. `wrangler.jsonc` names the Worker `spatial-os` and points at `dist/`; there is no Worker script. The sourcemap `dist/main.js.map` is published with the rest.
+
+Build first, then deploy from the dev container. Pass the credentials as environment variables, since `wrangler login` needs an OAuth callback that does not reach the container. Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the host shell and name them without values so they are copied through. The token needs the "Workers Scripts: Edit" permission. Do not write it to a file in the repository.
+
+```sh
+wslc run --rm -it \
+  -v "$PWD:/work" \
+  -v spatial-os-cargo:/usr/local/cargo/registry \
+  -v spatial-os-deno:/home/dev/.cache/deno \
+  -e CLOUDFLARE_API_TOKEN -e CLOUDFLARE_ACCOUNT_ID \
+  spatial-os-dev
+deno task build
+deno task deploy
+```
+
+`deno task deploy --dry-run` checks the configuration and the assets without credentials. The first run downloads wrangler from npm, so the container needs network access.
+
+The site is served at `https://spatial-os.<your-subdomain>.workers.dev/`. That URL is HTTPS, so the Quest Browser can open it over Wi-Fi without the TLS setup below.
 
 ### Quest 3
 
