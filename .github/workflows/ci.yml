@@ -72,14 +72,15 @@ jobs:
       - name: cargo test
         run: docker exec dev cargo test --workspace
 
+      # Build first: it writes web/gen and tests/gen, which the type-check and the tests import.
+      - name: Build
+        run: docker exec dev deno task build
+
       - name: Type-check
         run: docker exec dev deno task check
 
       - name: Test
         run: docker exec dev deno task test
-
-      - name: Build
-        run: docker exec dev deno task build
 
       # Only the build output leaves this job. The jobs that hold the Cloudflare secrets
       # deploy exactly these files and run none of the build or test code.

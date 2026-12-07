@@ -64,7 +64,7 @@ To view the desktop mock, publish the port with `-p 8443:8443` on the `run` comm
 
 #### CI
 
-`.github/workflows/ci.yml` builds the dev image and runs `cargo test --workspace`, `deno task check`, `deno task test` and `deno task build` inside it, so the toolchain stays out of the runner. The image layers and the cargo and Deno caches are cached between runs. That job has no secrets; it hands `dist/` on as an artifact.
+`.github/workflows/ci.yml` builds the dev image and runs `cargo test --workspace`, `deno task build`, `deno task check` and `deno task test` inside it (the build comes first because it generates `web/gen` and `tests/gen`), so the toolchain stays out of the runner. The image layers and the cargo and Deno caches are cached between runs. That job has no secrets; it hands `dist/` on as an artifact.
 
 - A push to `main` runs `deno task deploy` in the `deploy` job, which deploys to production.
 - A pull request from this repository runs `deno task preview` in the `preview` job, which uploads a Worker version without deploying it, under the alias `pr-<number>`. The workflow posts the alias URL as a comment on the pull request and updates that comment on later pushes. The URL is the same for the life of the pull request.
