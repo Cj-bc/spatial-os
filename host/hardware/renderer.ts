@@ -155,11 +155,13 @@ export class Renderer {
     }
   }
 
-  draw(frame: Frame, views: View[], framebuffer: WebGLFramebuffer | null) {
+  /** With `passthrough`, the background is cleared to transparent so the camera feed shows through. */
+  draw(frame: Frame, views: View[], framebuffer: WebGLFramebuffer | null, passthrough = false) {
     const gl = this.#gl;
     this.#sync(frame);
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-    gl.clearColor(0.06, 0.07, 0.09, 1);
+    if (passthrough) gl.clearColor(0, 0, 0, 0);
+    else gl.clearColor(0.06, 0.07, 0.09, 1);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
 

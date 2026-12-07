@@ -1,4 +1,4 @@
-// WebXR backend: immersive-vr session, local reference space, per-eye views, and target
+// WebXR backend: immersive-ar (passthrough) or immersive-vr session, local reference space, per-eye views, and target
 // rays from each input source. Controllers and hand pinch both arrive as select events.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
@@ -51,8 +51,14 @@ declare const XRWebGLLayer: new (session: XRSession, gl: WebGL2RenderingContext)
 
 export const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
 
+/** immersive-ar shows the passthrough camera behind the panels; immersive-vr is the opaque fallback. */
+let mode: "immersive-ar" | "immersive-vr" = "immersive-ar";
+
 export async function xrSupported() {
-  return !!xr && await xr.isSessionSupported("immersive-vr").catch(() => false);
+  if (!xr) return false;
+  if (await xr.isSessionSupported("immersive-ar").catch(() => false)) return (mode = "immersive-ar", true);
+  mode = "immersive-vr";
+  return await xr.isSessionSupported("immersive-vr").catch(() => false);
 }
 
 /** The target ray of a pose: its position, pointing along its local -Z. */
@@ -63,7 +69,7 @@ export function poseRay(pose: XRPose): Ray {
 
 /** Starts an immersive session. Must be called from a user gesture. Resolves when it ends. */
 export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Renderer, input: InputQueue) {
-  const session = await xr!.requestSession("immersive-vr", {
+  const session = await xr!.requestSession(mode, {
     requiredFeatures: ["local"],
     optionalFeatures: ["hand-tracking"],
   });
@@ -116,6 +122,7 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
         viewport: layer.getViewport(v),
       })),
       layer.framebuffer,
+      mode === "immersive-ar",
     );
   };
   session.requestAnimationFrame(onFrame);
