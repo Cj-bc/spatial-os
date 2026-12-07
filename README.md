@@ -112,13 +112,14 @@ host/hardware ──events──▶ host/runtime ──frame(surfaces, events)�
    ▲                          │  ◀── quads, deliveries, cursors, focus ──┘
    │ validated frame          │ validate, then deliver on-pointer to the owner
    │                          ▼
-   └── WebGL2 ◀── host/surfaces registry ◀── window.update(rgba) ── counter.wasm, color.wasm
+   └── WebGL2 ◀── host/surfaces registry ◀── window.update(rgba) ── counter.wasm, color.wasm, clock.wasm
 ```
 
-- **`wit/system.wit`** is the contract. Apps get the `app` world: they import `surfaces` and export `application`. The compositor gets `compositor-component`: it imports nothing and exports `frame`.
+- **`wit/system.wit`** is the contract. Apps get the `app` world: they import `surfaces` and export `application`. An app that needs the time is built for `timed-app`, which adds the `clock` import and the `ticker` export. The compositor gets `compositor-component`: it imports nothing and exports `frame`.
 - **Compositor** (`components/compositor`) owns placement, hit testing, pointer capture, focus and draw order. Each frame it receives a surface snapshot and ordered input, and returns quads, per-surface deliveries, cursors, focus and decorations. Nothing calls back into it during a frame, so there is no reentrancy.
-- **Apps** (`components/apps/*`) draw their own 256×256 RGBA pixels with a shared bitmap-font helper (`components/gfx`). A click is a down and an up inside the same button. A cancel resets it.
-- **Host runtime** (`host/runtime/host.ts`) instantiates each component with an import object built for that instance. It calls the compositor once per frame, rejects bad output, delivers events to the owning app, and applies launches and terminations at the start of the next frame.
+- **Apps** (`components/apps/*`) draw their own 256×256 RGBA pixels with a shared bitmap-font helper (`components/gfx`). A click is a down and an up inside the same button. A cancel resets it. `clock` is a `timed-app`: it shows the local time and date and redraws on each tick.
+- **Clock** (`host/runtime/clock.ts`). `now` returns the time since the Unix epoch, and `utc-offset` returns the local offset in seconds (from the browser's time zone), so an app works out local time itself. The host calls each timed app's `tick` at the start of the first frame of every new second, before the compositor runs, so the new pixels show in that frame. Ticks follow frames, so none happen while the page is hidden.
+- **Host runtime** (`host/runtime/host.ts`) instantiates each component with an import object built for that instance and its world (`host.launch(name, module, "timed-app")` adds the clock). It calls the compositor once per frame, rejects bad output, delivers events to the owning app, and applies launches and terminations at the start of the next frame.
 - **Surface registry** (`host/surfaces/registry.ts`) assigns surface IDs that are never reused and keeps them away from apps. It checks dimensions, exact byte counts and quotas, and ties every surface to its owner.
 - **Hardware backend** (`host/hardware`) turns XR input sources or the mouse into rays and ordered edges, and draws the validated frame in WebGL2. It makes no placement or hit decisions. XR renders both eyes from the same compositor output.
 
@@ -140,7 +141,8 @@ This PoC supports only components built locally from this repo, plus the trusted
 
 What is enforced:
 
-- **Imports.** Each world has an allowlist. The build fails on any other import and checks that a fixture with an extra import is caught. At runtime each instance gets only its own bindings, so a component importing anything else fails to instantiate. No WASI is provided.
+- **Imports.** Each world has an allowlist: `app` may import `surfaces`, `timed-app` may import `surfaces` and `clock`, and the compositor nothing. The build fails on any other import and checks that a fixture with an extra import is caught. At runtime each instance gets only its own bindings, so a component importing anything else fails to instantiate. No WASI is provided.
+- **Clock.** Only `timed-app` launches get `clock`; a component that imports it but is launched as a plain `app` fails to instantiate. `now` is truncated to whole seconds (`nanoseconds` is always 0), so the clock is no use as a fine timer. A `utc-offset` call with a time outside what a JS `Date` holds is rejected. The offset tells the app the user's time zone.
 - **Surfaces.** Sizes must be 1–1024 per side, with at most 4 surfaces per component and 16 in total. An update must be exactly width × height × 4 bytes. A handle works only in the instance that created it, enforced by per-instance classes and a second ownership check in the registry.
 - **Compositor output.** The host checks every surface ID, requires finite coordinates and sizes, rejects duplicate quads, and caps counts per frame. It delivers only for pointers present in that frame's input. A bad frame is dropped and nothing from it is applied.
 - **Faults.** An app that traps or makes a rejected host call is terminated and its surfaces are released. Other components keep running.
