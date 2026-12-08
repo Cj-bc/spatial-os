@@ -42,6 +42,9 @@ wit_bindgen::generate!({ world: "compositor-component", path: "../../wit" });
 const GAP: f32 = 20.0;
 /// How long a closed card may take to fly off before its app is stopped anyway, in ms.
 const CLOSE_MS: f64 = 600.0;
+/// How long the user may rest on an app reached by swiping sideways before it counts as the
+/// most recent one, in ms. Swipes within this time go on along the same row of apps.
+const BROWSE_MS: f64 = 3000.0;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Content {
@@ -246,6 +249,10 @@ struct State {
     volumes: Vec<VolumeInfo>,
     /// Most recently opened first: the switcher's order.
     recents: Vec<u32>,
+    /// When the last sideways swipe along the bottom changed apps. While the user goes on
+    /// swiping, `recents` keeps its order, so each swipe goes one app further instead of
+    /// back to the app just left. The order catches up once the user settles on an app.
+    browsing: Option<f64>,
     mode: Mode,
     /// Home screen scroll in pixels, and where it is settling.
     pages: Spring,
@@ -404,14 +411,36 @@ impl State {
     // ---- Changing what is shown ------------------------------------------------------
 
     fn open(&mut self, id: u32) {
-        self.mode = Mode::App(id);
-        self.lifted = Some(id);
+        self.show(id);
+        self.browsing = None;
         self.recents.retain(|&r| r != id);
         self.recents.insert(0, id);
+    }
+
+    /// Opens the app beside the open one, keeping the order of `recents`.
+    fn open_beside(&mut self, id: u32, now: f64) {
+        self.show(id);
+        self.browsing = Some(now);
+    }
+
+    fn show(&mut self, id: u32) {
+        self.mode = Mode::App(id);
+        self.lifted = Some(id);
         self.revoke(Some(id));
     }
 
+    /// Ends sideways browsing: the open app becomes the most recent one.
+    fn settle_recents(&mut self) {
+        if self.browsing.take().is_some()
+            && let Mode::App(fg) = self.mode
+        {
+            self.recents.retain(|&r| r != fg);
+            self.recents.insert(0, fg);
+        }
+    }
+
     fn go_home(&mut self, view: &View) {
+        self.settle_recents();
         if let Mode::App(fg) = self.mode {
             // The home screen was hidden, so turn straight to the page the app's tile is
             // on, and the card shrinks into its own tile.
@@ -426,6 +455,7 @@ impl State {
     }
 
     fn show_switcher(&mut self) {
+        self.settle_recents();
         if let Mode::App(fg) = self.mode {
             self.lifted = Some(fg);
         }
@@ -459,14 +489,15 @@ impl State {
         }
     }
 
-    /// The app a sideways swipe in direction `dir` brings in: the one used before for a
-    /// swipe to the right, the least recent one for a swipe to the left.
+    /// The app a sideways swipe in direction `dir` brings in. The apps lie in a row in
+    /// the order of `recents`, older ones to the left: a swipe to the right goes back to
+    /// the app used before, a swipe to the left comes forward again. The row has ends.
     fn neighbor(&self, app: u32, dir: f32) -> Option<u32> {
-        let others: Vec<u32> = self.recents.iter().copied().filter(|&r| r != app).collect();
+        let i = self.recents.iter().position(|&r| r == app)?;
         if dir > 0.0 {
-            others.first().copied()
+            self.recents.get(i + 1).copied()
         } else {
-            others.last().copied()
+            i.checked_sub(1).map(|j| self.recents[j])
         }
     }
 
@@ -557,7 +588,11 @@ impl State {
                 app: fg,
                 axis: None,
             }),
-            Mode::App(fg) => self.capture(fg, pointer, p, ray, out),
+            Mode::App(fg) => {
+                // Touching the app settles on it.
+                self.settle_recents();
+                self.capture(fg, pointer, p, ray, out)
+            }
             Mode::Home if edge => system(Gesture::HomeEdge),
             Mode::Home => system(Gesture::Press(self.card_at(p))),
             Mode::Switcher if edge => system(Gesture::SwitcherEdge),
@@ -804,13 +839,17 @@ impl State {
                 }
                 match axis {
                     Some(Axis::Across) => {
+                        // Still browsing, even when this swipe ran into the end of the row.
+                        if self.browsing.is_some() {
+                            self.browsing = Some(now);
+                        }
                         let dir = sign(dx);
                         let flick = vx.abs() > 400.0 && sign(vx) == dir;
                         if (dx.abs() > view.width() * 0.3 || flick)
                             && let Some(next) = self.neighbor(app, dir)
                         {
                             self.leaving = Some((app, dir));
-                            self.open(next);
+                            self.open_beside(next, now);
                         }
                     }
                     Some(Axis::Along) => {
@@ -933,6 +972,9 @@ impl State {
     }
 
     fn animate(&mut self, view: &View, dt: f32, now: f64, out: &mut Output) {
+        if self.browsing.is_some_and(|t| now - t > BROWSE_MS) && !self.system_busy() {
+            self.settle_recents();
+        }
         let last_page = view.grid.offset(view.grid.pages(self.items.len()) - 1);
         if !self.scrolling(true) {
             self.pages_to = self.pages_to.clamp(0.0, last_page);

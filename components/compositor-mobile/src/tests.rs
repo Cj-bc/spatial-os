@@ -962,3 +962,104 @@ fn the_home_bar_tracks_a_screen_turned_to_any_orientation() {
     ));
     let _ = scale(d, 1.0);
 }
+
+/// Opens apps 1, 3 and 2 in turn from the home screen, so the most recent is 2, then 3, then 1.
+fn three_recent() -> Phone {
+    let mut phone = Phone::new(3);
+    for id in [1, 3, 2] {
+        let t = phone.drawn(id).unwrap();
+        phone.tap(t.cx(), t.cy());
+        phone.settle();
+        if id != 2 {
+            phone.swipe((W / 2.0, H - 4.0), (W / 2.0, H - 400.0), 3);
+            phone.settle();
+        }
+    }
+    assert_eq!(phone.state.recents, [2, 3, 1]);
+    phone
+}
+
+fn swipe_along_bottom(phone: &mut Phone, dx: f32) {
+    phone.swipe((W / 2.0, H - 4.0), (W / 2.0 + dx, H - 10.0), 8);
+    phone.settle();
+}
+
+#[test]
+fn swiping_sideways_again_goes_further_back_instead_of_returning() {
+    let mut phone = three_recent();
+    swipe_along_bottom(&mut phone, 200.0);
+    assert_eq!(phone.mode(), Mode::App(3));
+    swipe_along_bottom(&mut phone, 200.0);
+    assert_eq!(
+        phone.mode(),
+        Mode::App(1),
+        "on to the next older app, not back to 2"
+    );
+    swipe_along_bottom(&mut phone, 200.0);
+    assert_eq!(
+        phone.mode(),
+        Mode::App(1),
+        "the oldest app is the end of the row"
+    );
+    swipe_along_bottom(&mut phone, -200.0);
+    assert_eq!(
+        phone.mode(),
+        Mode::App(3),
+        "the other way comes forward again"
+    );
+    swipe_along_bottom(&mut phone, -200.0);
+    assert_eq!(phone.mode(), Mode::App(2));
+    swipe_along_bottom(&mut phone, -200.0);
+    assert_eq!(
+        phone.mode(),
+        Mode::App(2),
+        "the most recent app is the other end"
+    );
+    assert_eq!(
+        phone.state.recents,
+        [2, 3, 1],
+        "browsing leaves the order alone"
+    );
+}
+
+#[test]
+fn resting_on_an_app_reached_sideways_makes_it_the_most_recent() {
+    let mut phone = three_recent();
+    swipe_along_bottom(&mut phone, 200.0);
+    assert_eq!(phone.state.recents, [2, 3, 1]);
+    phone.settle();
+    assert_eq!(phone.state.recents, [3, 2, 1]);
+    swipe_along_bottom(&mut phone, 200.0);
+    assert_eq!(
+        phone.mode(),
+        Mode::App(2),
+        "now the app before is the one just left"
+    );
+}
+
+#[test]
+fn touching_an_app_reached_sideways_makes_it_the_most_recent() {
+    let mut phone = three_recent();
+    swipe_along_bottom(&mut phone, 200.0);
+    phone.tap(W / 2.0, H / 2.0);
+    assert_eq!(phone.state.recents, [3, 2, 1]);
+}
+
+#[test]
+fn the_switcher_opened_while_browsing_starts_with_the_open_app() {
+    let mut phone = three_recent();
+    swipe_along_bottom(&mut phone, 200.0);
+    swipe_along_bottom(&mut phone, 200.0);
+    // A slow, short lift, held before letting go.
+    phone.frame(vec![ev(1, PointerPhase::Down, Some((W / 2.0, H - 4.0)))]);
+    for i in 1..=30 {
+        let y = H - 4.0 - 200.0 * (i as f32 / 30.0);
+        phone.frame(vec![ev(1, PointerPhase::Move, Some((W / 2.0, y)))]);
+    }
+    for _ in 0..10 {
+        phone.frame(vec![ev(1, PointerPhase::Move, Some((W / 2.0, H - 204.0)))]);
+    }
+    phone.frame(vec![ev(1, PointerPhase::Up, Some((W / 2.0, H - 204.0)))]);
+    assert_eq!(phone.mode(), Mode::Switcher);
+    assert_eq!(phone.state.recents, [1, 2, 3]);
+}

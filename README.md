@@ -68,7 +68,7 @@ On a phone (a touch screen under 600 px on its short side) the page starts with 
 - **An open app** fills the screen and gets every touch, except in the strip along the bottom edge under the home bar, which belongs to the system. A finger put down there moves the app's card:
   - flick up, or drag nearly halfway up, to go home; the card shrinks back into its tile;
   - drag up a little and let go for the app switcher;
-  - swipe sideways along the bottom to go back to the previous app.
+  - swipe sideways along the bottom to move between apps. They lie in a row in the switcher's order, older ones to the left: swipe right to go back to the app used before, and keep swiping right to go further back; swipe left to come forward again. While you keep swiping the row stays as it is. Once you rest on an app for 3 seconds, touch it, or leave it for the switcher or home, it becomes the most recent app.
 - **App switcher.** One card per app, the most recent in the middle. Swipe sideways to go through them, tap one to open it, and flick one up to close the app. Tap between cards, or swipe up from the bottom edge, to go home.
 
 Cards move on springs. The speed of the finger when it lets go carries into the animation, and a scroll past its end gives a little and springs back. A finger resting on an app is cancelled if the app leaves the screen under it. An app started from the menu opens at once.
