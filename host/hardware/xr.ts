@@ -5,8 +5,7 @@ import type { Host } from "../runtime/host.ts";
 import type { Plane, Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
 import { planeFromXR } from "./math.ts";
-import { handSpheres, type Joint, type Sphere } from "./occlusion.ts";
-import type { Renderer, RoomDepth } from "./renderer.ts";
+import type { Renderer, SensedDepth } from "./renderer.ts";
 
 // Minimal WebXR typing: only what this backend touches.
 interface XRRigidTransform {
@@ -16,9 +15,6 @@ interface XRRigidTransform {
 interface XRPose {
   transform: XRRigidTransform;
 }
-interface XRJointPose extends XRPose {
-  radius?: number;
-}
 interface XRView {
   projectionMatrix: Float32Array;
   transform: XRRigidTransform;
@@ -26,10 +22,11 @@ interface XRView {
 interface XRInputSource {
   handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
-  /** Joint spaces keyed by joint name, iterating in WebXR joint order. */
-  hand?: { values(): Iterable<unknown> };
 }
-/** WebXR depth sensing, GPU form: window-space depth in a texture array layer per view. */
+/**
+ * WebXR depth sensing, GPU form: window-space depth in a texture array layer per view. On
+ * Quest the user's hands are in it too, unless an app asks for them to be removed.
+ */
 interface XRWebGLDepthInformation {
   isValid?: boolean;
   texture: WebGLTexture | null;
@@ -51,7 +48,6 @@ interface XRFrame {
   session: XRSession;
   detectedPlanes?: Iterable<XRPlane>;
   getPose(space: unknown, base: unknown): XRPose | undefined;
-  getJointPose?(joint: unknown, base: unknown): XRJointPose | undefined;
   getViewerPose(base: unknown): { views: XRView[] } | undefined;
 }
 interface XRInputSourceEvent extends Event {
@@ -112,15 +108,15 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
   const layer = new XRWebGLLayer(session, gl);
   session.updateRenderState({ baseLayer: layer });
   const space = await session.requestReferenceSpace("local");
-  const depth = session.enabledFeatures?.includes("depth-sensing") && session.depthUsage === "gpu-optimized"
+  const binding = session.enabledFeatures?.includes("depth-sensing") && session.depthUsage === "gpu-optimized"
     ? new XRWebGLBinding(session, gl)
     : undefined;
 
-  /** The room's depth for each view, or none for a view the headset has no valid depth for. */
-  const roomOf = (views: XRView[]): (RoomDepth | undefined)[] => {
-    if (!depth) return [];
+  /** The sensed depth for each view, or none for a view the headset has no valid depth for. */
+  const depthOf = (views: XRView[]): (SensedDepth | undefined)[] => {
+    if (!binding) return [];
     return views.map((view, i) => {
-      const info = depth.getDepthInformation(view);
+      const info = binding.getDepthInformation(view);
       if (!info || info.isValid === false || !info.texture) return undefined;
       const { depthNear: near, depthFar: far } = info;
       // The shader's depth conversion needs a finite far plane.
@@ -131,22 +127,6 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
       }
       return { texture: info.texture, layer: info.imageIndex ?? i, near, far };
     });
-  };
-
-  /** Spheres covering every tracked hand. */
-  const handsOf = (frame: XRFrame): Sphere[] => {
-    const spheres: Sphere[] = [];
-    for (const source of session.inputSources) {
-      if (!source.hand || !frame.getJointPose) continue;
-      const joints = [...source.hand.values()].map((joint): Joint | undefined => {
-        const pose = frame.getJointPose!(joint, space);
-        if (!pose) return undefined;
-        const m = pose.transform.matrix;
-        return { position: { x: m[12], y: m[13], z: m[14] }, radius: pose.radius ?? 0 };
-      });
-      spheres.push(...handSpheres(joints));
-    }
-    return spheres;
   };
 
   // Session-local pointer IDs. A hand keeps its ID when the browser drops and recreates its
@@ -204,18 +184,17 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     const viewer = frame.getViewerPose(space);
     const out = host.frame(input.drain(), planesOf(frame));
     if (!viewer) return;
-    const room = roomOf(viewer.views);
+    const depth = depthOf(viewer.views);
     renderer.draw(
       out,
       viewer.views.map((v, i) => ({
         projection: v.projectionMatrix,
         view: v.transform.inverse.matrix,
         viewport: layer.getViewport(v),
-        room: room[i],
+        depth: depth[i],
       })),
       layer.framebuffer,
       passthrough,
-      passthrough ? handsOf(frame) : [],
     );
   };
   session.requestAnimationFrame(onFrame);

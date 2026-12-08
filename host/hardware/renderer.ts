@@ -3,15 +3,15 @@
 import type { Frame } from "../runtime/host.ts";
 import type { SurfaceId, VolumeId } from "../surfaces/registry.ts";
 import { axes, corners, LOOP } from "./math.ts";
-import type { Sphere } from "./occlusion.ts";
 
 export type Mat4 = Float32Array;
 
 /**
- * The headset's measured depth of the real room for one view: a layer of a 2D array texture
- * holding window-space depth for a GL projection with these near and far planes.
+ * The headset's measured depth of the real world for one view, the user's hands included: a
+ * layer of a 2D array texture holding window-space depth for a GL projection with these near
+ * and far planes.
  */
-export interface RoomDepth {
+export interface SensedDepth {
   texture: WebGLTexture;
   layer: number;
   near: number;
@@ -24,16 +24,16 @@ export interface View {
   /** Column-major world-to-eye matrix. */
   view: Mat4;
   viewport: { x: number; y: number; width: number; height: number };
-  /** When present, the real room hides content behind it in this view. */
-  room?: RoomDepth;
+  /** When present, real things hide content behind them in this view. */
+  depth?: SensedDepth;
 }
 
 /**
- * How far behind the measured room surface it is taken to be, in metres. Panels stuck to a
- * wall sit 1 cm off it, and the sensor's depth is noisier than that, so without this they
- * would flicker in and out behind the wall.
+ * How far behind a measured surface it is taken to be, in metres. Panels stuck to a wall sit
+ * 1 cm off it, and the sensor's depth is noisier than that, so without this they would flicker
+ * in and out behind the wall.
  */
-const ROOM_TOLERANCE = 0.04;
+const DEPTH_TOLERANCE = 0.04;
 
 export function multiply(a: Mat4, b: Mat4): Mat4 {
   const out = new Float32Array(16);
@@ -121,16 +121,16 @@ uniform vec4 tint;
 out vec4 color;
 void main() { color = tint; }`;
 
-// Occluders write depth only, so content behind them fails the depth test and the camera
-// feed shows through. Neither draws any colour.
-const ROOM_VS = `#version 300 es
+// The sensed depth is written without colour, so content behind a real thing fails the depth
+// test and the camera feed shows through.
+const DEPTH_VS = `#version 300 es
 void main() {
   // One triangle that covers the viewport: (-1,-1), (3,-1), (-1,3).
   vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
-const ROOM_FS = `#version 300 es
+const DEPTH_FS = `#version 300 es
 precision highp float;
 precision highp sampler2DArray;
 uniform sampler2DArray depth;
@@ -144,57 +144,13 @@ void main() {
   vec2 uv = (gl_FragCoord.xy - viewport.xy) / viewport.zw;
   float w = texture(depth, vec3(uv, layer)).r;
   // Zero means no measurement (or a texture that cannot be sampled). Taken at face value it would
-  // put the room at the near plane and hide everything, so leave such a pixel unoccluded.
+  // put a real thing at the near plane and hide everything, so leave such a pixel unoccluded.
   if (w <= 0.0) discard;
   // Window depth to metres, pushed back, and back to window depth.
   float d = near * far / (far - w * (far - near)) + tolerance;
   gl_FragDepth = far * (1.0 - near / d) / (far - near);
   color = vec4(0.0);
 }`;
-
-const SPHERE_VS = `#version 300 es
-in vec3 position;
-in vec4 sphere;
-uniform mat4 viewProj;
-void main() { gl_Position = viewProj * vec4(sphere.xyz + position * sphere.w, 1.0); }`;
-
-const SPHERE_FS = `#version 300 es
-precision mediump float;
-out vec4 color;
-void main() { color = vec4(0.0); }`;
-
-/**
- * Triangles of a twice-subdivided octahedron, as flat x y z triples, grown so its flat faces
- * lie outside the unit sphere rather than cutting into it.
- */
-function unitSphere(): Float32Array {
-  const unit = (v: number[]) => {
-    const l = Math.hypot(v[0], v[1], v[2]);
-    return v.map((x) => x / l);
-  };
-  const mid = (a: number[], b: number[]) => unit([a[0] + b[0], a[1] + b[1], a[2] + b[2]]);
-  let triangles: number[][][] = [];
-  for (const x of [1, -1]) {
-    for (const y of [1, -1]) {
-      for (const z of [1, -1]) triangles.push([[x, 0, 0], [0, y, 0], [0, 0, z]]);
-    }
-  }
-  for (let level = 0; level < 2; level++) {
-    triangles = triangles.flatMap(([a, b, c]) => {
-      const [ab, bc, ca] = [mid(a, b), mid(b, c), mid(c, a)];
-      return [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]];
-    });
-  }
-  // The nearest any face comes to the centre is the distance to its plane.
-  let inner = 1;
-  for (const [a, b, c] of triangles) {
-    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    const v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
-    const n = unit([u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]]);
-    inner = Math.min(inner, Math.abs(n[0] * a[0] + n[1] * a[1] + n[2] * a[2]));
-  }
-  return new Float32Array(triangles.flat(2).map((x) => x / inner));
-}
 
 function program(gl: WebGL2RenderingContext, vs: string, fs: string) {
   const p = gl.createProgram()!;
@@ -218,12 +174,8 @@ export class Renderer {
   #lineVao: WebGLVertexArrayObject;
   #lineBuffer: WebGLBuffer;
   #mesh: WebGLProgram;
-  #room: WebGLProgram;
-  #roomVao: WebGLVertexArrayObject;
-  #sphere: WebGLProgram;
-  #sphereVao: WebGLVertexArrayObject;
-  #sphereBuffer: WebGLBuffer;
-  #sphereVertices: number;
+  #depth: WebGLProgram;
+  #depthVao: WebGLVertexArrayObject;
   #textures = new Map<SurfaceId, { texture: WebGLTexture; version: number }>();
   #meshes = new Map<
     VolumeId,
@@ -252,54 +204,27 @@ export class Renderer {
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 3, gl.FLOAT, false, 0, 0);
 
-    this.#room = program(gl, ROOM_VS, ROOM_FS);
-    this.#roomVao = gl.createVertexArray()!;
-
-    // One unit sphere mesh, drawn once per hand sphere with that sphere's centre and radius.
-    this.#sphere = program(gl, SPHERE_VS, SPHERE_FS);
-    this.#sphereVao = gl.createVertexArray()!;
-    gl.bindVertexArray(this.#sphereVao);
-    const mesh = unitSphere();
-    this.#sphereVertices = mesh.length / 3;
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
-    gl.bufferData(gl.ARRAY_BUFFER, mesh, gl.STATIC_DRAW);
-    const vertex = gl.getAttribLocation(this.#sphere, "position");
-    gl.enableVertexAttribArray(vertex);
-    gl.vertexAttribPointer(vertex, 3, gl.FLOAT, false, 0, 0);
-    this.#sphereBuffer = gl.createBuffer()!;
-    gl.bindBuffer(gl.ARRAY_BUFFER, this.#sphereBuffer);
-    const sphere = gl.getAttribLocation(this.#sphere, "sphere");
-    gl.enableVertexAttribArray(sphere);
-    gl.vertexAttribPointer(sphere, 4, gl.FLOAT, false, 0, 0);
-    gl.vertexAttribDivisor(sphere, 1);
+    this.#depth = program(gl, DEPTH_VS, DEPTH_FS);
+    this.#depthVao = gl.createVertexArray()!;
     gl.bindVertexArray(null);
   }
 
-  /** Writes the depth of the real room and the user's hands, without colour, so content behind them is not drawn. */
-  #occlude(v: View, viewProj: Mat4, hands: number) {
+  /** Writes the sensed depth of real things, the hands included, without colour, so content behind them is not drawn. */
+  #occlude(depth: SensedDepth, viewport: View["viewport"]) {
     const gl = this.#gl;
+    const p = this.#depth;
     gl.colorMask(false, false, false, false);
-    if (v.room) {
-      const p = this.#room;
-      gl.useProgram(p);
-      gl.bindVertexArray(this.#roomVao);
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, v.room.texture);
-      gl.uniform1f(gl.getUniformLocation(p, "layer"), v.room.layer);
-      const { x, y, width, height } = v.viewport;
-      gl.uniform4f(gl.getUniformLocation(p, "viewport"), x, y, width, height);
-      gl.uniform1f(gl.getUniformLocation(p, "near"), v.room.near);
-      gl.uniform1f(gl.getUniformLocation(p, "far"), v.room.far);
-      gl.uniform1f(gl.getUniformLocation(p, "tolerance"), ROOM_TOLERANCE);
-      gl.drawArrays(gl.TRIANGLES, 0, 3);
-      // The texture is the browser's and only valid this frame; do not keep it bound.
-      gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-    }
-    if (hands > 0) {
-      gl.useProgram(this.#sphere);
-      gl.bindVertexArray(this.#sphereVao);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.#sphere, "viewProj"), false, viewProj);
-      gl.drawArraysInstanced(gl.TRIANGLES, 0, this.#sphereVertices, hands);
-    }
+    gl.useProgram(p);
+    gl.bindVertexArray(this.#depthVao);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, depth.texture);
+    gl.uniform1f(gl.getUniformLocation(p, "layer"), depth.layer);
+    gl.uniform4f(gl.getUniformLocation(p, "viewport"), viewport.x, viewport.y, viewport.width, viewport.height);
+    gl.uniform1f(gl.getUniformLocation(p, "near"), depth.near);
+    gl.uniform1f(gl.getUniformLocation(p, "far"), depth.far);
+    gl.uniform1f(gl.getUniformLocation(p, "tolerance"), DEPTH_TOLERANCE);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // The texture is the browser's and only valid this frame; do not keep it bound.
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
     gl.colorMask(true, true, true, true);
   }
 
@@ -396,26 +321,12 @@ export class Renderer {
 
   /**
    * With `passthrough`, the background is cleared to transparent so the camera feed shows
-   * through. Content behind any of `hands` is hidden, as is content behind a view's `room`.
+   * through. Content behind a real thing in a view's sensed `depth` is hidden.
    */
-  draw(
-    frame: Frame,
-    views: View[],
-    framebuffer: WebGLFramebuffer | null,
-    passthrough = false,
-    hands: readonly Sphere[] = [],
-  ) {
+  draw(frame: Frame, views: View[], framebuffer: WebGLFramebuffer | null, passthrough = false) {
     const gl = this.#gl;
     this.#sync(frame);
     this.#syncMeshes(frame);
-    if (hands.length > 0) {
-      gl.bindBuffer(gl.ARRAY_BUFFER, this.#sphereBuffer);
-      gl.bufferData(
-        gl.ARRAY_BUFFER,
-        new Float32Array(hands.flatMap((s) => [s.center.x, s.center.y, s.center.z, s.radius])),
-        gl.STREAM_DRAW,
-      );
-    }
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     if (passthrough) gl.clearColor(0, 0, 0, 0);
     else gl.clearColor(0.06, 0.07, 0.09, 1);
@@ -444,7 +355,7 @@ export class Renderer {
     for (const v of views) {
       gl.viewport(v.viewport.x, v.viewport.y, v.viewport.width, v.viewport.height);
       const viewProj = multiply(v.projection, v.view);
-      this.#occlude(v, viewProj, hands.length);
+      if (v.depth) this.#occlude(v.depth, v.viewport);
 
       // Volumes are opaque and depth-tested, so they can go first in any order.
       gl.useProgram(this.#mesh);
