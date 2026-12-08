@@ -31,6 +31,8 @@ interface XRWebGLDepthInformation {
   isValid?: boolean;
   texture: WebGLTexture | null;
   imageIndex?: number;
+  /** The projection the depth was written with, when it differs from the view's. */
+  projectionMatrix?: Float32Array;
   depthNear: number;
   depthFar: number;
 }
@@ -119,13 +121,17 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
       const info = binding.getDepthInformation(view);
       if (!info || info.isValid === false || !info.texture) return undefined;
       const { depthNear: near, depthFar: far } = info;
-      // The shader's depth conversion needs a finite far plane.
-      if (!(near > 0 && Number.isFinite(far) && far > near)) return undefined;
-      // The projection matrices must use the depth texture's planes. A change applies from the next frame.
-      if (session.renderState.depthNear !== near || session.renderState.depthFar !== far) {
+      // Draw with the depth texture's planes, as three.js does, so a view's projection also
+      // describes its depth when the depth carries none of its own. The far plane may be
+      // infinite. A change applies from the next frame.
+      if (near > 0 && far > near && (session.renderState.depthNear !== near || session.renderState.depthFar !== far)) {
         session.updateRenderState({ depthNear: near, depthFar: far });
       }
-      return { texture: info.texture, layer: info.imageIndex ?? i, near, far };
+      return {
+        texture: info.texture,
+        layer: info.imageIndex ?? i,
+        projection: info.projectionMatrix ?? view.projectionMatrix,
+      };
     });
   };
 

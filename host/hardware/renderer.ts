@@ -8,14 +8,14 @@ export type Mat4 = Float32Array;
 
 /**
  * The headset's measured depth of the real world for one view, the user's hands included: a
- * layer of a 2D array texture holding window-space depth for a GL projection with these near
- * and far planes.
+ * layer of a 2D array texture holding window-space depth under `projection`. The far plane may
+ * be infinite, so depth is converted through the matrix rather than through near and far.
  */
 export interface SensedDepth {
   texture: WebGLTexture;
   layer: number;
-  near: number;
-  far: number;
+  /** Column-major projection the depth was written with. */
+  projection: Mat4;
 }
 
 export interface View {
@@ -29,11 +29,15 @@ export interface View {
 }
 
 /**
- * How far behind a measured surface it is taken to be, in metres. Panels stuck to a wall sit
- * 1 cm off it, and the sensor's depth is noisier than that, so without this they would flicker
- * in and out behind the wall.
+ * How far behind a measured surface it is taken to be: a surface `d` metres away is treated as
+ * `d * (1 + RELATIVE) + ABSOLUTE`. Sensed depth wobbles every frame, more so further away, and
+ * panels stuck to a wall sit only 1 cm off it, so without this they would flicker behind it.
+ * The values are the ones tuned on a Quest 3 in the webxr-fable-demo project.
  */
-const DEPTH_TOLERANCE = 0.04;
+const DEPTH_BIAS_ABSOLUTE = 0.02;
+const DEPTH_BIAS_RELATIVE = 0.03;
+/** How far, in pixels, around each pixel the depth pass also looks, keeping the furthest value. */
+const DEPTH_TAP_RADIUS = 4;
 
 export function multiply(a: Mat4, b: Mat4): Mat4 {
   const out = new Float32Array(16);
@@ -136,19 +140,31 @@ precision highp sampler2DArray;
 uniform sampler2DArray depth;
 uniform float layer;
 uniform vec4 viewport;
-uniform float near;
-uniform float far;
-uniform float tolerance;
+// The z coefficients (elements 10 and 14) of the projection the depth was written with, and of
+// the one content is drawn with. They turn window depth into metres and back, finite far or not.
+uniform vec2 sensed;
+uniform vec2 drawn;
 out vec4 color;
+float sensedAt(vec2 pixel) {
+  vec2 uv = (pixel - viewport.xy) / viewport.zw;
+  return texture(depth, vec3(uv, layer)).r;
+}
 void main() {
-  vec2 uv = (gl_FragCoord.xy - viewport.xy) / viewport.zw;
-  float w = texture(depth, vec3(uv, layer)).r;
+  // The furthest of a few neighbours: at a real thing's outline the depth flips between near and
+  // far, and leaning far makes that read as content showing slightly past the edge, not flicker.
+  vec2 p = gl_FragCoord.xy;
+  const float r = ${DEPTH_TAP_RADIUS.toFixed(1)};
+  float w = sensedAt(p);
+  w = max(w, sensedAt(p + vec2(r, r)));
+  w = max(w, sensedAt(p + vec2(-r, r)));
+  w = max(w, sensedAt(p + vec2(r, -r)));
+  w = max(w, sensedAt(p + vec2(-r, -r)));
   // Zero means no measurement (or a texture that cannot be sampled). Taken at face value it would
   // put a real thing at the near plane and hide everything, so leave such a pixel unoccluded.
   if (w <= 0.0) discard;
-  // Window depth to metres, pushed back, and back to window depth.
-  float d = near * far / (far - w * (far - near)) + tolerance;
-  gl_FragDepth = far * (1.0 - near / d) / (far - near);
+  float meters = sensed.y / min(w * 2.0 - 1.0 + sensed.x, -1e-6);
+  meters = meters * (1.0 + ${DEPTH_BIAS_RELATIVE.toFixed(4)}) + ${DEPTH_BIAS_ABSOLUTE.toFixed(4)};
+  gl_FragDepth = clamp((drawn.y / meters - drawn.x) * 0.5 + 0.5, 0.0, 1.0);
   color = vec4(0.0);
 }`;
 
@@ -210,7 +226,7 @@ export class Renderer {
   }
 
   /** Writes the sensed depth of real things, the hands included, without colour, so content behind them is not drawn. */
-  #occlude(depth: SensedDepth, viewport: View["viewport"]) {
+  #occlude(depth: SensedDepth, viewport: View["viewport"], drawn: Mat4) {
     const gl = this.#gl;
     const p = this.#depth;
     gl.colorMask(false, false, false, false);
@@ -219,9 +235,8 @@ export class Renderer {
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, depth.texture);
     gl.uniform1f(gl.getUniformLocation(p, "layer"), depth.layer);
     gl.uniform4f(gl.getUniformLocation(p, "viewport"), viewport.x, viewport.y, viewport.width, viewport.height);
-    gl.uniform1f(gl.getUniformLocation(p, "near"), depth.near);
-    gl.uniform1f(gl.getUniformLocation(p, "far"), depth.far);
-    gl.uniform1f(gl.getUniformLocation(p, "tolerance"), DEPTH_TOLERANCE);
+    gl.uniform2f(gl.getUniformLocation(p, "sensed"), depth.projection[10], depth.projection[14]);
+    gl.uniform2f(gl.getUniformLocation(p, "drawn"), drawn[10], drawn[14]);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     // The texture is the browser's and only valid this frame; do not keep it bound.
     gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
@@ -355,7 +370,7 @@ export class Renderer {
     for (const v of views) {
       gl.viewport(v.viewport.x, v.viewport.y, v.viewport.width, v.viewport.height);
       const viewProj = multiply(v.projection, v.view);
-      if (v.depth) this.#occlude(v.depth, v.viewport);
+      if (v.depth) this.#occlude(v.depth, v.viewport, v.projection);
 
       // Volumes are opaque and depth-tested, so they can go first in any order.
       gl.useProgram(this.#mesh);
