@@ -12,15 +12,18 @@ import {
   FRAME_LIMITS,
   Host,
   type TimedAppModule,
+  type VolumeAppModule,
   validateFrame,
 } from "../host/runtime/host.ts";
 import type { FrameResult, Plane, Ray, SpatialEvent, Vec3 } from "../host/runtime/types.ts";
 import {
   bindSurfaces,
+  bindVolumes,
   type OwnerId,
   SURFACE_LIMITS,
   SurfaceError,
   SurfaceRegistry,
+  VOLUME_LIMITS,
 } from "../host/surfaces/registry.ts";
 
 const GEN: Record<string, string> = { rogue: "tests/gen", liar: "tests/gen" };
@@ -306,6 +309,21 @@ Deno.test("the clock interface is granted only to timed-app launches", async () 
   assertEquals(host.registry.all().length, count);
 });
 
+Deno.test("the volumes interface is granted only to volume-app launches", async () => {
+  const { host } = await boot();
+  const cube = await mod<AppModule>("cube");
+  await assertRejects(() => host.launch("cube", cube), TypeError, "spatial:system/volumes");
+  // A plain app launched as volume-app has no handler for volume events.
+  const counter = await mod<VolumeAppModule>("counter");
+  await assertRejects(
+    () => host.launch("counter", counter, "volume-app"),
+    TypeError,
+    "spatial:system/volume-application",
+  );
+  host.frame([]);
+  assertEquals(host.registry.volumes(), []);
+});
+
 Deno.test("clock binding gives whole seconds and rejects times it cannot represent", () => {
   const clock = bindClock(fakeClock(DEC_7 + 999, 3600));
   assertEquals(clock.now(), { seconds: BigInt(DEC_7 / 1000), nanoseconds: 0 });
@@ -376,12 +394,24 @@ Deno.test("compositor output is validated before use", () => {
   const quad = { surfaceId: id, center: v3(), orientation: turn, width: 1, height: 1 };
   const delivery = { surfaceId: id, event: { pointerId: 1, phase: "down" as const, x: 1, y: 1 } };
   const handle = { center: v3(), orientation: turn, width: 1, height: 0.1, kind: "handle" as const };
-  const ok: FrameResult = { quads: [quad], deliveries: [delivery], cursors: [], decorations: [handle] };
+  const vol = r.createVolume(r.newOwner(), { x: 0.3, y: 0.3, z: 0.3 });
+  const placement = { volumeId: vol, center: v3(), orientation: turn };
+  const ray = { origin: v3(), direction: v3(1) };
+  const volumeDelivery = { volumeId: vol, event: { pointerId: 1, phase: "down" as const, ray, point: v3() } };
+  const ok: FrameResult = {
+    quads: [quad],
+    deliveries: [delivery],
+    cursors: [],
+    decorations: [handle],
+    volumes: [placement],
+    volumeDeliveries: [volumeDelivery],
+  };
   const input = [ev(1, "down")];
   validateFrame(ok, r, input);
-  // A frame of four strips around every panel the registry can hold, plus a four-strip
-  // snap guide for every pointer, is fine.
-  const most = 4 * (SURFACE_LIMITS.maxSurfaces + FRAME_LIMITS.maxPointers);
+  assertEquals(validateFrame({ ...ok, focus: vol }, r, input).frame.focus?.id, vol, "a volume can have focus");
+  // A frame of four strips around every panel the registry can hold, a four-strip snap
+  // guide for every pointer, and a plate under every volume is fine.
+  const most = 4 * (SURFACE_LIMITS.maxSurfaces + FRAME_LIMITS.maxPointers) + VOLUME_LIMITS.maxVolumes;
   validateFrame({ ...ok, decorations: Array(most).fill(handle) }, r, input);
 
   const bad: [string, FrameResult, SpatialEvent[]?][] = [
@@ -407,6 +437,26 @@ Deno.test("compositor output is validated before use", () => {
     ["zero-size decoration", { ...ok, decorations: [{ ...handle, height: 0 }] }],
     ["huge decoration", { ...ok, decorations: [{ ...handle, width: 1e6 }] }],
     ["too many decorations", { ...ok, decorations: Array(FRAME_LIMITS.maxDecorations + 1).fill(handle) }],
+    ["unknown volume", { ...ok, volumes: [{ ...placement, volumeId: 99 }] }],
+    ["a surface placed as a volume", { ...ok, volumes: [{ ...placement, volumeId: id }] }],
+    ["duplicate volume", { ...ok, volumes: [placement, placement] }],
+    ["NaN volume center", { ...ok, volumes: [{ ...placement, center: v3(NaN) }] }],
+    ["volume rotation that scales", { ...ok, volumes: [{ ...placement, orientation: { ...turn, w: 2 } }] }],
+    ["volume delivery to unknown volume", { ...ok, volumeDeliveries: [{ ...volumeDelivery, volumeId: 99 }] }],
+    ["volume delivery to a surface", { ...ok, volumeDeliveries: [{ ...volumeDelivery, volumeId: id }] }],
+    ["volume delivery for absent pointer", {
+      ...ok,
+      volumeDeliveries: [{ ...volumeDelivery, event: { ...volumeDelivery.event, pointerId: 5 } }],
+    }],
+    ["too many volume deliveries", { ...ok, volumeDeliveries: [volumeDelivery, volumeDelivery, volumeDelivery] }],
+    ["NaN volume ray", {
+      ...ok,
+      volumeDeliveries: [{ ...volumeDelivery, event: { ...volumeDelivery.event, ray: { ...ray, origin: v3(NaN) } } }],
+    }],
+    ["Infinite volume point", {
+      ...ok,
+      volumeDeliveries: [{ ...volumeDelivery, event: { ...volumeDelivery.event, point: v3(Infinity) } }],
+    }],
     ["NaN cursor", {
       ...ok,
       cursors: [{ pointerId: 1, ray: { origin: v3(), direction: v3(NaN) }, end: v3(), hit: false }],
@@ -415,6 +465,109 @@ Deno.test("compositor output is validated before use", () => {
   for (const [what, result, events] of bad) {
     assertThrows(() => validateFrame(result, r, events ?? input), FrameError, undefined, what);
   }
+});
+
+/** A cube of side 2h as positions, normals, colors and indices, with one triangle per face. */
+function boxMesh(h: number) {
+  const positions = new Float32Array([-h, -h, h, h, -h, h, 0, h, h]);
+  return {
+    positions,
+    normals: new Float32Array([0, 0, 1, 0, 0, 1, 0, 0, 1]),
+    colors: new Uint8Array(12).fill(255),
+    indices: new Uint32Array([0, 1, 2]),
+  };
+}
+
+Deno.test("registry checks volume sizes, meshes, colliders, quotas and ownership", () => {
+  const r = new SurfaceRegistry();
+  const a = r.newOwner();
+  const b = r.newOwner();
+  const size = { x: 0.2, y: 0.2, z: 0.2 };
+  assertThrows(() => r.createVolume(a, { ...size, y: 0 }), SurfaceError);
+  assertThrows(() => r.createVolume(a, { ...size, z: VOLUME_LIMITS.maxSize + 1 }), SurfaceError);
+  assertThrows(() => r.createVolume(a, { ...size, x: NaN }), SurfaceError);
+  const surface = r.create(a, 1, 1);
+  const id = r.createVolume(a, size);
+  assert(id > surface, "surfaces and volumes share one ID space");
+  assertEquals(r.get(id as never), undefined);
+
+  const good = boxMesh(0.1);
+  r.updateVolume(a, id, good);
+  assertEquals(r.getVolume(id)!.version, 1);
+  good.positions[0] = 0.05;
+  assertEquals(r.getVolume(id)!.mesh.positions[0], Math.fround(-0.1), "the registry keeps its own copy");
+
+  const bad: [string, () => void][] = [
+    [
+      "vertex outside the box",
+      () => r.updateVolume(a, id, { ...good, positions: new Float32Array([0.2, 0, 0, 0, 0, 0, 0, 0, 0]) }),
+    ],
+    [
+      "NaN vertex",
+      () => r.updateVolume(a, id, { ...good, positions: new Float32Array([NaN, 0, 0, 0, 0, 0, 0, 0, 0]) }),
+    ],
+    ["partial vertex", () => r.updateVolume(a, id, { ...good, positions: new Float32Array(8) })],
+    ["index past the end", () => r.updateVolume(a, id, { ...good, indices: new Uint32Array([0, 1, 3]) })],
+    ["partial triangle", () => r.updateVolume(a, id, { ...good, indices: new Uint32Array([0, 1]) })],
+    ["too few normals", () => r.updateVolume(a, id, { ...good, normals: new Float32Array(6) })],
+    ["NaN normal", () => r.updateVolume(a, id, { ...good, normals: new Float32Array(9).fill(NaN) })],
+    ["too few colors", () => r.updateVolume(a, id, { ...good, colors: new Uint8Array(8) })],
+    ["plain array", () => r.updateVolume(a, id, { ...good, indices: [0, 1, 2] as unknown as Uint32Array })],
+    ["someone else's volume", () => r.updateVolume(b, id, good)],
+    [
+      "collider outside the box",
+      () => r.setCollider(a, id, { positions: new Float32Array(9).fill(1), indices: new Uint32Array([0, 1, 2]) }),
+    ],
+    ["collider too fine", () =>
+      r.setCollider(a, id, {
+        positions: new Float32Array(9),
+        indices: new Uint32Array(3 * (VOLUME_LIMITS.maxColliderTriangles + 1)),
+      })],
+    ["someone else's collider", () => r.setCollider(b, id, { positions: good.positions, indices: good.indices })],
+    ["someone else's release", () => r.releaseVolume(b, id)],
+  ];
+  for (const [what, call] of bad) assertThrows(call, SurfaceError, undefined, what);
+  assertEquals(r.getVolume(id)!.version, 1, "a rejected update changes nothing");
+
+  r.createVolume(a, size);
+  assertThrows(() => r.createVolume(a, size), SurfaceError, "for this component");
+  while (r.volumes().length < VOLUME_LIMITS.maxVolumes) r.createVolume(r.newOwner(), size);
+  assertThrows(() => r.createVolume(r.newOwner(), size), SurfaceError, "too many volumes");
+  r.releaseOwner(a);
+  assertEquals(r.volumesOwnedBy(a), []);
+  assertEquals(r.ownedBy(a), []);
+});
+
+Deno.test("one instance's volume handle is useless to another instance", () => {
+  const r = new SurfaceRegistry();
+  const A = bindVolumes(r, r.newOwner()).Volume;
+  const B = bindVolumes(r, r.newOwner()).Volume;
+  const a = new A({ x: 0.2, y: 0.2, z: 0.2 });
+  assertThrows(() => B.prototype.update.call(a, boxMesh(0.1)), TypeError);
+  assertThrows(() => B.prototype[Symbol.dispose].call(a), TypeError);
+  assertEquals(r.volumes().length, 1);
+});
+
+Deno.test("a click on the cube's collider reaches only the cube, which repaints that face", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  const counter = await host.launch("counter", await mod<AppModule>("counter"));
+  const cube = await host.launch("cube", await mod<VolumeAppModule>("cube"), "volume-app");
+  const first = host.frame([]);
+  const [{ volume, placement }] = first.volumes;
+  assertEquals(volume.owner, cube);
+  const counterPixels = surfaceOf(host, counter).pixels;
+  const before = volume.mesh.colors.slice();
+
+  const at = { origin: { x: 0, y: 0, z: 0 }, direction: placement.center };
+  const down = host.frame([ev(1, "down", at)]);
+  assertEquals(down.focus, volume);
+  host.frame([ev(1, "up", at)]);
+  const after = host.registry.getVolume(volume.id)!;
+  assertEquals(after.version, 2, "the cube drew again");
+  // The ray through the cube's center lands on its front face, and only that face changes.
+  const changed = [...after.mesh.colors].filter((c, i) => c !== before[i]).length;
+  assertEquals(changed, 4 * 3, "four corners of one face, red green and blue");
+  assertEquals(surfaceOf(host, counter).pixels, counterPixels, "the counter saw nothing");
 });
 
 Deno.test("input queue keeps edge order, then pose samples, and drops stale ups", () => {

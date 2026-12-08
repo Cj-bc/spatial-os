@@ -6,10 +6,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use exports::spatial::system::compositor::{
-    Cursor, Decoration, DecorationKind, Delivery, FrameResult, Guest,
+    Cursor, Decoration, DecorationKind, Delivery, FrameResult, Guest, VolumeDelivery,
 };
 use spatial::system::types::{
     Plane, PlaneKind, PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent, SurfaceInfo, Vec3,
+    VolumeInfo, VolumePlacement, VolumePointerEvent,
 };
 
 wit_bindgen::generate!({ world: "compositor-component", path: "../../wit" });
@@ -387,7 +388,8 @@ fn frame_hit(quad: &Quad, ray: &Ray) -> Option<PlaneHit> {
 enum Target {
     Content(Hit),
     Handle {
-        surface_id: u32,
+        /// A panel's surface ID or a volume's ID: they share one space.
+        id: u32,
         t: f32,
         point: Vec3,
     },
@@ -411,7 +413,7 @@ fn nearest_target(quads: &[Quad], surfaces: &[SurfaceInfo], ray: &Ray) -> Option
     let handles = quads.iter().filter_map(|q| {
         let hit = frame_hit(q, ray)?;
         Some(Target::Handle {
-            surface_id: q.surface_id,
+            id: q.surface_id,
             t: hit.t,
             point: hit.point,
         })
@@ -432,6 +434,165 @@ fn at(ray: &Ray, t: f32) -> Vec3 {
     }
 }
 
+// ---- Volumes: boxes of 3D content, hit-tested through the coarse collider their app gives. ----
+
+/// The gap between a volume's box and the plate under it, which is what a drag grabs.
+const PLATE_GAP: f32 = 0.01;
+
+/// The upright basis of a volume at `center`: its front turns toward the origin about the
+/// vertical only, so the box never tips. Straight above or below the origin it faces +Z.
+fn level_facing_origin(center: Vec3) -> Basis {
+    upright(normalize(v3(-center.x, 0.0, -center.z)).unwrap_or(v3(0.0, 0.0, 1.0)))
+}
+
+/// Initial placement of volumes: side by side, in front of and below the panels. A volume
+/// that has been dragged keeps its own position; see `State::placements`.
+fn volume_layout(volumes: &[VolumeInfo]) -> Vec<VolumePlacement> {
+    const GAP: f32 = 0.3;
+    let total: f32 = volumes.iter().map(|v| v.size.x).sum::<f32>()
+        + GAP * volumes.len().saturating_sub(1) as f32;
+    let mut x = -total / 2.0;
+    volumes
+        .iter()
+        .map(|v| {
+            let center = if cfg!(feature = "vertical") {
+                v3(0.9, x + v.size.x / 2.0, -1.4)
+            } else {
+                v3(x + v.size.x / 2.0, -0.55, -1.4)
+            };
+            x += v.size.x + GAP;
+            VolumePlacement {
+                volume_id: v.id,
+                center,
+                orientation: quat_from(level_facing_origin(center)),
+            }
+        })
+        .collect()
+}
+
+fn conjugate(q: &Quat) -> Quat {
+    Quat {
+        x: -q.x,
+        y: -q.y,
+        z: -q.z,
+        w: q.w,
+    }
+}
+
+/// `ray` in the volume's own coordinates. Only a rotation and a shift, so a distance along
+/// the ray means the same in both.
+fn to_local(v: &VolumePlacement, ray: &Ray) -> Ray {
+    let inv = conjugate(&v.orientation);
+    Ray {
+        origin: rotate(&inv, sub(ray.origin, v.center)),
+        direction: rotate(&inv, ray.direction),
+    }
+}
+
+/// Where a ray meets a triangle, as a multiple of its direction. Both faces count, since a
+/// coarse collider need not be wound consistently.
+fn ray_triangle(ray: &Ray, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
+    let (e1, e2) = (sub(b, a), sub(c, a));
+    let p = cross(ray.direction, e2);
+    let det = dot(e1, p);
+    if !(det.abs() > 1e-12 && det.is_finite()) {
+        return None;
+    }
+    let inv = 1.0 / det;
+    let s = sub(ray.origin, a);
+    let u = dot(s, p) * inv;
+    if !(0.0..=1.0).contains(&u) {
+        return None;
+    }
+    let q = cross(s, e1);
+    let w = dot(ray.direction, q) * inv;
+    if !(w >= 0.0 && u + w <= 1.0) {
+        return None;
+    }
+    let t = dot(e2, q) * inv;
+    (t > 0.0 && t.is_finite()).then_some(t)
+}
+
+/// Where a ray meets a volume's collider, if it does.
+struct VolumeHit {
+    volume_id: u32,
+    t: f32,
+    point: Vec3,
+    /// The ray and the hit point in the volume's own coordinates, as the app is told them.
+    local_ray: Ray,
+    local_point: Vec3,
+}
+
+fn collider_hit(info: &VolumeInfo, v: &VolumePlacement, ray: &Ray) -> Option<VolumeHit> {
+    let local = to_local(v, ray);
+    let p = &info.collider.positions;
+    let vertex = |i: u32| {
+        let i = i as usize * 3;
+        Some(v3(*p.get(i)?, *p.get(i + 1)?, *p.get(i + 2)?))
+    };
+    let t = info
+        .collider
+        .indices
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .filter_map(|&[a, b, c]| ray_triangle(&local, vertex(a)?, vertex(b)?, vertex(c)?))
+        .min_by(f32::total_cmp)?;
+    Some(VolumeHit {
+        volume_id: v.volume_id,
+        t,
+        point: add(ray.origin, scale(ray.direction, t)),
+        local_ray: local,
+        local_point: add(local.origin, scale(local.direction, t)),
+    })
+}
+
+/// Center, basis, width and depth of the plate under a volume, which is its drag handle.
+/// It lies flat, just below the box, and is a frame's width larger on every side.
+fn plate(v: &VolumePlacement, size: Vec3) -> (Vec3, Basis, f32, f32) {
+    let b = basis_of(&v.orientation);
+    let center = sub(v.center, scale(b.up, size.y / 2.0 + PLATE_GAP));
+    let flat = Basis {
+        right: b.right,
+        up: scale(b.normal, -1.0),
+        normal: b.up,
+    };
+    (
+        center,
+        flat,
+        size.x + 2.0 * FRAME_WIDTH,
+        size.z + 2.0 * FRAME_WIDTH,
+    )
+}
+
+fn plate_hit(v: &VolumePlacement, size: Vec3, ray: &Ray) -> Option<PlaneHit> {
+    let (center, basis, w, d) = plate(v, size);
+    plane_hit(center, &quat_from(basis), w, d, ray).filter(inside)
+}
+
+/// What a ray points at first among panels, volumes and their handles.
+enum AnyTarget {
+    Panel(Target),
+    Volume(VolumeHit),
+}
+
+impl AnyTarget {
+    fn t(&self) -> f32 {
+        match self {
+            AnyTarget::Panel(t) => t.t(),
+            AnyTarget::Volume(h) => h.t,
+        }
+    }
+
+    fn point(&self) -> Vec3 {
+        match self {
+            AnyTarget::Panel(Target::Content(h)) => h.point,
+            AnyTarget::Panel(Target::Handle { point, .. }) => *point,
+            AnyTarget::Volume(h) => h.point,
+        }
+    }
+}
+
 /// A pointer is hovering, captured by the surface it went down on, or dragging a
 /// panel by its handle. A drag remembers the offset from the panel's center to the
 /// grabbed point and how far along the ray that point was, so the panel does not jump
@@ -444,8 +605,18 @@ enum Grip {
         x: f32,
         y: f32,
     },
+    /// Held by the volume it went down on. Keeps the last thing the app was told, to
+    /// cancel with, and how far along the ray the press was, to draw the ray that long
+    /// when it leaves the collider.
+    Holding {
+        volume_id: u32,
+        ray: Ray,
+        point: Option<Vec3>,
+        range: f32,
+    },
+    /// Dragging a panel or a volume by its handle. `id` names either.
     Dragging {
-        surface_id: u32,
+        id: u32,
         offset: Vec3,
         /// The ray the handle was grabbed with; turns are measured from its direction.
         grab: Ray,
@@ -459,12 +630,13 @@ enum Grip {
 }
 
 impl Grip {
-    fn surface_id(self) -> Option<u32> {
+    /// The panel or volume this grip holds.
+    fn id(self) -> Option<u32> {
         match self {
             Grip::Free => None,
-            Grip::Captured { surface_id, .. } | Grip::Dragging { surface_id, .. } => {
-                Some(surface_id)
-            }
+            Grip::Captured { surface_id, .. } => Some(surface_id),
+            Grip::Holding { volume_id, .. } => Some(volume_id),
+            Grip::Dragging { id, .. } => Some(id),
         }
     }
 }
@@ -486,6 +658,8 @@ struct State {
     stuck: BTreeMap<u32, Plane>,
     /// The room's surfaces as the backend last reported them.
     planes: Vec<Plane>,
+    /// The volumes as the host last reported them, in ID order.
+    volumes: Vec<VolumeInfo>,
 }
 
 fn find<'a>(
@@ -500,8 +674,10 @@ impl State {
     /// Panels in surface-ID order at their current positions.
     fn place(&mut self, surfaces: &[SurfaceInfo]) -> Vec<Quad> {
         let slots = layout(surfaces);
-        self.placements
-            .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
+        let volumes = &self.volumes;
+        self.placements.retain(|id, _| {
+            surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
+        });
         self.stuck
             .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
         slots
@@ -520,6 +696,56 @@ impl State {
             .collect()
     }
 
+    /// Volumes in ID order at their current positions, facing the origin.
+    fn place_volumes(&mut self) -> Vec<VolumePlacement> {
+        volume_layout(&self.volumes)
+            .into_iter()
+            .map(|slot| {
+                let center = *self.placements.entry(slot.volume_id).or_insert(slot.center);
+                VolumePlacement {
+                    center,
+                    orientation: quat_from(level_facing_origin(center)),
+                    ..slot
+                }
+            })
+            .collect()
+    }
+
+    fn volume_info(&self, id: u32) -> Option<&VolumeInfo> {
+        self.volumes.iter().find(|v| v.id == id)
+    }
+
+    /// The nearest thing a ray points at: a panel's content or frame, a volume's collider,
+    /// or the plate under a volume.
+    fn target(
+        &self,
+        quads: &[Quad],
+        surfaces: &[SurfaceInfo],
+        vols: &[VolumePlacement],
+        ray: &Ray,
+    ) -> Option<AnyTarget> {
+        let panel = nearest_target(quads, surfaces, ray).map(AnyTarget::Panel);
+        let volumes = vols.iter().filter_map(|v| {
+            let info = self.volume_info(v.volume_id)?;
+            let content = collider_hit(info, v, ray).map(AnyTarget::Volume);
+            let handle = plate_hit(v, info.size, ray).map(|h| {
+                AnyTarget::Panel(Target::Handle {
+                    id: v.volume_id,
+                    t: h.t,
+                    point: h.point,
+                })
+            });
+            [content, handle]
+                .into_iter()
+                .flatten()
+                .min_by(|a, b| a.t().total_cmp(&b.t()))
+        });
+        panel
+            .into_iter()
+            .chain(volumes)
+            .min_by(|a, b| a.t().total_cmp(&b.t()))
+    }
+
     /// How a panel at `center` is turned: flat on its wall if stuck, else toward the origin.
     fn facing(&self, id: u32, center: Vec3) -> Basis {
         self.stuck
@@ -530,20 +756,22 @@ impl State {
 
     fn frame(&mut self, mut surfaces: Vec<SurfaceInfo>, events: Vec<SpatialEvent>) -> FrameResult {
         surfaces.sort_by_key(|s| s.id);
+        self.volumes.sort_by_key(|v| v.id);
         let mut quads = self.place(&surfaces);
+        let mut vols = self.place_volumes();
+        let alive = |quads: &[Quad], vols: &[VolumePlacement], id: u32| {
+            find(quads, &surfaces, id).is_some() || vols.iter().any(|v| v.volume_id == id)
+        };
 
-        // A surface that went away releases its captures, drags and focus.
+        // A surface or volume that went away releases its captures, drags and focus.
         for p in self.pointers.values_mut() {
-            if let Some(id) = p.grip.surface_id()
-                && find(&quads, &surfaces, id).is_none()
+            if let Some(id) = p.grip.id()
+                && !alive(&quads, &vols, id)
             {
                 p.grip = Grip::Free;
             }
         }
-        if self
-            .focus
-            .is_some_and(|f| find(&quads, &surfaces, f).is_none())
-        {
+        if self.focus.is_some_and(|f| !alive(&quads, &vols, f)) {
             self.focus = None;
         }
 
@@ -560,16 +788,37 @@ impl State {
                     },
                 });
             };
+        let mut volume_deliveries = Vec::new();
+        let mut deliver_volume = |volume_id: u32,
+                                  pointer_id: u32,
+                                  phase: PointerPhase,
+                                  ray: Ray,
+                                  point: Option<Vec3>| {
+            volume_deliveries.push(VolumeDelivery {
+                volume_id,
+                event: VolumePointerEvent {
+                    pointer_id,
+                    phase,
+                    ray,
+                    point,
+                },
+            });
+        };
 
         for ev in events {
             let id = ev.pointer_id;
             if ev.phase == PointerPhase::Cancel {
-                if let Some(Pointer {
-                    grip: Grip::Captured { surface_id, x, y },
-                    ..
-                }) = self.pointers.remove(&id)
-                {
-                    deliver(surface_id, id, PointerPhase::Cancel, x, y);
+                match self.pointers.remove(&id).map(|p| p.grip) {
+                    Some(Grip::Captured { surface_id, x, y }) => {
+                        deliver(surface_id, id, PointerPhase::Cancel, x, y)
+                    }
+                    Some(Grip::Holding {
+                        volume_id,
+                        ray,
+                        point,
+                        ..
+                    }) => deliver_volume(volume_id, id, PointerPhase::Cancel, ray, point),
+                    _ => {}
                 }
                 continue;
             }
@@ -583,13 +832,25 @@ impl State {
             match (ev.phase, pointer.grip) {
                 (PointerPhase::Down, grip) => {
                     // A second down without an up supersedes the first press or drag.
-                    if let Grip::Captured { surface_id, x, y } = grip {
-                        deliver(surface_id, id, PointerPhase::Cancel, x, y);
+                    match grip {
+                        Grip::Captured { surface_id, x, y } => {
+                            deliver(surface_id, id, PointerPhase::Cancel, x, y)
+                        }
+                        Grip::Holding {
+                            volume_id,
+                            ray,
+                            point,
+                            ..
+                        } => deliver_volume(volume_id, id, PointerPhase::Cancel, ray, point),
+                        _ => {}
                     }
                     pointer.grip = Grip::Free;
                     let Some(ray) = &ev.target_ray else { continue };
-                    match nearest_target(&quads, &surfaces, ray) {
-                        Some(Target::Content(h)) => {
+                    // `self.target` borrows all of `self`, so look before touching the pointer.
+                    let target = self.target(&quads, &surfaces, &vols, ray);
+                    let pointer = self.pointers.get_mut(&id).expect("inserted above");
+                    match target {
+                        Some(AnyTarget::Panel(Target::Content(h))) => {
                             pointer.grip = Grip::Captured {
                                 surface_id: h.surface_id,
                                 x: h.x,
@@ -598,21 +859,41 @@ impl State {
                             self.focus = Some(h.surface_id);
                             deliver(h.surface_id, id, PointerPhase::Down, h.x, h.y);
                         }
+                        Some(AnyTarget::Volume(h)) => {
+                            pointer.grip = Grip::Holding {
+                                volume_id: h.volume_id,
+                                ray: h.local_ray,
+                                point: Some(h.local_point),
+                                range: len(sub(h.point, ray.origin)),
+                            };
+                            self.focus = Some(h.volume_id);
+                            deliver_volume(
+                                h.volume_id,
+                                id,
+                                PointerPhase::Down,
+                                h.local_ray,
+                                Some(h.local_point),
+                            );
+                        }
                         // The handle belongs to the compositor: the app is told nothing.
-                        Some(Target::Handle {
-                            surface_id, point, ..
-                        }) => {
-                            let (q, _) = find(&quads, &surfaces, surface_id)
-                                .expect("handles belong to live panels");
+                        Some(AnyTarget::Panel(Target::Handle {
+                            id: held, point, ..
+                        })) => {
+                            let center = find(&quads, &surfaces, held)
+                                .map(|(q, _)| q.center)
+                                .or_else(|| {
+                                    vols.iter().find(|v| v.volume_id == held).map(|v| v.center)
+                                })
+                                .expect("handles belong to live panels and volumes");
                             pointer.grip = Grip::Dragging {
-                                surface_id,
-                                offset: sub(point, q.center),
+                                id: held,
+                                offset: sub(point, center),
                                 grab: *ray,
                                 range: len(sub(point, ray.origin)),
                                 last: *ray,
                                 snap: None,
                             };
-                            self.focus = Some(surface_id);
+                            self.focus = Some(held);
                         }
                         None => {}
                     }
@@ -620,7 +901,7 @@ impl State {
                 (
                     PointerPhase::Move | PointerPhase::Up,
                     Grip::Dragging {
-                        surface_id,
+                        id: held,
                         offset,
                         grab,
                         range,
@@ -632,16 +913,15 @@ impl State {
                         pointer.grip = Grip::Free;
                         // Released while a guide showed: the panel goes where the guide was.
                         if let Some(wall) = snap
-                            && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
+                            && let Some(q) = quads.iter_mut().find(|q| q.surface_id == held)
                             && let Some((on, flat)) = spot_on(&wall, q.center)
                         {
                             q.center = on;
                             q.orientation = quat_from(flat);
-                            self.placements.insert(surface_id, on);
-                            self.stuck.insert(surface_id, wall);
+                            self.placements.insert(held, on);
+                            self.stuck.insert(held, wall);
                         }
                     } else if let Some(ray) = &ev.target_ray
-                        && let Some(q) = quads.iter_mut().find(|q| q.surface_id == surface_id)
                         && let range = pushed(range, &last, ray)
                         && let Some(point) = drag_point(&grab, range, ray)
                     {
@@ -650,11 +930,19 @@ impl State {
                         let range = (range - (len(point) - MAX_DISTANCE).max(0.0)).max(0.0);
                         let center = sub(point, offset);
                         let mut snap = snap;
-                        if center.x.is_finite() && center.y.is_finite() && center.z.is_finite() {
+                        if !(center.x.is_finite() && center.y.is_finite() && center.z.is_finite()) {
+                            // Leave everything where it was.
+                        } else if let Some(v) = vols.iter_mut().find(|v| v.volume_id == held) {
+                            // Volumes do not stick to walls; they only follow the drag.
+                            let center = clamp_reach(center);
+                            v.center = center;
+                            v.orientation = quat_from(level_facing_origin(center));
+                            self.placements.insert(held, center);
+                        } else if let Some(q) = quads.iter_mut().find(|q| q.surface_id == held) {
                             let center = clamp_reach(center);
                             // A stuck panel slides along its wall until the drag takes it
                             // too far off; a free one offers to stick to a wall nearby.
-                            let slid = self.stuck.get(&surface_id).and_then(|wall| {
+                            let slid = self.stuck.get(&held).and_then(|wall| {
                                 (distance_to(wall, center) <= DETACH_DISTANCE)
                                     .then(|| spot_on(wall, center))
                                     .flatten()
@@ -662,17 +950,18 @@ impl State {
                             let (center, basis) = match slid {
                                 Some(spot) => spot,
                                 None => {
-                                    self.stuck.remove(&surface_id);
+                                    self.stuck.remove(&held);
                                     snap = snap_wall(&self.planes, center);
                                     (center, facing_origin(center))
                                 }
                             };
                             q.center = center;
                             q.orientation = quat_from(basis);
-                            self.placements.insert(surface_id, center);
+                            self.placements.insert(held, center);
                         }
+                        let pointer = self.pointers.get_mut(&id).expect("inserted above");
                         pointer.grip = Grip::Dragging {
-                            surface_id,
+                            id: held,
                             offset,
                             grab,
                             range,
@@ -695,6 +984,43 @@ impl State {
                     }
                     deliver(surface_id, id, ev.phase, x, y);
                 }
+                (
+                    PointerPhase::Move | PointerPhase::Up,
+                    Grip::Holding {
+                        volume_id,
+                        ray: last_ray,
+                        point: last_point,
+                        range,
+                    },
+                ) => {
+                    // A held volume keeps getting the ray even off its collider, with no point.
+                    let v = vols
+                        .iter()
+                        .find(|v| v.volume_id == volume_id)
+                        .expect("holds on vanished volumes were released");
+                    let (ray, point) = match &ev.target_ray {
+                        Some(ray) => match self
+                            .volume_info(volume_id)
+                            .and_then(|i| collider_hit(i, v, ray))
+                        {
+                            Some(h) => (h.local_ray, Some(h.local_point)),
+                            None => (to_local(v, ray), None),
+                        },
+                        None => (last_ray, last_point),
+                    };
+                    let pointer = self.pointers.get_mut(&id).expect("inserted above");
+                    pointer.grip = if ev.phase == PointerPhase::Up {
+                        Grip::Free
+                    } else {
+                        Grip::Holding {
+                            volume_id,
+                            ray,
+                            point,
+                            range,
+                        }
+                    };
+                    deliver_volume(volume_id, id, ev.phase, ray, point);
+                }
                 // Hover moves and ups with no matching down are not delivered.
                 _ => {}
             }
@@ -705,18 +1031,26 @@ impl State {
             .iter()
             .filter_map(|(&pointer_id, p)| {
                 let ray = p.ray?;
-                // Where the ray ends. A held pointer keeps following its panel: a press on
-                // content maps onto the panel's plane even outside its edges, and a drag
+                // Where the ray ends. A held pointer keeps following what it holds: a press
+                // on content maps onto the panel's plane even outside its edges, a press on
+                // a volume ends on its collider or at the distance it pressed, and a drag
                 // rides at the distance it grabbed.
                 let end = match p.grip {
                     Grip::Dragging { grab, range, .. } => drag_point(&grab, range, &ray),
                     Grip::Captured { surface_id, .. } => find(&quads, &surfaces, surface_id)
                         .and_then(|(q, s)| intersect(q, s, &ray, false))
                         .map(|h| h.point),
-                    Grip::Free => nearest_target(&quads, &surfaces, &ray).map(|t| match t {
-                        Target::Content(h) => h.point,
-                        Target::Handle { point, .. } => point,
-                    }),
+                    Grip::Holding {
+                        volume_id, range, ..
+                    } => vols
+                        .iter()
+                        .find(|v| v.volume_id == volume_id)
+                        .and_then(|v| collider_hit(self.volume_info(volume_id)?, v, &ray))
+                        .map(|h| h.point)
+                        .or(Some(at(&ray, range))),
+                    Grip::Free => self
+                        .target(&quads, &surfaces, &vols, &ray)
+                        .map(|t| t.point()),
                 };
                 let (end, hit) = match end {
                     Some(point) => (point, true),
@@ -743,19 +1077,26 @@ impl State {
             .pointers
             .values()
             .filter_map(|p| match p.grip {
-                Grip::Dragging { surface_id, .. } => Some(surface_id),
+                Grip::Dragging { id, .. } => Some(id),
                 _ => None,
             })
             .collect();
+        let kind_of = |id: u32| {
+            if dragged.contains(&id) {
+                DecorationKind::HandleActive
+            } else {
+                DecorationKind::Handle
+            }
+        };
         let guides: Vec<Decoration> = self
             .pointers
             .values()
             .filter_map(|p| match p.grip {
                 Grip::Dragging {
-                    surface_id,
+                    id,
                     snap: Some(wall),
                     ..
-                } => Some((surface_id, wall)),
+                } => Some((id, wall)),
                 _ => None,
             })
             .filter_map(|(id, wall)| {
@@ -777,14 +1118,23 @@ impl State {
                 })
             })
             .collect();
+        let plates: Vec<Decoration> = vols
+            .iter()
+            .filter_map(|v| {
+                let (center, basis, width, height) = plate(v, self.volume_info(v.volume_id)?.size);
+                Some(Decoration {
+                    center,
+                    orientation: quat_from(basis),
+                    width,
+                    height,
+                    kind: kind_of(v.volume_id),
+                })
+            })
+            .collect();
         let decorations = quads
             .iter()
             .flat_map(|q| {
-                let kind = if dragged.contains(&q.surface_id) {
-                    DecorationKind::HandleActive
-                } else {
-                    DecorationKind::Handle
-                };
+                let kind = kind_of(q.surface_id);
                 frame_strips(q).map(|(center, width, height)| Decoration {
                     center,
                     orientation: q.orientation,
@@ -793,6 +1143,7 @@ impl State {
                     kind,
                 })
             })
+            .chain(plates)
             .chain(guides)
             .collect();
 
@@ -802,6 +1153,8 @@ impl State {
             cursors,
             focus: self.focus,
             decorations,
+            volumes: vols,
+            volume_deliveries,
         }
     }
 }
@@ -815,11 +1168,13 @@ struct Component;
 impl Guest for Component {
     fn frame(
         surfaces: Vec<SurfaceInfo>,
+        volumes: Vec<VolumeInfo>,
         events: Vec<SpatialEvent>,
         planes: Vec<Plane>,
     ) -> FrameResult {
         STATE.with_borrow_mut(|s| {
             s.planes = planes;
+            s.volumes = volumes;
             s.frame(surfaces, events)
         })
     }
@@ -2177,5 +2532,267 @@ mod tests {
             vec![ev(1, PointerPhase::Down, Some(ray_to(1, 0.0, 0.0)))],
         );
         assert_eq!(r.quads.last().unwrap().surface_id, 1);
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::*;
+
+    const CUBE: f32 = 0.3;
+
+    /// A cube of side `side` with a 12-triangle collider that fills its box.
+    fn cube(id: u32, side: f32) -> VolumeInfo {
+        let h = side / 2.0;
+        let mut positions = Vec::new();
+        for i in 0..8 {
+            let s = |bit: u32| if i & bit == 0 { -h } else { h };
+            positions.extend([s(1), s(2), s(4)]);
+        }
+        // Two triangles per face; vertex i has x from bit 1, y from bit 2, z from bit 4.
+        let faces = [
+            [0, 2, 6, 4],
+            [1, 3, 7, 5],
+            [0, 1, 5, 4],
+            [2, 3, 7, 6],
+            [0, 1, 3, 2],
+            [4, 5, 7, 6],
+        ];
+        let indices = faces
+            .iter()
+            .flat_map(|[a, b, c, d]| [*a, *b, *c, *a, *c, *d])
+            .collect();
+        VolumeInfo {
+            id,
+            size: v3(side, side, side),
+            collider: Collider { positions, indices },
+        }
+    }
+
+    use spatial::system::types::Collider;
+
+    fn ev(pointer_id: u32, phase: PointerPhase, ray: Option<Ray>) -> SpatialEvent {
+        SpatialEvent {
+            pointer_id,
+            phase,
+            target_ray: ray,
+        }
+    }
+
+    fn panels() -> Vec<SurfaceInfo> {
+        vec![SurfaceInfo {
+            id: 1,
+            width: 256,
+            height: 256,
+        }]
+    }
+
+    fn with_cube() -> State {
+        State {
+            volumes: vec![cube(7, CUBE)],
+            ..State::default()
+        }
+    }
+
+    fn placed(r: &FrameResult, id: u32) -> VolumePlacement {
+        *r.volumes.iter().find(|v| v.volume_id == id).unwrap()
+    }
+
+    fn from_origin_to(p: Vec3) -> Ray {
+        Ray {
+            origin: v3(0.0, 0.0, 0.0),
+            direction: p,
+        }
+    }
+
+    fn near(a: Vec3, b: Vec3) -> bool {
+        len(sub(a, b)) < 1e-3
+    }
+
+    #[test]
+    fn a_ray_meets_a_triangle_from_either_side_and_misses_beside_it() {
+        let (a, b, c) = (v3(-1.0, -1.0, 0.0), v3(1.0, -1.0, 0.0), v3(0.0, 1.0, 0.0));
+        let front = Ray {
+            origin: v3(0.0, 0.0, 2.0),
+            direction: v3(0.0, 0.0, -1.0),
+        };
+        let back = Ray {
+            origin: v3(0.0, 0.0, -2.0),
+            direction: v3(0.0, 0.0, 1.0),
+        };
+        assert_eq!(ray_triangle(&front, a, b, c), Some(2.0));
+        assert_eq!(ray_triangle(&back, a, b, c), Some(2.0));
+        let beside = Ray {
+            origin: v3(3.0, 0.0, 2.0),
+            ..front
+        };
+        assert_eq!(ray_triangle(&beside, a, b, c), None);
+        let away = Ray {
+            direction: v3(0.0, 0.0, 1.0),
+            ..front
+        };
+        assert_eq!(ray_triangle(&away, a, b, c), None);
+    }
+
+    #[test]
+    fn a_volume_is_placed_level_and_faces_the_origin() {
+        let r = with_cube().frame(panels(), vec![]);
+        let v = placed(&r, 7);
+        let b = basis_of(&v.orientation);
+        assert!(
+            b.right.y.abs() < 1e-5 && b.normal.y.abs() < 1e-5,
+            "the box tips"
+        );
+        let toward = normalize(v3(-v.center.x, 0.0, -v.center.z)).unwrap();
+        assert!(near(b.normal, toward));
+    }
+
+    #[test]
+    fn a_press_on_the_collider_goes_to_the_volume_in_its_own_coordinates() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let r = st.frame(
+            panels(),
+            vec![ev(1, PointerPhase::Down, Some(from_origin_to(v.center)))],
+        );
+        assert!(r.deliveries.is_empty());
+        assert_eq!(r.focus, Some(7));
+        let [d] = r.volume_deliveries.as_slice() else {
+            panic!("expected one delivery, got {}", r.volume_deliveries.len())
+        };
+        assert_eq!((d.volume_id, d.event.phase), (7, PointerPhase::Down));
+        // The cube turns toward the origin about the vertical only and sits below eye
+        // level, so a ray through its center comes down onto its front face, above the
+        // middle and not to either side.
+        let p = d.event.point.expect("the press hit the collider");
+        assert!((p.z - CUBE / 2.0).abs() < 1e-4, "{:?}", (p.x, p.y, p.z));
+        assert!(p.x.abs() < 1e-4 && p.y > 0.0, "{:?}", (p.x, p.y, p.z));
+        // The local ray runs through that point and on through the box's center.
+        let dir = normalize(d.event.ray.direction).unwrap();
+        assert!(near(normalize(scale(p, -1.0)).unwrap(), dir));
+    }
+
+    #[test]
+    fn a_volume_without_a_collider_cannot_be_pointed_at() {
+        let mut st = State {
+            volumes: vec![VolumeInfo {
+                collider: Collider {
+                    positions: vec![],
+                    indices: vec![],
+                },
+                ..cube(7, CUBE)
+            }],
+            ..State::default()
+        };
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let r = st.frame(
+            panels(),
+            vec![ev(1, PointerPhase::Down, Some(from_origin_to(v.center)))],
+        );
+        assert!(r.volume_deliveries.is_empty());
+        assert_eq!(r.focus, None);
+    }
+
+    #[test]
+    fn the_nearer_of_a_volume_and_a_panel_gets_the_press() {
+        // Put the panel straight behind the cube, on the same line from the origin.
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        st.placements.insert(1, scale(v.center, 2.0));
+        let ray = from_origin_to(v.center);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(ray))]);
+        assert_eq!(r.volume_deliveries.len(), 1);
+        assert!(r.deliveries.is_empty());
+        // Without the cube's collider the same ray reaches the panel.
+        st.volumes[0].collider.indices.clear();
+        st.pointers.clear();
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(ray))]);
+        assert!(r.volume_deliveries.is_empty());
+        assert_eq!(r.deliveries.len(), 1);
+    }
+
+    #[test]
+    fn a_held_volume_keeps_getting_the_ray_off_its_collider_and_a_cancel_repeats_the_last() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        st.frame(
+            panels(),
+            vec![ev(1, PointerPhase::Down, Some(from_origin_to(v.center)))],
+        );
+        let off = from_origin_to(add(v.center, v3(1.0, 0.0, 0.0)));
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(off))]);
+        let [d] = r.volume_deliveries.as_slice() else {
+            panic!()
+        };
+        assert_eq!(d.event.phase, PointerPhase::Move);
+        assert!(d.event.point.is_none());
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Cancel, None)]);
+        let [c] = r.volume_deliveries.as_slice() else {
+            panic!()
+        };
+        assert_eq!(c.event.phase, PointerPhase::Cancel);
+        assert!(c.event.point.is_none());
+        assert!(near(c.event.ray.direction, d.event.ray.direction));
+    }
+
+    #[test]
+    fn dragging_the_plate_moves_the_volume_and_its_app_sees_nothing() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let (plate_center, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
+        // The plate is under the box; aim just in front of the box's front edge on it.
+        let front = basis_of(&v.orientation).normal;
+        let grab = from_origin_to(add(plate_center, scale(front, CUBE / 2.0 + 0.02)));
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        assert!(
+            r.volume_deliveries.is_empty(),
+            "the plate is the compositor's"
+        );
+        assert_eq!(r.focus, Some(7));
+        let to = Ray {
+            direction: add(grab.direction, v3(0.3, 0.0, 0.0)),
+            ..grab
+        };
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        let moved = placed(&r, 7);
+        assert!(
+            moved.center.x > v.center.x + 0.1,
+            "the volume did not follow"
+        );
+        assert!(r.volume_deliveries.is_empty());
+        // It is still level and facing the origin where it ended up.
+        let b = basis_of(&moved.orientation);
+        assert!(b.normal.y.abs() < 1e-5);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Up, Some(to))]);
+        assert!(
+            near(placed(&r, 7).center, moved.center),
+            "it stays where dropped"
+        );
+    }
+
+    #[test]
+    fn a_volume_that_goes_away_releases_its_hold_focus_and_placement() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        st.frame(
+            panels(),
+            vec![ev(1, PointerPhase::Down, Some(from_origin_to(v.center)))],
+        );
+        st.volumes.clear();
+        let r = st.frame(
+            panels(),
+            vec![ev(1, PointerPhase::Up, Some(from_origin_to(v.center)))],
+        );
+        assert!(r.volume_deliveries.is_empty());
+        assert!(r.volumes.is_empty());
+        assert_eq!(r.focus, None);
+        assert!(!st.placements.contains_key(&7));
+    }
+
+    #[test]
+    fn panels_and_volumes_each_get_a_handle() {
+        let r = with_cube().frame(panels(), vec![]);
+        // Four frame strips for the panel and one plate for the volume.
+        assert_eq!(r.decorations.len(), 5);
     }
 }

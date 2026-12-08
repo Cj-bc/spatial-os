@@ -6,11 +6,12 @@ import * as color from "./gen/color/color.js";
 import * as compositor from "./gen/compositor/compositor.js";
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
+import * as cube from "./gen/cube/cube.js";
 import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
 import { runXR, xrSupported } from "../host/hardware/xr.ts";
-import { type AppModule, type CompositorModule, Host, type TimedAppModule } from "../host/runtime/host.ts";
+import { type AppModule, type CompositorModule, Host, type TimedAppModule, type VolumeAppModule } from "../host/runtime/host.ts";
 
 const COMPOSITORS: Record<string, CompositorModule> = {
   "compositor": compositor as unknown as CompositorModule,
@@ -35,13 +36,14 @@ const host = await Host.create(
 );
 for (const [app, module] of APPS) await host.launch(app, module);
 await host.launch("clock", clock as unknown as TimedAppModule, "timed-app");
+await host.launch("cube", cube as unknown as VolumeAppModule, "volume-app");
 
 const canvas = document.querySelector("canvas")!;
 const gl = canvas.getContext("webgl2", { xrCompatible: true, antialias: true })!;
 const renderer = new Renderer(gl);
 const input = new InputQueue();
 let stopDesktop = startDesktop(canvas, host, renderer, input);
-log(`${name} with ${[...APPS.map(([a]) => a), "clock"].join(", ")}`);
+log(`${name} with ${[...APPS.map(([a]) => a), "clock", "cube"].join(", ")}`);
 
 const enter = document.getElementById("enter-vr") as HTMLButtonElement;
 if (await xrSupported()) {

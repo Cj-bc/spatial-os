@@ -20,6 +20,7 @@ interface types {
         target-ray: option<ray>,
     }
 
+    /// Surfaces and volumes share one ID space, and no ID is ever reused.
     record surface-info { id: u32, width: u32, height: u32 }
 
     /// Unit quaternion. Rotates a panel about its center.
@@ -50,6 +51,39 @@ interface types {
         width: f32,
         height: f32,
     }
+
+    /// A coarse triangle mesh for hit testing only, in the volume's own coordinates
+    /// (metres, box centered on the origin). `positions` holds x, y, z per vertex and
+    /// `indices` three vertex numbers per triangle.
+    record collider {
+        positions: list<f32>,
+        indices: list<u32>,
+    }
+
+    /// A volume as the compositor sees it: its box and its collider, never what it draws.
+    /// `size` is the full width, height and depth of the box along +X, +Y and +Z.
+    record volume-info {
+        id: u32,
+        size: vec3,
+        collider: collider,
+    }
+
+    /// A volume in reference space. Before `orientation` is applied its box is
+    /// axis-aligned and its front faces +Z, like a quad.
+    record volume-placement {
+        volume-id: u32,
+        center: vec3,
+        orientation: quat,
+    }
+
+    /// Volume-local event. `ray` is the pointer's ray in the volume's own coordinates,
+    /// and `point` is where it meets the volume's collider, if it does.
+    record volume-pointer-event {
+        pointer-id: u32,
+        phase: pointer-phase,
+        ray: ray,
+        point: option<vec3>,
+    }
 }
 
 interface surfaces {
@@ -75,6 +109,30 @@ interface clock {
     utc-offset: func(when: datetime) -> s32;
 }
 
+interface volumes {
+    use types.{vec3, collider};
+
+    /// What a volume draws, in its own coordinates. Every vertex must lie inside the
+    /// box. `normals` has one x, y, z per vertex, `colors` one r, g, b, a, and
+    /// `indices` three vertex numbers per triangle.
+    record mesh {
+        positions: list<f32>,
+        normals: list<f32>,
+        colors: list<u8>,
+        indices: list<u32>,
+    }
+
+    /// A box of 3D content. `size` is its full extent in metres, centered on its origin.
+    resource volume {
+        constructor(size: vec3);
+        /// Replaces what the volume draws.
+        update: func(mesh: mesh);
+        /// Replaces the coarse mesh the compositor hit-tests. Until it is set, the
+        /// volume cannot be pointed at.
+        set-collider: func(collider: collider);
+    }
+}
+
 interface application {
     use types.{pointer-event};
     init: func();
@@ -89,10 +147,19 @@ interface ticker {
     tick: func();
 }
 
+interface volume-application {
+    use types.{volume-pointer-event};
+    on-volume-pointer: func(event: volume-pointer-event);
+}
+
 interface compositor {
-    use types.{surface-info, spatial-event, pointer-event, quad, quat, ray, vec3, plane};
+    use types.{
+        surface-info, spatial-event, pointer-event, quad, quat, ray, vec3, plane,
+        volume-info, volume-placement, volume-pointer-event,
+    };
 
     record delivery { surface-id: u32, event: pointer-event }
+    record volume-delivery { volume-id: u32, event: volume-pointer-event }
 
     /// What the backend draws for one pointer: its ray and where it ends.
     record cursor {
@@ -123,10 +190,18 @@ interface compositor {
         focus: option<u32>,
         /// Drawn after the quads.
         decorations: list<decoration>,
+        volumes: list<volume-placement>,
+        volume-deliveries: list<volume-delivery>,
     }
 
     /// `planes` are the room's surfaces as the backend knows them this frame, if any.
-    frame: func(surfaces: list<surface-info>, events: list<spatial-event>, planes: list<plane>) -> frame-result;
+    /// `focus` in the result may name a surface or a volume.
+    frame: func(
+        surfaces: list<surface-info>,
+        volumes: list<volume-info>,
+        events: list<spatial-event>,
+        planes: list<plane>,
+    ) -> frame-result;
 }
 
 world app {
@@ -139,6 +214,13 @@ world timed-app {
     include app;
     import clock;
     export ticker;
+}
+
+/// An app that also shows 3D content.
+world volume-app {
+    include app;
+    import volumes;
+    export volume-application;
 }
 
 world compositor-component {

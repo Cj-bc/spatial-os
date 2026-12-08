@@ -66,10 +66,45 @@ export interface Decoration {
   height: number;
   kind: DecorationKind;
 }
+/** A coarse triangle mesh for hit testing, in volume-local metres. */
+export interface Collider {
+  positions: Float32Array;
+  indices: Uint32Array;
+}
+/** What a volume draws, in volume-local metres. */
+export interface Mesh {
+  positions: Float32Array;
+  normals: Float32Array;
+  colors: Uint8Array;
+  indices: Uint32Array;
+}
+export interface VolumeInfo {
+  id: number;
+  size: Vec3;
+  collider: Collider;
+}
+export interface VolumePlacement {
+  volumeId: number;
+  center: Vec3;
+  orientation: Quat;
+}
+export interface VolumePointerEvent {
+  pointerId: number;
+  phase: PointerPhase;
+  ray: Ray;
+  point?: Vec3;
+}
+export interface VolumeDelivery {
+  volumeId: number;
+  event: VolumePointerEvent;
+}
 export interface FrameResult {
   quads: Quad[];
   deliveries: Delivery[];
   cursors: Cursor[];
+  /** A surface or a volume: they share one ID space. */
   focus?: number;
   decorations: Decoration[];
+  volumes: VolumePlacement[];
+  volumeDeliveries: VolumeDelivery[];
 }
