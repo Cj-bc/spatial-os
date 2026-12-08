@@ -2,7 +2,7 @@
 // Run `deno task build` first.
 import { assert, assertEquals, assertNotEquals, assertRejects, assertThrows } from "@std/assert";
 import { GRACE_MS, InputQueue } from "../host/hardware/input.ts";
-import { axes } from "../host/hardware/math.ts";
+import { axes, canvasScreen, pixelRay } from "../host/hardware/math.ts";
 import { bindClock, ClockError, type HostClock } from "../host/runtime/clock.ts";
 import {
   type AppModule,
@@ -230,6 +230,75 @@ Deno.test("replacement compositor changes placement with the same host", async (
   const ray = rayTo(first, host, counter, ...PLUS);
   host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
   assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
+// The mobile compositor on a phone-sized canvas, driven by touches at screen pixels.
+const PHONE = { width: 390, height: 844 };
+
+async function bootPhone() {
+  const host = await Host.create("compositor-mobile", await mod<CompositorModule>("compositor-mobile"), load);
+  const counter = await host.launch("counter", await mod<AppModule>("counter"));
+  const color = await host.launch("color", await mod<AppModule>("color"));
+  let time = 0;
+  const screen = canvasScreen(PHONE.width, PHONE.height);
+  const step = (input: SpatialEvent[] = []) => host.frame(input, [], { screen, time: time += 1000 / 60 });
+  const settle = () => {
+    let f = step();
+    for (let i = 0; i < 90; i++) f = step();
+    return f;
+  };
+  return { host, counter, color, step, settle, first: step() };
+}
+
+const touch = (x: number, y: number) => pixelRay(x, y, PHONE.width, PHONE.height);
+
+/** The screen pixels a quad covers, seen from the camera at the origin. */
+function onScreen(frame: Frame, surface: number) {
+  const { quad } = frame.quads.find((q) => q.surface.id === surface)!;
+  const s = canvasScreen(PHONE.width, PHONE.height);
+  const perMetre = PHONE.height / s.height;
+  const depth = -quad.center.z;
+  const w = (quad.width / depth) * perMetre;
+  const h = (quad.height / depth) * perMetre;
+  const cx = PHONE.width / 2 + (quad.center.x / depth) * perMetre;
+  const cy = PHONE.height / 2 - (quad.center.y / depth) * perMetre;
+  return { x: cx - w / 2, y: cy - h / 2, w, h, cx, cy };
+}
+
+Deno.test("mobile: a tapped tile opens full screen and taps inside reach the app", async () => {
+  const { host, counter, step, settle, first } = await bootPhone();
+  const id = surfaceOf(host, counter).id;
+  const tile = onScreen(first, id);
+  assert(tile.w < PHONE.width / 2, "a tile on the home screen");
+  step([ev(1, "down", touch(tile.cx, tile.cy))]);
+  step([ev(1, "up", touch(tile.cx, tile.cy))]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 12, "opening is not a tap on the app");
+
+  const open = onScreen(settle(), id);
+  assert(Math.abs(open.w - PHONE.width) < 1, `full width: ${open.w}`);
+  const [px, py] = [open.x + (PLUS[0] / 256) * open.w, open.y + (PLUS[1] / 256) * open.h];
+  step([ev(1, "down", touch(px, py))]);
+  step([ev(1, "up", touch(px, py))]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8, "counter shows 1");
+});
+
+Deno.test("mobile: flicking an app's card away in the switcher stops the app", async () => {
+  const { host, counter, color, step, settle } = await bootPhone();
+  // Swipe up from the bottom edge of the home screen for the switcher.
+  const x = PHONE.width / 2;
+  step([ev(1, "down", touch(x, PHONE.height - 4))]);
+  step([ev(1, "move", touch(x, PHONE.height - 100))]);
+  step([ev(1, "up", touch(x, PHONE.height - 200))]);
+  const cards = settle();
+  const id = surfaceOf(host, counter).id;
+  const card = onScreen(cards, id);
+
+  step([ev(1, "down", touch(card.cx, card.cy))]);
+  step([ev(1, "move", touch(card.cx, card.cy - 80))]);
+  step([ev(1, "up", touch(card.cx, card.cy - 300))]);
+  settle();
+  assertEquals(host.apps().map((a) => a.owner), [color], "only the color app is left");
+  assertEquals(host.registry.ownedBy(counter).length, 0, "its surface is released");
 });
 
 Deno.test("a dismissal names an app by any of its surfaces or volumes, and stops it once", () => {

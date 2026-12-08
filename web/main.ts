@@ -1,10 +1,12 @@
 /// <reference lib="dom" />
 // Page entry: loads the components, picks the compositor named in the URL, and runs the
-// desktop backend until the user enters VR. `?compositor=vertical` picks the other
-// compositor at start; the side panel adds and closes apps and swaps it while running.
+// desktop backend until the user enters VR. `?compositor=vertical` or `?compositor=mobile`
+// picks another compositor at start, and a phone starts with the mobile one; the side
+// panel adds and closes apps and swaps it while running.
 import * as clock from "./gen/clock/clock.js";
 import * as color from "./gen/color/color.js";
 import * as compositor from "./gen/compositor/compositor.js";
+import * as compositorMobile from "./gen/compositor-mobile/compositor-mobile.js";
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
 import * as cube from "./gen/cube/cube.js";
@@ -25,6 +27,7 @@ import { type CatalogApp, launchFrom, startLauncher } from "./launcher.ts";
 const COMPOSITORS: Record<string, CompositorModule> = {
   "compositor": compositor as unknown as CompositorModule,
   "compositor-vertical": compositorVertical as unknown as CompositorModule,
+  "compositor-mobile": compositorMobile as unknown as CompositorModule,
 };
 /** The apps the page can start, each with the world it is built for. All start with the page. */
 const APPS: Record<string, CatalogApp> = {
@@ -37,8 +40,14 @@ const APPS: Record<string, CatalogApp> = {
 const status = document.getElementById("status")!;
 const log = (msg: string) => (status.textContent = msg);
 
-const name = new URLSearchParams(location.search).get("compositor") === "vertical"
-  ? "compositor-vertical"
+/** A touch screen too small for floating panels. */
+const phone = matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 600;
+const defaultCompositor = phone ? "compositor-mobile" : "compositor";
+const asked = new URLSearchParams(location.search).get("compositor");
+const name = asked === null
+  ? defaultCompositor
+  : `compositor-${asked}` in COMPOSITORS
+  ? `compositor-${asked}`
   : "compositor";
 const loadCore = cachedCoreLoader("gen");
 const host = await Host.create(
@@ -51,7 +60,7 @@ const host = await Host.create(
   },
 );
 for (const [app, entry] of Object.entries(APPS)) await launchFrom(host, app, entry);
-const redrawLauncher = startLauncher(host, { apps: APPS, compositors: COMPOSITORS }, {
+const redrawLauncher = startLauncher(host, { apps: APPS, compositors: COMPOSITORS, defaultCompositor }, {
   compositor: document.getElementById("compositor") as HTMLSelectElement,
   apps: document.getElementById("apps") as HTMLUListElement,
   catalog: document.getElementById("catalog") as HTMLSelectElement,
@@ -63,6 +72,8 @@ const gl = canvas.getContext("webgl2", { xrCompatible: true, antialias: true })!
 const renderer = new Renderer(gl);
 const input = new InputQueue();
 let stopDesktop = startDesktop(canvas, host, renderer, input);
+// The panel would cover a phone's screen, so there it starts folded away.
+(document.getElementById("panel") as HTMLDetailsElement).open = !phone;
 log("ready");
 
 const enter = document.getElementById("enter-vr") as HTMLButtonElement;
