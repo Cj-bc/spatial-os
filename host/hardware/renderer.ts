@@ -50,7 +50,7 @@ const DEPTH_FADE_RELATIVE = 0.04;
  * between hand and wall from one frame to the next, and keeping some history turns that into a
  * steady blend. More is steadier but trails a moving outline longer.
  */
-const DEPTH_HISTORY = 0.7;
+const DEPTH_HISTORY = 0.0;
 /** An outline whose near and far depths both moved by more than this share starts over instead of trailing. */
 const DEPTH_HISTORY_RESET = 0.15;
 
