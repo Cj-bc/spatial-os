@@ -4,9 +4,12 @@
 use crate::geom::Rect;
 
 /// Space kept clear at the top, for the status bar a phone shows there.
-pub const TOP: f32 = 56.0;
-/// Space kept clear at the bottom, for the page dots and the home bar.
-pub const BOTTOM: f32 = 72.0;
+pub const TOP: f32 = 40.0;
+/// Space kept clear at the bottom: the home bar's edge strip and, above it, a row for the
+/// page dots that the page's own controls share (web/index.html puts them there on a phone).
+pub const BOTTOM: f32 = 88.0;
+/// The middle of that row, up from the bottom.
+const DOCK: f32 = 60.0;
 /// The strip along the bottom edge where a touch belongs to the system, not the app.
 pub const EDGE: f32 = 32.0;
 /// How far a finger moves before a tap becomes a drag.
@@ -124,6 +127,6 @@ pub fn page_dots(width: f32, height: f32, pages: usize) -> Vec<Rect> {
     const PITCH: f32 = 16.0;
     let first = width / 2.0 - (pages.saturating_sub(1)) as f32 * PITCH / 2.0;
     (0..pages)
-        .map(|i| Rect::around(first + i as f32 * PITCH, height - BOTTOM / 2.0, DOT, DOT))
+        .map(|i| Rect::around(first + i as f32 * PITCH, height - DOCK, DOT, DOT))
         .collect()
 }

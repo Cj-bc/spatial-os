@@ -114,13 +114,32 @@
     #apps li.empty {
       color: #8b93a7;
     }
-    /* A phone: the bottom edge is for swiping home, so the status goes to the top. */
+    /* A phone: the controls go where a thumb reaches, in a row just above the strip along
+       the bottom edge, which is for swiping home. The mobile compositor puts its page dots
+       in the middle of the same row. An open menu unfolds upward from its button. */
     @media (max-width: 600px) {
+      #panel,
+      #bar {
+        top: auto;
+        bottom: calc(44px + env(safe-area-inset-bottom));
+      }
+      #panel summary {
+        padding: 8px 14px;
+      }
+      #panel[open] summary {
+        padding-bottom: 8px;
+      }
+      #panel .body {
+        position: absolute;
+        left: 0;
+        bottom: calc(100% + 8px);
+        border-radius: 8px;
+        background: rgb(20 23 32 / 0.95);
+      }
       #bar {
         left: auto;
         right: 12px;
-        bottom: auto;
-        top: 12px;
+        min-height: 32px;
         font-size: 12px;
       }
     }

@@ -56,7 +56,7 @@ The first build needs network access to fetch crates, JSR packages and esbuild. 
 
 To view the desktop mock, publish the port with `-p 8443:8443` on the `run` command and open `http://localhost:8443/`. Add `?compositor=vertical` to start with the replacement compositor, or `?compositor=mobile` for the phone one described below. The host code is the same in every case.
 
-The panel at the top left lists the running apps. On a phone it starts folded; tap **Menu** to open it. Press × next to one to close it, or pick an app and press **Add** to start another copy. Only the apps built into the page can be added. The compositor menu swaps the compositor while the apps keep running; the new one starts from its own layout, and a press or drag in progress at that moment is cancelled. The panel is part of the page, so it is not shown in VR.
+The panel at the top left lists the running apps. On a phone it sits at the bottom, just above the strip for swiping home, and starts folded; tap **Menu** to open it. Press × next to one to close it, or pick an app and press **Add** to start another copy. Only the apps built into the page can be added. The compositor menu swaps the compositor while the apps keep running; the new one starts from its own layout, and a press or drag in progress at that moment is cancelled. The panel is part of the page, so it is not shown in VR.
 
 `tests/browser/click.ts` checks the page in a real browser from the host machine. Start a Chromium-family browser with `--remote-debugging-port=9333` on `http://localhost:8443/`, then run `deno run --no-config --allow-net=127.0.0.1:9333 --allow-write=. tests/browser/click.ts out.png`. It clicks with real mouse events and fails unless the counter reads 2 and the swatch is blue.
 
