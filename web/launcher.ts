@@ -2,10 +2,29 @@
 // The page's side panel: lists the running apps with a button to close each, adds apps
 // from the ones built into the page, and replaces the compositor. It only calls the
 // host's lifecycle methods; the host applies them at the start of the next frame.
-import type { AppModule, CompositorModule, Host } from "../host/runtime/host.ts";
+import type { AppModule, CompositorModule, Host, TimedAppModule, VolumeAppModule } from "../host/runtime/host.ts";
+import type { OwnerId } from "../host/surfaces/registry.ts";
+
+/** An app the page can start, with the world it is built for and so the imports it gets. */
+export type CatalogApp =
+  | { world: "app"; module: AppModule }
+  | { world: "timed-app"; module: TimedAppModule }
+  | { world: "volume-app"; module: VolumeAppModule };
+
+/** Starts one copy of `app` with the imports of its world. */
+export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<OwnerId> {
+  switch (app.world) {
+    case "app":
+      return host.launch(name, app.module);
+    case "timed-app":
+      return host.launch(name, app.module, "timed-app");
+    case "volume-app":
+      return host.launch(name, app.module, "volume-app");
+  }
+}
 
 export interface Catalog {
-  apps: Record<string, AppModule>;
+  apps: Record<string, CatalogApp>;
   compositors: Record<string, CompositorModule>;
 }
 
@@ -31,7 +50,7 @@ export function startLauncher(
     const name = ui.catalog.value;
     ui.add.disabled = true;
     try {
-      await host.launch(name, catalog.apps[name]);
+      await launchFrom(host, name, catalog.apps[name]);
     } catch (e) {
       log(`${name} failed to start: ${e}`);
     } finally {

@@ -2,25 +2,36 @@
 // Page entry: loads the components, picks the compositor named in the URL, and runs the
 // desktop backend until the user enters VR. `?compositor=vertical` picks the other
 // compositor at start; the side panel adds and closes apps and swaps it while running.
+import * as clock from "./gen/clock/clock.js";
 import * as color from "./gen/color/color.js";
 import * as compositor from "./gen/compositor/compositor.js";
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
+import * as cube from "./gen/cube/cube.js";
 import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
 import { runXR, xrSupported } from "../host/hardware/xr.ts";
-import { type AppModule, type CompositorModule, Host } from "../host/runtime/host.ts";
+import {
+  type AppModule,
+  type CompositorModule,
+  Host,
+  type TimedAppModule,
+  type VolumeAppModule,
+} from "../host/runtime/host.ts";
 import { cachedCoreLoader } from "./cores.ts";
-import { startLauncher } from "./launcher.ts";
+import { type CatalogApp, launchFrom, startLauncher } from "./launcher.ts";
 
 const COMPOSITORS: Record<string, CompositorModule> = {
   "compositor": compositor as unknown as CompositorModule,
   "compositor-vertical": compositorVertical as unknown as CompositorModule,
 };
-const APPS: Record<string, AppModule> = {
-  "counter": counter as unknown as AppModule,
-  "color": color as unknown as AppModule,
+/** The apps the page can start, each with the world it is built for. All start with the page. */
+const APPS: Record<string, CatalogApp> = {
+  "counter": { world: "app", module: counter as unknown as AppModule },
+  "color": { world: "app", module: color as unknown as AppModule },
+  "clock": { world: "timed-app", module: clock as unknown as TimedAppModule },
+  "cube": { world: "volume-app", module: cube as unknown as VolumeAppModule },
 };
 
 const status = document.getElementById("status")!;
@@ -39,7 +50,7 @@ const host = await Host.create(
     onChange: () => redrawLauncher(),
   },
 );
-for (const [app, module] of Object.entries(APPS)) await host.launch(app, module);
+for (const [app, entry] of Object.entries(APPS)) await launchFrom(host, app, entry);
 const redrawLauncher = startLauncher(host, { apps: APPS, compositors: COMPOSITORS }, {
   compositor: document.getElementById("compositor") as HTMLSelectElement,
   apps: document.getElementById("apps") as HTMLUListElement,

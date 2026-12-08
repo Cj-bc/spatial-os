@@ -1,7 +1,17 @@
 // Trusted host runtime. Instantiates components with explicit per-instance imports,
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
-import { bindSurfaces, type OwnerId, type Surface, SURFACE_LIMITS, SurfaceRegistry } from "../surfaces/registry.ts";
+import { bindClock, currentSecond, type HostClock, systemClock } from "./clock.ts";
+import {
+  bindSurfaces,
+  bindVolumes,
+  type OwnerId,
+  type Surface,
+  SURFACE_LIMITS,
+  SurfaceRegistry,
+  type Volume,
+  VOLUME_LIMITS,
+} from "../surfaces/registry.ts";
 import type {
   Cursor,
   Decoration,
@@ -12,6 +22,9 @@ import type {
   Quat,
   SpatialEvent,
   SurfaceInfo,
+  VolumeInfo,
+  VolumePlacement,
+  VolumePointerEvent,
 } from "./types.ts";
 
 const MAX_POINTERS = 32;
@@ -22,8 +35,11 @@ export const FRAME_LIMITS = {
   maxQuadExtent: 100,
   /** Room surfaces passed to the compositor per frame. A Space Setup room has far fewer. */
   maxPlanes: 64,
-  /** A four-strip frame around every surface the registry can hold, and a four-strip snap guide per pointer. */
-  maxDecorations: 4 * (SURFACE_LIMITS.maxSurfaces + MAX_POINTERS),
+  /**
+   * A four-strip frame around every surface the registry can hold, a four-strip snap guide
+   * per pointer, and a plate under every volume.
+   */
+  maxDecorations: 4 * (SURFACE_LIMITS.maxSurfaces + MAX_POINTERS) + VOLUME_LIMITS.maxVolumes,
 } as const;
 
 export type CoreLoader = (component: string, path: string) => Promise<WebAssembly.Module>;
@@ -38,30 +54,55 @@ export interface ComponentModule<Imports, Exports> {
 
 export interface AppExports {
   application: { init(): void; onPointer(event: PointerEvent): void };
+  /** Only apps of the `volume-app` world have it. */
+  volumeApplication?: { onVolumePointer(event: VolumePointerEvent): void };
 }
 export interface CompositorExports {
-  compositor: { frame(surfaces: SurfaceInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult };
+  compositor: {
+    frame(surfaces: SurfaceInfo[], volumes: VolumeInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult;
+  };
+}
+
+export interface TimedAppExports extends AppExports {
+  ticker: { tick(): void };
+}
+export interface VolumeAppExports extends AppExports {
+  volumeApplication: { onVolumePointer(event: VolumePointerEvent): void };
 }
 type CompositorInstance = { name: string; exports: CompositorExports & { _util: { stop(): void } } };
 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
+type TimedAppImports = SurfacesImport & { "spatial:system/clock": ReturnType<typeof bindClock> };
+type VolumeAppImports = SurfacesImport & { "spatial:system/volumes": ReturnType<typeof bindVolumes> };
 export type AppModule = ComponentModule<SurfacesImport, AppExports>;
+/** A `timed-app` component: an app that also gets the wall clock and is ticked each second. */
+export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
+/** A `volume-app` component: an app that also shows 3D volumes. */
+export type VolumeAppModule = ComponentModule<VolumeAppImports, VolumeAppExports>;
 // The compositor world imports nothing, so it gets an empty import object.
 export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
+
+/** The worlds an app can be built for. Each has its own import allowlist in scripts/build.ts. */
+export type AppWorld = "app" | "timed-app" | "volume-app";
 
 export interface App {
   readonly name: string;
   readonly owner: OwnerId;
   readonly exports: AppExports & { _util: { stop(): void } };
+  /** Present only for `timed-app` components. */
+  readonly ticker?: TimedAppExports["ticker"];
 }
 
 /** A frame the backend can draw. Every ID in it refers to a live surface. */
 export interface Frame {
   quads: { surface: Surface; quad: Quad }[];
+  volumes: { volume: Volume; placement: VolumePlacement }[];
   cursors: Cursor[];
-  focus?: Surface;
+  focus?: Surface | Volume;
   decorations: Decoration[];
 }
+
+const EMPTY_FRAME: Frame = { quads: [], volumes: [], cursors: [], decorations: [] };
 
 export class FrameError extends Error {
   override name = "FrameError";
@@ -79,6 +120,8 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
   if (result.deliveries.length > 2 * events.length) throw new FrameError("too many deliveries");
   if (result.cursors.length > FRAME_LIMITS.maxPointers) throw new FrameError("too many cursors");
   if (result.decorations.length > FRAME_LIMITS.maxDecorations) throw new FrameError("too many decorations");
+  if (result.volumes.length > VOLUME_LIMITS.maxVolumes) throw new FrameError("too many volumes");
+  if (result.volumeDeliveries.length > 2 * events.length) throw new FrameError("too many volume deliveries");
 
   const seen = new Set<number>();
   const quads = result.quads.map((quad) => {
@@ -105,6 +148,30 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     return { owner: surface.owner, event: d.event };
   });
 
+  const placed = new Set<number>();
+  const volumes = result.volumes.map((placement) => {
+    const volume = registry.getVolume(placement.volumeId as Volume["id"]);
+    if (!volume) throw new FrameError(`placement for unknown volume ${placement.volumeId}`);
+    if (placed.has(placement.volumeId)) throw new FrameError(`volume ${placement.volumeId} drawn twice`);
+    placed.add(placement.volumeId);
+    if (!finiteVec(placement.center)) throw new FrameError("non-finite volume placement");
+    if (!unitQuat(placement.orientation)) throw new FrameError("volume orientation is not a unit quaternion");
+    return { volume, placement };
+  });
+
+  const volumeDeliveries = result.volumeDeliveries.map((d) => {
+    const volume = registry.getVolume(d.volumeId as Volume["id"]);
+    if (!volume) throw new FrameError(`delivery to unknown volume ${d.volumeId}`);
+    if (!pointers.has(d.event.pointerId)) {
+      throw new FrameError(`delivery for pointer ${d.event.pointerId} not in input`);
+    }
+    const { ray, point } = d.event;
+    if (!finiteVec(ray.origin) || !finiteVec(ray.direction) || (point && !finiteVec(point))) {
+      throw new FrameError("non-finite volume delivery");
+    }
+    return { owner: volume.owner, event: d.event };
+  });
+
   for (const d of result.decorations) {
     const max = FRAME_LIMITS.maxQuadExtent;
     if (!finiteVec(d.center) || !finite(d.width, d.height)) throw new FrameError("non-finite decoration");
@@ -120,14 +187,15 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     }
   }
 
-  let focus: Surface | undefined;
+  let focus: Surface | Volume | undefined;
   if (result.focus !== undefined) {
-    focus = registry.get(result.focus as Surface["id"]);
-    if (!focus) throw new FrameError(`focus on unknown surface ${result.focus}`);
+    focus = registry.get(result.focus as Surface["id"]) ?? registry.getVolume(result.focus as Volume["id"]);
+    if (!focus) throw new FrameError(`focus on unknown surface or volume ${result.focus}`);
   }
   return {
-    frame: { quads, cursors: result.cursors, focus, decorations: result.decorations } satisfies Frame,
+    frame: { quads, volumes, cursors: result.cursors, focus, decorations: result.decorations } satisfies Frame,
     deliveries,
+    volumeDeliveries,
   };
 }
 
@@ -138,6 +206,41 @@ export interface HostEvents {
   onChange?(): void;
 }
 
+/**
+ * Presses delivered and not yet ended, by pointer and then by app, with the last event
+ * each app got for it.
+ */
+class Presses<E extends { pointerId: number; phase: PointerEvent["phase"] }> {
+  readonly #open = new Map<number, Map<OwnerId, E>>();
+
+  track(owner: OwnerId, event: E) {
+    const owners = this.#open.get(event.pointerId);
+    if (event.phase === "down") {
+      if (owners) owners.set(owner, event);
+      else this.#open.set(event.pointerId, new Map([[owner, event]]));
+    } else if (event.phase === "move") {
+      if (owners?.has(owner)) owners.set(owner, event);
+    } else {
+      owners?.delete(owner);
+    }
+    if (owners?.size === 0) this.#open.delete(event.pointerId);
+  }
+
+  forget(owner: OwnerId) {
+    for (const [pointer, owners] of this.#open) {
+      owners.delete(owner);
+      if (owners.size === 0) this.#open.delete(pointer);
+    }
+  }
+
+  /** Every open press, which are then forgotten. */
+  drain(): [OwnerId, E][] {
+    const open = [...this.#open.values()].flatMap((owners) => [...owners]);
+    this.#open.clear();
+    return open;
+  }
+}
+
 export class Host {
   readonly registry = new SurfaceRegistry();
   readonly #apps = new Map<OwnerId, App>();
@@ -145,23 +248,35 @@ export class Host {
   #lifecycle: (() => void)[] = [];
   #compositor: CompositorInstance;
   /**
-   * Presses the compositor has started and not yet ended, by pointer and then by app,
-   * with where the last event put them. Kept so the host can cancel them when the
-   * compositor that knows about them goes away.
+   * Presses the compositor has started and not yet ended, on panels and on volumes. Kept
+   * so the host can cancel them when the compositor that knows about them goes away.
    */
-  readonly #pressed = new Map<number, Map<OwnerId, PointerEvent>>();
+  readonly #pressed = new Presses<PointerEvent>();
+  readonly #pressedVolumes = new Presses<VolumePointerEvent>();
   #loadCore: CoreLoader;
   #events: HostEvents;
+  #clock: HostClock;
+  /** The wall-clock second of the last tick. Timed apps are ticked when it changes. */
+  #lastSecond: number;
 
-  private constructor(compositor: CompositorInstance, loadCore: CoreLoader, events: HostEvents) {
+  private constructor(compositor: CompositorInstance, loadCore: CoreLoader, events: HostEvents, clock: HostClock) {
     this.#compositor = compositor;
     this.#loadCore = loadCore;
     this.#events = events;
+    this.#clock = clock;
+    this.#lastSecond = currentSecond(clock);
   }
 
-  static async create(name: string, compositor: CompositorModule, loadCore: CoreLoader, events: HostEvents = {}) {
+  /** `clock` is where `timed-app` components read the time; tests pass a fake one. */
+  static async create(
+    name: string,
+    compositor: CompositorModule,
+    loadCore: CoreLoader,
+    events: HostEvents = {},
+    clock: HostClock = systemClock,
+  ) {
     const exports = await compositor.instantiate((p) => loadCore(name, p), {});
-    return new Host({ name, exports }, loadCore, events);
+    return new Host({ name, exports }, loadCore, events, clock);
   }
 
   /** Name of the compositor in use. A replacement shows here once it has taken over. */
@@ -189,13 +304,47 @@ export class Host {
     });
   }
 
-  /** Instantiates an app now; it is initialized at the start of the next frame. */
-  async launch(name: string, module: AppModule): Promise<OwnerId> {
+  /**
+   * Instantiates an app now; it is initialized at the start of the next frame.
+   * Only a `timed-app` launch grants `spatial:system/clock`. A component that imports it
+   * but is launched as a plain `app` fails to instantiate. Likewise only a `volume-app`
+   * launch grants `spatial:system/volumes`.
+   */
+  launch(name: string, module: AppModule, world?: "app"): Promise<OwnerId>;
+  launch(name: string, module: TimedAppModule, world: "timed-app"): Promise<OwnerId>;
+  launch(name: string, module: VolumeAppModule, world: "volume-app"): Promise<OwnerId>;
+  async launch(name: string, module: AppModule | TimedAppModule | VolumeAppModule, world: AppWorld = "app"): Promise<OwnerId> {
     const owner = this.registry.newOwner();
-    const imports = { "spatial:system/surfaces": bindSurfaces(this.registry, owner) };
-    const exports = await module.instantiate((p) => this.#loadCore(name, p), imports);
+    const loader = (p: string) => this.#loadCore(name, p);
+    const surfaces = bindSurfaces(this.registry, owner);
+    let exports: App["exports"];
+    let ticker: App["ticker"];
+    if (world === "timed-app") {
+      const timed = await (module as TimedAppModule).instantiate(loader, {
+        "spatial:system/surfaces": surfaces,
+        "spatial:system/clock": bindClock(this.#clock),
+      });
+      if (typeof timed.ticker?.tick !== "function") {
+        timed._util.stop();
+        throw new TypeError(`${name} does not export spatial:system/ticker`);
+      }
+      exports = timed;
+      ticker = timed.ticker;
+    } else if (world === "volume-app") {
+      const volume = await (module as VolumeAppModule).instantiate(loader, {
+        "spatial:system/surfaces": surfaces,
+        "spatial:system/volumes": bindVolumes(this.registry, owner),
+      });
+      if (typeof volume.volumeApplication?.onVolumePointer !== "function") {
+        volume._util.stop();
+        throw new TypeError(`${name} does not export spatial:system/volume-application`);
+      }
+      exports = volume;
+    } else {
+      exports = await (module as AppModule).instantiate(loader, { "spatial:system/surfaces": surfaces });
+    }
     this.#lifecycle.push(() => {
-      const app = { name, owner, exports };
+      const app: App = { name, owner, exports, ticker };
       this.#apps.set(owner, app);
       this.#guard(app, () => exports.application.init());
     });
@@ -207,7 +356,8 @@ export class Host {
     this.#lifecycle.push(() => {
       const app = this.#apps.get(owner);
       this.#apps.delete(owner);
-      for (const owners of this.#pressed.values()) owners.delete(owner);
+      this.#pressed.forget(owner);
+      this.#pressedVolumes.forget(owner);
       try {
         app?.exports._util.stop();
       } finally {
@@ -221,57 +371,72 @@ export class Host {
   }
 
   /**
-   * One frame: lifecycle, compositor, validation, delivery. Returns what to draw.
+   * One frame: lifecycle, ticks, compositor, validation, delivery. Returns what to draw.
    * `planes` are the room's surfaces as the backend knows them, if any.
    */
   frame(input: SpatialEvent[], planes: Plane[] = []): Frame {
     const changes = this.#lifecycle.splice(0);
     for (const change of changes) change();
     if (changes.length) this.#events.onChange?.();
+    this.#tick();
 
     const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
     const surfaces = this.registry.all().map(({ id, width, height }) => ({ id, width, height }));
+    // The compositor sees each volume's box and collider, never what it draws.
+    const volumes = this.registry.volumes().map(({ id, size, collider }) => ({ id, size, collider }));
     let checked: ReturnType<typeof validateFrame>;
     try {
-      checked = validateFrame(
-        this.#compositor.exports.compositor.frame(surfaces, events, planes.slice(0, FRAME_LIMITS.maxPlanes)),
-        this.registry,
+      const result = this.#compositor.exports.compositor.frame(
+        surfaces,
+        volumes,
         events,
+        planes.slice(0, FRAME_LIMITS.maxPlanes),
       );
+      checked = validateFrame(result, this.registry, events);
     } catch (e) {
       this.#events.onFault?.(this.#compositor.name, e);
-      return { quads: [], cursors: [], decorations: [] };
+      return EMPTY_FRAME;
     }
 
     for (const { owner, event } of checked.deliveries) {
-      this.#trackPress(owner, event);
+      this.#pressed.track(owner, event);
       const app = this.#apps.get(owner);
       if (app) this.#guard(app, () => app.exports.application.onPointer(event));
+    }
+    for (const { owner, event } of checked.volumeDeliveries) {
+      this.#pressedVolumes.track(owner, event);
+      const app = this.#apps.get(owner);
+      const handler = app?.exports.volumeApplication;
+      if (app && handler) this.#guard(app, () => handler.onVolumePointer(event));
     }
     return checked.frame;
   }
 
-  #trackPress(owner: OwnerId, event: PointerEvent) {
-    const owners = this.#pressed.get(event.pointerId);
-    if (event.phase === "down") {
-      if (owners) owners.set(owner, event);
-      else this.#pressed.set(event.pointerId, new Map([[owner, event]]));
-    } else if (event.phase === "move") {
-      if (owners?.has(owner)) owners.set(owner, event);
-    } else {
-      owners?.delete(owner);
+  /** Ticks every timed app once if the wall-clock second has changed since the last tick. */
+  #tick() {
+    const second = currentSecond(this.#clock);
+    if (second === this.#lastSecond) return;
+    this.#lastSecond = second;
+    for (const app of this.#apps.values()) {
+      const ticker = app.ticker;
+      if (ticker) this.#guard(app, () => ticker.tick());
     }
-    if (owners?.size === 0) this.#pressed.delete(event.pointerId);
   }
 
-  /** Ends every open press with a cancel where it was last seen. */
+  /** Ends every open press, on a panel or a volume, with a cancel where it was last seen. */
   #cancelPresses() {
-    const open = [...this.#pressed.values()].flatMap((owners) => [...owners]);
-    this.#pressed.clear();
-    for (const [owner, last] of open) {
+    const panels = this.#pressed.drain();
+    const volumes = this.#pressedVolumes.drain();
+    for (const [owner, last] of panels) {
       const app = this.#apps.get(owner);
       const event: PointerEvent = { ...last, phase: "cancel" };
       if (app) this.#guard(app, () => app.exports.application.onPointer(event));
+    }
+    for (const [owner, last] of volumes) {
+      const app = this.#apps.get(owner);
+      const handler = app?.exports.volumeApplication;
+      const event: VolumePointerEvent = { ...last, phase: "cancel" };
+      if (app && handler) this.#guard(app, () => handler.onVolumePointer(event));
     }
   }
 

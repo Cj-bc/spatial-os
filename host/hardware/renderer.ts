@@ -1,7 +1,7 @@
 // WebGL2 drawing for a validated frame. It draws what the compositor returned and
 // decides nothing about placement or hits. Desktop and XR share it; each supplies views.
 import type { Frame } from "../runtime/host.ts";
-import type { SurfaceId } from "../surfaces/registry.ts";
+import type { SurfaceId, VolumeId } from "../surfaces/registry.ts";
 import { axes, corners, LOOP } from "./math.ts";
 
 export type Mat4 = Float32Array;
@@ -54,6 +54,38 @@ uniform sampler2D surface;
 out vec4 color;
 void main() { color = texture(surface, uv); }`;
 
+// A volume's mesh, turned by its placement's quaternion and moved to its center, lit by one
+// fixed light from above so its faces read as solid.
+const MESH_VS = `#version 300 es
+in vec3 position;
+in vec3 normal;
+in vec4 color;
+uniform mat4 viewProj;
+uniform vec3 center;
+uniform vec4 orientation;
+out vec3 vNormal;
+out vec4 vColor;
+vec3 turn(vec3 v) {
+  vec3 u = orientation.xyz;
+  return v + 2.0 * cross(u, cross(u, v) + orientation.w * v);
+}
+void main() {
+  vNormal = turn(normal);
+  vColor = color;
+  gl_Position = viewProj * vec4(center + turn(position), 1.0);
+}`;
+
+const MESH_FS = `#version 300 es
+precision mediump float;
+in vec3 vNormal;
+in vec4 vColor;
+out vec4 color;
+void main() {
+  vec3 n = normalize(vNormal);
+  float light = 0.4 + 0.6 * max(dot(n, normalize(vec3(0.3, 1.0, 0.5))), 0.0);
+  color = vec4(vColor.rgb * light, vColor.a);
+}`;
+
 const LINE_VS = `#version 300 es
 in vec3 position;
 uniform mat4 viewProj;
@@ -89,12 +121,18 @@ export class Renderer {
   #quadVao: WebGLVertexArrayObject;
   #lineVao: WebGLVertexArrayObject;
   #lineBuffer: WebGLBuffer;
+  #mesh: WebGLProgram;
   #textures = new Map<SurfaceId, { texture: WebGLTexture; version: number }>();
+  #meshes = new Map<
+    VolumeId,
+    { vao: WebGLVertexArrayObject; buffers: WebGLBuffer[]; count: number; version: number }
+  >();
 
   constructor(gl: WebGL2RenderingContext) {
     this.#gl = gl;
     this.#quad = program(gl, QUAD_VS, QUAD_FS);
     this.#line = program(gl, LINE_VS, LINE_FS);
+    this.#mesh = program(gl, MESH_VS, MESH_FS);
 
     this.#quadVao = gl.createVertexArray()!;
     gl.bindVertexArray(this.#quadVao);
@@ -155,10 +193,61 @@ export class Renderer {
     }
   }
 
+  /** Uploads changed volume meshes and drops buffers for volumes no longer drawn. */
+  #syncMeshes(frame: Frame) {
+    const gl = this.#gl;
+    const live = new Set<VolumeId>();
+    for (const { volume } of frame.volumes) {
+      live.add(volume.id);
+      let entry = this.#meshes.get(volume.id);
+      if (!entry) {
+        const vao = gl.createVertexArray()!;
+        gl.bindVertexArray(vao);
+        const buffers = [gl.createBuffer()!, gl.createBuffer()!, gl.createBuffer()!, gl.createBuffer()!];
+        const attributes: [string, number, number, boolean][] = [
+          ["position", 3, gl.FLOAT, false],
+          ["normal", 3, gl.FLOAT, false],
+          ["color", 4, gl.UNSIGNED_BYTE, true],
+        ];
+        attributes.forEach(([name, size, type, normalized], i) => {
+          const at = gl.getAttribLocation(this.#mesh, name);
+          gl.bindBuffer(gl.ARRAY_BUFFER, buffers[i]);
+          gl.enableVertexAttribArray(at);
+          gl.vertexAttribPointer(at, size, type, normalized, 0, 0);
+        });
+        gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers[3]);
+        gl.bindVertexArray(null);
+        entry = { vao, buffers, count: 0, version: -1 };
+        this.#meshes.set(volume.id, entry);
+      }
+      if (entry.version !== volume.version) {
+        const { positions, normals, colors, indices } = volume.mesh;
+        [positions, normals, colors].forEach((data, i) => {
+          gl.bindBuffer(gl.ARRAY_BUFFER, entry.buffers[i]);
+          gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
+        });
+        // The element buffer belongs to the VAO, so bind that before replacing it.
+        gl.bindVertexArray(entry.vao);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+        gl.bindVertexArray(null);
+        entry.count = indices.length;
+        entry.version = volume.version;
+      }
+    }
+    for (const [id, { vao, buffers }] of this.#meshes) {
+      if (!live.has(id)) {
+        gl.deleteVertexArray(vao);
+        for (const b of buffers) gl.deleteBuffer(b);
+        this.#meshes.delete(id);
+      }
+    }
+  }
+
   /** With `passthrough`, the background is cleared to transparent so the camera feed shows through. */
   draw(frame: Frame, views: View[], framebuffer: WebGLFramebuffer | null, passthrough = false) {
     const gl = this.#gl;
     this.#sync(frame);
+    this.#syncMeshes(frame);
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     if (passthrough) gl.clearColor(0, 0, 0, 0);
     else gl.clearColor(0.06, 0.07, 0.09, 1);
@@ -187,6 +276,19 @@ export class Renderer {
     for (const v of views) {
       gl.viewport(v.viewport.x, v.viewport.y, v.viewport.width, v.viewport.height);
       const viewProj = multiply(v.projection, v.view);
+
+      // Volumes are opaque and depth-tested, so they can go first in any order.
+      gl.useProgram(this.#mesh);
+      gl.uniformMatrix4fv(gl.getUniformLocation(this.#mesh, "viewProj"), false, viewProj);
+      for (const { volume, placement } of frame.volumes) {
+        const entry = this.#meshes.get(volume.id)!;
+        if (entry.count === 0) continue;
+        const { center: c, orientation: q } = placement;
+        gl.uniform3f(gl.getUniformLocation(this.#mesh, "center"), c.x, c.y, c.z);
+        gl.uniform4f(gl.getUniformLocation(this.#mesh, "orientation"), q.x, q.y, q.z, q.w);
+        gl.bindVertexArray(entry.vao);
+        gl.drawElements(gl.TRIANGLES, entry.count, gl.UNSIGNED_INT, 0);
+      }
 
       gl.useProgram(this.#quad);
       gl.bindVertexArray(this.#quadVao);
