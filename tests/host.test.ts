@@ -354,6 +354,92 @@ Deno.test("terminating an app releases its surfaces and they leave the frame", a
   assertEquals(frame.quads.map((q) => q.surface.owner), [color]);
 });
 
+Deno.test("an app launched while running gets its own spot and takes clicks", async () => {
+  let changes = 0;
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load, {
+    onChange: () => changes++,
+  });
+  await host.launch("counter", await mod<AppModule>("counter"));
+  await host.launch("color", await mod<AppModule>("color"));
+  host.frame([]);
+  assertEquals(changes, 1);
+  host.frame([]);
+  assertEquals(changes, 1, "a frame with no lifecycle change reports none");
+
+  const third = await host.launch("counter", await mod<AppModule>("counter"));
+  const frame = host.frame([]);
+  assertEquals(changes, 2);
+  assertEquals(host.apps().map((a) => a.name), ["counter", "color", "counter"]);
+  const centers = frame.quads.map((q) => q.quad.center);
+  for (const [i, a] of centers.entries()) {
+    for (const b of centers.slice(i + 1)) {
+      assert(Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z) >= 0.8, "panels do not overlap");
+    }
+  }
+  const ray = rayTo(frame, host, third, ...PLUS);
+  host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, third).pixels), 8, "the new counter shows 1");
+});
+
+Deno.test("apps past the surface limit fault alone and the others keep running", async () => {
+  const { host, counter, faults } = await boot();
+  const extra = SURFACE_LIMITS.maxSurfaces - 2 + 1;
+  for (let i = 0; i < extra; i++) await host.launch("color", await mod<AppModule>("color"));
+  host.frame([]);
+  assertEquals(faults, ["color"], "only the one that found no room");
+  const frame = host.frame([]);
+  assertEquals(host.apps().length, SURFACE_LIMITS.maxSurfaces);
+  const ray = rayTo(frame, host, counter, ...PLUS);
+  host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
+Deno.test("a compositor replaced while running takes over at the next frame", async () => {
+  let changes = 0;
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load, {
+    onChange: () => changes++,
+  });
+  const counter = await host.launch("counter", await mod<AppModule>("counter"));
+  await host.launch("color", await mod<AppModule>("color"));
+  const side = host.frame([]);
+  assertEquals(changes, 1);
+
+  const replacing = host.replaceCompositor("compositor-vertical", await mod<CompositorModule>("compositor-vertical"));
+  await replacing;
+  assertEquals(host.compositorName, "compositor", "not before the frame");
+  const stacked = host.frame([]);
+  assertEquals(host.compositorName, "compositor-vertical");
+  assertEquals(changes, 2);
+  assertNotEquals(stacked.quads.map((q) => q.quad.center), side.quads.map((q) => q.quad.center));
+  assert(stacked.quads.every((q) => q.quad.center.x === 0), "stacked in one column");
+
+  const ray = rayTo(stacked, host, counter, ...PLUS);
+  host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
+Deno.test("replacing the compositor cancels the presses the old one left open", async () => {
+  const { host, counter, first } = await boot();
+  const before = surfaceOf(host, counter).pixels;
+  const ray = rayTo(first, host, counter, ...PLUS);
+  host.frame([ev(1, "down", ray)]);
+  assertNotEquals(surfaceOf(host, counter).pixels, before, "button shows pressed");
+
+  await host.replaceCompositor("compositor", await mod<CompositorModule>("compositor"));
+  host.frame([ev(1, "move", ray)]);
+  assertEquals(surfaceOf(host, counter).pixels, before, "released by the cancel");
+  host.frame([ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 12, "the up after it is no click");
+
+  // Presses that ended normally are not cancelled again by a later replacement.
+  host.frame([ev(1, "down", ray), ev(1, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+  const clicked = surfaceOf(host, counter).version;
+  await host.replaceCompositor("compositor", await mod<CompositorModule>("compositor"));
+  host.frame([]);
+  assertEquals(surfaceOf(host, counter).version, clicked, "nothing was delivered");
+});
+
 Deno.test("registry enforces sizes, quotas and ownership", () => {
   const r = new SurfaceRegistry();
   const a = r.newOwner();
@@ -568,6 +654,35 @@ Deno.test("a click on the cube's collider reaches only the cube, which repaints 
   const changed = [...after.mesh.colors].filter((c, i) => c !== before[i]).length;
   assertEquals(changed, 4 * 3, "four corners of one face, red green and blue");
   assertEquals(surfaceOf(host, counter).pixels, counterPixels, "the counter saw nothing");
+});
+
+Deno.test("replacing the compositor cancels a press on a volume too", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  const real = await mod<VolumeAppModule>("cube");
+  // The cube shows nothing for a press, so watch what reaches it.
+  const seen: string[] = [];
+  const spied: VolumeAppModule = {
+    async instantiate(getCore, imports) {
+      const exports = await real.instantiate(getCore, imports);
+      const inner = exports.volumeApplication;
+      return {
+        ...exports,
+        volumeApplication: {
+          onVolumePointer(event) {
+            seen.push(`${event.pointerId}:${event.phase}`);
+            inner.onVolumePointer(event);
+          },
+        },
+      };
+    },
+  };
+  await host.launch("cube", spied, "volume-app");
+  const [{ placement }] = host.frame([]).volumes;
+  const at = { origin: { x: 0, y: 0, z: 0 }, direction: placement.center };
+  host.frame([ev(1, "down", at)]);
+  await host.replaceCompositor("compositor", await mod<CompositorModule>("compositor"));
+  host.frame([]);
+  assertEquals(seen, ["1:down", "1:cancel"]);
 });
 
 Deno.test("input queue keeps edge order, then pose samples, and drops stale ups", () => {

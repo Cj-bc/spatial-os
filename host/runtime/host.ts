@@ -69,6 +69,7 @@ export interface TimedAppExports extends AppExports {
 export interface VolumeAppExports extends AppExports {
   volumeApplication: { onVolumePointer(event: VolumePointerEvent): void };
 }
+type CompositorInstance = { name: string; exports: CompositorExports & { _util: { stop(): void } } };
 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
 type TimedAppImports = SurfacesImport & { "spatial:system/clock": ReturnType<typeof bindClock> };
@@ -201,6 +202,43 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
 export interface HostEvents {
   /** A component misbehaved. The host has already contained it. */
   onFault?(what: string, error: unknown): void;
+  /** Apps started or stopped, or the compositor was replaced, at the start of this frame. */
+  onChange?(): void;
+}
+
+/**
+ * Presses delivered and not yet ended, by pointer and then by app, with the last event
+ * each app got for it.
+ */
+class Presses<E extends { pointerId: number; phase: PointerEvent["phase"] }> {
+  readonly #open = new Map<number, Map<OwnerId, E>>();
+
+  track(owner: OwnerId, event: E) {
+    const owners = this.#open.get(event.pointerId);
+    if (event.phase === "down") {
+      if (owners) owners.set(owner, event);
+      else this.#open.set(event.pointerId, new Map([[owner, event]]));
+    } else if (event.phase === "move") {
+      if (owners?.has(owner)) owners.set(owner, event);
+    } else {
+      owners?.delete(owner);
+    }
+    if (owners?.size === 0) this.#open.delete(event.pointerId);
+  }
+
+  forget(owner: OwnerId) {
+    for (const [pointer, owners] of this.#open) {
+      owners.delete(owner);
+      if (owners.size === 0) this.#open.delete(pointer);
+    }
+  }
+
+  /** Every open press, which are then forgotten. */
+  drain(): [OwnerId, E][] {
+    const open = [...this.#open.values()].flatMap((owners) => [...owners]);
+    this.#open.clear();
+    return open;
+  }
 }
 
 export class Host {
@@ -208,19 +246,20 @@ export class Host {
   readonly #apps = new Map<OwnerId, App>();
   /** Lifecycle changes wait for the next frame so no component sees them mid-frame. */
   #lifecycle: (() => void)[] = [];
-  #compositor: CompositorExports["compositor"];
+  #compositor: CompositorInstance;
+  /**
+   * Presses the compositor has started and not yet ended, on panels and on volumes. Kept
+   * so the host can cancel them when the compositor that knows about them goes away.
+   */
+  readonly #pressed = new Presses<PointerEvent>();
+  readonly #pressedVolumes = new Presses<VolumePointerEvent>();
   #loadCore: CoreLoader;
   #events: HostEvents;
   #clock: HostClock;
   /** The wall-clock second of the last tick. Timed apps are ticked when it changes. */
   #lastSecond: number;
 
-  private constructor(
-    compositor: CompositorExports["compositor"],
-    loadCore: CoreLoader,
-    events: HostEvents,
-    clock: HostClock,
-  ) {
+  private constructor(compositor: CompositorInstance, loadCore: CoreLoader, events: HostEvents, clock: HostClock) {
     this.#compositor = compositor;
     this.#loadCore = loadCore;
     this.#events = events;
@@ -237,7 +276,32 @@ export class Host {
     clock: HostClock = systemClock,
   ) {
     const exports = await compositor.instantiate((p) => loadCore(name, p), {});
-    return new Host(exports.compositor, loadCore, events, clock);
+    return new Host({ name, exports }, loadCore, events, clock);
+  }
+
+  /** Name of the compositor in use. A replacement shows here once it has taken over. */
+  get compositorName(): string {
+    return this.#compositor.name;
+  }
+
+  /**
+   * Instantiates another compositor now; it takes over at the start of the next frame.
+   * It starts with none of the old one's state, so panels go back to its initial
+   * layout, and presses and drags in progress end. Apps get a cancel for every press
+   * the old compositor had delivered and not ended.
+   */
+  async replaceCompositor(name: string, module: CompositorModule): Promise<void> {
+    const exports = await module.instantiate((p) => this.#loadCore(name, p), {});
+    this.#lifecycle.push(() => {
+      const old = this.#compositor;
+      this.#compositor = { name, exports };
+      this.#cancelPresses();
+      try {
+        old.exports._util.stop();
+      } catch (e) {
+        this.#events.onFault?.(old.name, e);
+      }
+    });
   }
 
   /**
@@ -292,6 +356,8 @@ export class Host {
     this.#lifecycle.push(() => {
       const app = this.#apps.get(owner);
       this.#apps.delete(owner);
+      this.#pressed.forget(owner);
+      this.#pressedVolumes.forget(owner);
       try {
         app?.exports._util.stop();
       } finally {
@@ -309,7 +375,9 @@ export class Host {
    * `planes` are the room's surfaces as the backend knows them, if any.
    */
   frame(input: SpatialEvent[], planes: Plane[] = []): Frame {
-    for (const change of this.#lifecycle.splice(0)) change();
+    const changes = this.#lifecycle.splice(0);
+    for (const change of changes) change();
+    if (changes.length) this.#events.onChange?.();
     this.#tick();
 
     const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
@@ -318,18 +386,25 @@ export class Host {
     const volumes = this.registry.volumes().map(({ id, size, collider }) => ({ id, size, collider }));
     let checked: ReturnType<typeof validateFrame>;
     try {
-      const result = this.#compositor.frame(surfaces, volumes, events, planes.slice(0, FRAME_LIMITS.maxPlanes));
+      const result = this.#compositor.exports.compositor.frame(
+        surfaces,
+        volumes,
+        events,
+        planes.slice(0, FRAME_LIMITS.maxPlanes),
+      );
       checked = validateFrame(result, this.registry, events);
     } catch (e) {
-      this.#events.onFault?.("compositor", e);
+      this.#events.onFault?.(this.#compositor.name, e);
       return EMPTY_FRAME;
     }
 
     for (const { owner, event } of checked.deliveries) {
+      this.#pressed.track(owner, event);
       const app = this.#apps.get(owner);
       if (app) this.#guard(app, () => app.exports.application.onPointer(event));
     }
     for (const { owner, event } of checked.volumeDeliveries) {
+      this.#pressedVolumes.track(owner, event);
       const app = this.#apps.get(owner);
       const handler = app?.exports.volumeApplication;
       if (app && handler) this.#guard(app, () => handler.onVolumePointer(event));
@@ -345,6 +420,23 @@ export class Host {
     for (const app of this.#apps.values()) {
       const ticker = app.ticker;
       if (ticker) this.#guard(app, () => ticker.tick());
+    }
+  }
+
+  /** Ends every open press, on a panel or a volume, with a cancel where it was last seen. */
+  #cancelPresses() {
+    const panels = this.#pressed.drain();
+    const volumes = this.#pressedVolumes.drain();
+    for (const [owner, last] of panels) {
+      const app = this.#apps.get(owner);
+      const event: PointerEvent = { ...last, phase: "cancel" };
+      if (app) this.#guard(app, () => app.exports.application.onPointer(event));
+    }
+    for (const [owner, last] of volumes) {
+      const app = this.#apps.get(owner);
+      const handler = app?.exports.volumeApplication;
+      const event: VolumePointerEvent = { ...last, phase: "cancel" };
+      if (app && handler) this.#guard(app, () => handler.onVolumePointer(event));
     }
   }
 
