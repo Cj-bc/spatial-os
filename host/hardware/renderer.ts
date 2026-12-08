@@ -46,12 +46,12 @@ const DEPTH_BIAS_RELATIVE = 0.03;
 const DEPTH_FADE_ABSOLUTE = 0.04;
 const DEPTH_FADE_RELATIVE = 0.04;
 /**
- * How much of the last frame's depth summary each frame keeps. Sensed depth at an outline flips
+ * How much of the last frame's share of wall each outline keeps. Sensed depth at an outline flips
  * between hand and wall from one frame to the next, and keeping some history turns that into a
  * steady blend. More is steadier but trails a moving outline longer.
  */
 const DEPTH_HISTORY = 0.7;
-/** A summary whose near and far depths both moved by more than this share starts over instead of trailing. */
+/** An outline whose near and far depths both moved by more than this share starts over instead of trailing. */
 const DEPTH_HISTORY_RESET = 0.15;
 
 export function multiply(a: Mat4, b: Mat4): Mat4 {
@@ -133,23 +133,35 @@ void main() {
   if (fresh) return;
   vec4 was = texelFetch(previous, ivec2(gl_FragCoord.xy), 0);
   bool hadOutline = was.y - was.x > reset * was.x;
-  if (hadOutline && !outline) {
-    // The outline wobbled off the block. If what is left is one of the two things it had, keep
-    // both and record which, so the blend moves towards it instead of towards a made-up share.
-    if (abs(mean - was.x) > reset * was.x && abs(mean - was.y) > reset * was.y) return;
-    summary = vec4(was.x, was.y, mean, clamp((mean - was.x) / (was.y - was.x), 0.0, 1.0));
-  } else if (outline && !hadOutline) {
-    // The outline wobbled onto the block: the same, from the other side.
-    if (abs(was.z - near) > reset * near && abs(was.z - far) > reset * far) return;
-    was = vec4(near, far, was.z, clamp((was.z - near) / (far - near), 0.0, 1.0));
-  } else if (outline) {
-    // Something that moved nearer or further shifts both clusters; an outline wobbling across the
-    // block shifts only one, and that is the flicker to smooth.
-    if (abs(was.x - near) > reset * near && abs(was.y - far) > reset * far) return;
-  } else if (abs(was.z - mean) > reset * mean) {
-    return;
+  const float keep = ${DEPTH_HISTORY.toFixed(4)};
+  if (outline) {
+    float wasShare;
+    if (hadOutline) {
+      // Something that moved nearer or further shifts both clusters; an outline wobbling across
+      // the block shifts only one, and that is the flicker to smooth.
+      if (abs(was.x - near) > reset * near && abs(was.y - far) > reset * far) return;
+      wasShare = was.w;
+    } else if (abs(was.z - near) <= reset * near) {
+      // The outline wobbled onto a block that held only the near thing,
+      wasShare = 0.0;
+    } else if (abs(was.z - far) <= reset * far) {
+      // or only the far thing.
+      wasShare = 1.0;
+    } else {
+      return;
+    }
+    summary.w = mix(summary.w, wasShare, keep);
+  } else if (hadOutline) {
+    // The outline wobbled off the block, or left it. Keep its two depths, with the share easing
+    // towards the one that is left, only until it has settled: kept longer, they would outlive
+    // what they measured and leave content half hidden behind a hand that has gone.
+    float target;
+    if (abs(mean - was.x) <= reset * was.x) target = 0.0;
+    else if (abs(mean - was.y) <= reset * was.y) target = 1.0;
+    else return;
+    float share = mix(target, was.w, keep);
+    if (abs(share - target) > 0.02) summary = vec4(was.x, was.y, mean, share);
   }
-  summary = mix(summary, was, ${DEPTH_HISTORY.toFixed(4)});
 }`;
 
 // Every content shader compares its own depth with the summary and fades by `visibility()`.
