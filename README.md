@@ -104,6 +104,13 @@ WebXR needs a secure context. Two ways to get one:
 
 Press **Enter VR**. Point with a controller or a pinching hand and select to press buttons.
 
+In passthrough, real things in front of a panel or volume hide it:
+
+- **Hands.** With hand tracking, each hand is covered by spheres at its 25 joints and along its bones and palm, grown 15% so no sliver of panel shows at the edge (`host/hardware/occlusion.ts`).
+- **The room.** If the browser grants `depth-sensing` with GPU depth, the headset's measured depth of the room hides what lies behind it. That depth is pushed back 4 cm first, so a panel stuck to a wall (1 cm off it) stays visible despite sensor noise.
+
+Both only write depth before the content is drawn. In the opaque `immersive-vr` fallback neither applies, since the room and hands cannot be seen there.
+
 ## Architecture
 
 ```
@@ -175,6 +182,9 @@ Measured on the dev machine (Windows 11, `wslc`, headless Edge with SwiftShader 
 | Quest 3 (Quest Browser, Enter VR) | **works on a real device**, confirmed by the author by hand. The three apps render in the headset and take input. |
 | Quest 3, dragging and turned panels | works. Passthrough also works. The drag gains and the tracking-loss grace period are **not tested yet**. |
 | Quest 3, snapping to Space Setup walls | **not tested yet.** The conversion from `XRPlane` assumes the plane space's +Y is its normal and its polygon lies in x-z, as the WebXR plane detection spec says; only unit tests cover it. |
+| `deno task test`: hand occlusion spheres cover every finger and the palm, skip bones with an untracked end, and treat zero-radius joints as untracked | pass |
+| Browser: the desktop still renders and clicks reach apps with the occlusion passes compiled in (headless Edge, SwiftShader) | pass (screenshots) |
+| Quest 3, hands and room hiding panels in passthrough | **not tested yet.** No automated check draws the depth passes. The room depth's sampling (texture layer per eye, no flip, window depth for the synced near and far) follows three.js and is unconfirmed on the device. |
 | Quest 3 details | **not recorded**: which input was tried (controller, hand pinch or both), USB or Wi-Fi, frame rate, and ray alignment. Fill these in the next time the headset is on. |
 
 The automated checks above run without a headset. CI runs the Rust and Deno tests and the build on every push and pull request, but not the browser check in `tests/browser/click.ts`. The Quest 3 result is a manual check, and nothing covers the XR path automatically. The workflow itself has not been run on GitHub yet.
