@@ -2,6 +2,7 @@
 // decides nothing about placement or hits. Desktop and XR share it; each supplies views.
 import type { Frame } from "../runtime/host.ts";
 import type { SurfaceId, VolumeId } from "../surfaces/registry.ts";
+import type { Decoration } from "../runtime/types.ts";
 import { axes, corners, LOOP } from "./math.ts";
 
 export type Mat4 = Float32Array;
@@ -167,6 +168,15 @@ void main() {
   gl_FragDepth = clamp((drawn.y / meters - drawn.x) * 0.5 + 0.5, 0.0, 1.0);
   color = vec4(0.0);
 }`;
+
+const DECORATION_TINTS: Record<Decoration["kind"], readonly [number, number, number]> = {
+  "handle": [0.25, 0.28, 0.36],
+  "handle-active": [1.0, 0.85, 0.2],
+  "snap-guide": [0.3, 0.8, 1.0],
+  "backdrop": [0.13, 0.14, 0.18],
+  "indicator": [0.93, 0.94, 0.97],
+  "indicator-dim": [0.42, 0.45, 0.52],
+};
 
 function program(gl: WebGL2RenderingContext, vs: string, fs: string) {
   const p = gl.createProgram()!;
@@ -403,9 +413,8 @@ export class Renderer {
       gl.uniformMatrix4fv(gl.getUniformLocation(this.#line, "viewProj"), false, viewProj);
       const tint = gl.getUniformLocation(this.#line, "tint");
       frame.decorations.forEach((d, i) => {
-        if (d.kind === "handle-active") gl.uniform4f(tint, 1.0, 0.85, 0.2, 1);
-        else if (d.kind === "snap-guide") gl.uniform4f(tint, 0.3, 0.8, 1.0, 1);
-        else gl.uniform4f(tint, 0.25, 0.28, 0.36, 1);
+        const [r, g, b] = DECORATION_TINTS[d.kind];
+        gl.uniform4f(tint, r, g, b, 1);
         gl.drawArrays(gl.TRIANGLE_STRIP, decorationBase + i * 4, 4);
       });
       gl.uniform4f(tint, 0.9, 0.9, 1.0, 1);

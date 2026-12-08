@@ -15,11 +15,13 @@ import {
 import type {
   Cursor,
   Decoration,
+  FrameContext,
   FrameResult,
   Plane,
   PointerEvent,
   Quad,
   Quat,
+  Screen,
   SpatialEvent,
   SurfaceInfo,
   VolumeInfo,
@@ -59,7 +61,13 @@ export interface AppExports {
 }
 export interface CompositorExports {
   compositor: {
-    frame(surfaces: SurfaceInfo[], volumes: VolumeInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult;
+    frame(
+      surfaces: SurfaceInfo[],
+      volumes: VolumeInfo[],
+      events: SpatialEvent[],
+      planes: Plane[],
+      context: FrameContext,
+    ): FrameResult;
   };
 }
 
@@ -122,6 +130,9 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
   if (result.decorations.length > FRAME_LIMITS.maxDecorations) throw new FrameError("too many decorations");
   if (result.volumes.length > VOLUME_LIMITS.maxVolumes) throw new FrameError("too many volumes");
   if (result.volumeDeliveries.length > 2 * events.length) throw new FrameError("too many volume deliveries");
+  if (result.dismissals.length > SURFACE_LIMITS.maxSurfaces + VOLUME_LIMITS.maxVolumes) {
+    throw new FrameError("too many dismissals");
+  }
 
   const seen = new Set<number>();
   const quads = result.quads.map((quad) => {
@@ -187,6 +198,14 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     }
   }
 
+  // Each names the app to stop by one of its surfaces or volumes; an app is stopped once.
+  const dismissed = new Set<OwnerId>();
+  for (const id of Array.from(result.dismissals)) {
+    const owned = registry.get(id as Surface["id"]) ?? registry.getVolume(id as Volume["id"]);
+    if (!owned) throw new FrameError(`dismissal of unknown surface or volume ${id}`);
+    dismissed.add(owned.owner);
+  }
+
   let focus: Surface | Volume | undefined;
   if (result.focus !== undefined) {
     focus = registry.get(result.focus as Surface["id"]) ?? registry.getVolume(result.focus as Volume["id"]);
@@ -196,6 +215,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     frame: { quads, volumes, cursors: result.cursors, focus, decorations: result.decorations } satisfies Frame,
     deliveries,
     volumeDeliveries,
+    dismissed: [...dismissed],
   };
 }
 
@@ -372,9 +392,15 @@ export class Host {
 
   /**
    * One frame: lifecycle, ticks, compositor, validation, delivery. Returns what to draw.
-   * `planes` are the room's surfaces as the backend knows them, if any.
+   * `planes` are the room's surfaces as the backend knows them, if any. `screen` is the
+   * flat display the frame is drawn on, if there is one, and `time` a monotonic clock in
+   * milliseconds for the compositor's animations.
    */
-  frame(input: SpatialEvent[], planes: Plane[] = []): Frame {
+  frame(
+    input: SpatialEvent[],
+    planes: Plane[] = [],
+    { screen, time = performance.now() }: { screen?: Screen; time?: number } = {},
+  ): Frame {
     const changes = this.#lifecycle.splice(0);
     for (const change of changes) change();
     if (changes.length) this.#events.onChange?.();
@@ -391,6 +417,7 @@ export class Host {
         volumes,
         events,
         planes.slice(0, FRAME_LIMITS.maxPlanes),
+        { time, screen },
       );
       checked = validateFrame(result, this.registry, events);
     } catch (e) {
@@ -409,6 +436,7 @@ export class Host {
       const handler = app?.exports.volumeApplication;
       if (app && handler) this.#guard(app, () => handler.onVolumePointer(event));
     }
+    for (const owner of checked.dismissed) this.terminate(owner);
     return checked.frame;
   }
 

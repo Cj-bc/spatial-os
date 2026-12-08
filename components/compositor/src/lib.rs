@@ -9,8 +9,8 @@ use exports::spatial::system::compositor::{
     Cursor, Decoration, DecorationKind, Delivery, FrameResult, Guest, VolumeDelivery,
 };
 use spatial::system::types::{
-    Plane, PlaneKind, PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent, SurfaceInfo, Vec3,
-    VolumeInfo, VolumePlacement, VolumePointerEvent,
+    FrameContext, Plane, PlaneKind, PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent,
+    SurfaceInfo, Vec3, VolumeInfo, VolumePlacement, VolumePointerEvent,
 };
 
 wit_bindgen::generate!({ world: "compositor-component", path: "../../wit" });
@@ -1231,6 +1231,8 @@ impl State {
             decorations,
             volumes: vols,
             volume_deliveries,
+            // Apps are closed from the page here, not by a gesture.
+            dismissals: Vec::new(),
         }
     }
 }
@@ -1247,6 +1249,9 @@ impl Guest for Component {
         volumes: Vec<VolumeInfo>,
         events: Vec<SpatialEvent>,
         planes: Vec<Plane>,
+        // This compositor places things in the room, not on a flat screen, and its
+        // motion follows the hand rather than a clock.
+        _context: FrameContext,
     ) -> FrameResult {
         STATE.with_borrow_mut(|s| {
             s.planes = planes;

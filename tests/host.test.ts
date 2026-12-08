@@ -232,6 +232,23 @@ Deno.test("replacement compositor changes placement with the same host", async (
   assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
 });
 
+Deno.test("a dismissal names an app by any of its surfaces or volumes, and stops it once", () => {
+  const r = new SurfaceRegistry();
+  const owner = r.newOwner();
+  const surface = r.create(owner, 4, 4);
+  const volume = r.createVolume(owner, { x: 0.3, y: 0.3, z: 0.3 });
+  const empty: FrameResult = {
+    quads: [],
+    deliveries: [],
+    cursors: [],
+    decorations: [],
+    volumes: [],
+    volumeDeliveries: [],
+    dismissals: new Uint32Array([surface, volume]),
+  };
+  assertEquals(validateFrame(empty, r, []).dismissed, [owner]);
+});
+
 Deno.test("a component with an unauthorized import does not instantiate", async () => {
   const { host } = await boot();
   const count = host.registry.all().length;
@@ -491,6 +508,7 @@ Deno.test("compositor output is validated before use", () => {
     decorations: [handle],
     volumes: [placement],
     volumeDeliveries: [volumeDelivery],
+    dismissals: [],
   };
   const input = [ev(1, "down")];
   validateFrame(ok, r, input);
@@ -542,6 +560,11 @@ Deno.test("compositor output is validated before use", () => {
     ["Infinite volume point", {
       ...ok,
       volumeDeliveries: [{ ...volumeDelivery, event: { ...volumeDelivery.event, point: v3(Infinity) } }],
+    }],
+    ["dismissal of an unknown surface", { ...ok, dismissals: [99] }],
+    ["too many dismissals", {
+      ...ok,
+      dismissals: Array(SURFACE_LIMITS.maxSurfaces + VOLUME_LIMITS.maxVolumes + 1).fill(id),
     }],
     ["NaN cursor", {
       ...ok,

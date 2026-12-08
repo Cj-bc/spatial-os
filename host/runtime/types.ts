@@ -58,13 +58,33 @@ export interface Cursor {
   end: Vec3;
   hit: boolean;
 }
-export type DecorationKind = "handle" | "handle-active" | "snap-guide";
+export type DecorationKind = "handle" | "handle-active" | "snap-guide" | "backdrop" | "indicator" | "indicator-dim";
 export interface Decoration {
   center: Vec3;
   orientation: Quat;
   width: number;
   height: number;
   kind: DecorationKind;
+}
+/**
+ * A flat display the reference space is shown on, such as a phone. Seen from `eye`, the
+ * rectangle at `center` covers exactly the visible picture; the pixel size is in CSS pixels.
+ */
+export interface Screen {
+  center: Vec3;
+  orientation: Quat;
+  width: number;
+  height: number;
+  pixelWidth: number;
+  pixelHeight: number;
+  eye: Vec3;
+}
+/** What the backend knows about a frame apart from its input. */
+export interface FrameContext {
+  /** Milliseconds on a clock that never goes back. */
+  time: number;
+  /** Absent in a headset. */
+  screen?: Screen;
 }
 /** A coarse triangle mesh for hit testing, in volume-local metres. */
 export interface Collider {
@@ -107,4 +127,6 @@ export interface FrameResult {
   decorations: Decoration[];
   volumes: VolumePlacement[];
   volumeDeliveries: VolumeDelivery[];
+  /** Surfaces or volumes whose apps the user asked to close. jco lowers the list to a Uint32Array. */
+  dismissals: ArrayLike<number>;
 }

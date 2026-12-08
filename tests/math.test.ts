@@ -1,5 +1,14 @@
-import { assert, assertEquals } from "@std/assert";
-import { axes, corners, LOOP, planeFromXR, quatFromAxes, STRIP } from "../host/hardware/math.ts";
+import { assert, assertAlmostEquals, assertEquals } from "@std/assert";
+import {
+  axes,
+  canvasScreen,
+  corners,
+  LOOP,
+  pixelRay,
+  planeFromXR,
+  quatFromAxes,
+  STRIP,
+} from "../host/hardware/math.ts";
 import type { Quat, Vec3 } from "../host/runtime/types.ts";
 
 const IDENTITY = { x: 0, y: 0, z: 0, w: 1 };
@@ -119,4 +128,17 @@ Deno.test("XR plane kinds come from the semantic label, or failing that from the
 Deno.test("strip and loop orders cover the same four corners", () => {
   const key = (o: readonly (readonly [number, number])[]) => o.map((p) => p.join(",")).sort();
   assertEquals(key(STRIP), key(LOOP));
+});
+
+Deno.test("the canvas screen is the rectangle the camera's pixel rays cross one metre out", () => {
+  const [w, h] = [390, 844];
+  const s = canvasScreen(w, h);
+  for (const [x, y] of [[0, 0], [w, h], [w / 4, (3 * h) / 4]]) {
+    const { direction: d } = pixelRay(x, y, w, h);
+    // The ray reaches the screen's plane (z = -1) where the screen puts pixel (x, y).
+    const at = { x: d.x / -d.z, y: d.y / -d.z };
+    assertAlmostEquals(at.x, s.center.x + (x / w - 0.5) * s.width, 1e-9);
+    assertAlmostEquals(at.y, s.center.y + (0.5 - y / h) * s.height, 1e-9);
+  }
+  assertEquals([s.pixelWidth, s.pixelHeight], [w, h]);
 });
