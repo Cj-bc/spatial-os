@@ -5,7 +5,8 @@ import type { Host } from "../runtime/host.ts";
 import type { Plane, Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
 import { planeFromXR } from "./math.ts";
-import type { Renderer } from "./renderer.ts";
+import { handSpheres, type Joint, type Sphere } from "./occlusion.ts";
+import type { Renderer, RoomDepth } from "./renderer.ts";
 
 // Minimal WebXR typing: only what this backend touches.
 interface XRRigidTransform {
@@ -15,6 +16,9 @@ interface XRRigidTransform {
 interface XRPose {
   transform: XRRigidTransform;
 }
+interface XRJointPose extends XRPose {
+  radius?: number;
+}
 interface XRView {
   projectionMatrix: Float32Array;
   transform: XRRigidTransform;
@@ -22,6 +26,19 @@ interface XRView {
 interface XRInputSource {
   handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
+  /** Joint spaces keyed by joint name, iterating in WebXR joint order. */
+  hand?: { values(): Iterable<unknown> };
+}
+/** WebXR depth sensing, GPU form: window-space depth in a texture array layer per view. */
+interface XRWebGLDepthInformation {
+  isValid?: boolean;
+  texture: WebGLTexture | null;
+  imageIndex?: number;
+  depthNear: number;
+  depthFar: number;
+}
+interface XRWebGLBinding {
+  getDepthInformation(view: XRView): XRWebGLDepthInformation | null;
 }
 /** WebXR plane detection. On Quest these are the room's surfaces from Space Setup. */
 interface XRPlane {
@@ -34,6 +51,7 @@ interface XRFrame {
   session: XRSession;
   detectedPlanes?: Iterable<XRPlane>;
   getPose(space: unknown, base: unknown): XRPose | undefined;
+  getJointPose?(joint: unknown, base: unknown): XRJointPose | undefined;
   getViewerPose(base: unknown): { views: XRView[] } | undefined;
 }
 interface XRInputSourceEvent extends Event {
@@ -47,8 +65,10 @@ interface XRWebGLLayer {
 interface XRSession extends EventTarget {
   inputSources: Iterable<XRInputSource>;
   visibilityState: string;
-  renderState: { baseLayer?: XRWebGLLayer };
-  updateRenderState(state: { baseLayer: XRWebGLLayer }): void;
+  renderState: { baseLayer?: XRWebGLLayer; depthNear: number; depthFar: number };
+  enabledFeatures?: readonly string[];
+  depthUsage?: string;
+  updateRenderState(state: { baseLayer?: XRWebGLLayer; depthNear?: number; depthFar?: number }): void;
   requestReferenceSpace(type: string): Promise<unknown>;
   requestAnimationFrame(cb: (t: number, frame: XRFrame) => void): number;
   end(): Promise<void>;
@@ -58,6 +78,7 @@ interface XRSystem {
   requestSession(mode: string, init: object): Promise<XRSession>;
 }
 declare const XRWebGLLayer: new (session: XRSession, gl: WebGL2RenderingContext) => XRWebGLLayer;
+declare const XRWebGLBinding: new (session: XRSession, gl: WebGL2RenderingContext) => XRWebGLBinding;
 
 export const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
 
@@ -79,15 +100,52 @@ export function poseRay(pose: XRPose): Ray {
 
 /** Starts an immersive session. Must be called from a user gesture. Resolves when it ends. */
 export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Renderer, input: InputQueue) {
+  // Real things hide panels only where the user sees the real world.
+  const passthrough = mode === "immersive-ar";
   const session = await xr!.requestSession(mode, {
     requiredFeatures: ["local"],
     // Planes need the user's Space Setup and their consent; without them there are none.
-    optionalFeatures: ["hand-tracking", "plane-detection"],
+    optionalFeatures: ["hand-tracking", "plane-detection", ...(passthrough ? ["depth-sensing"] : [])],
+    depthSensing: { usagePreference: ["gpu-optimized"], dataFormatPreference: [] },
   });
   await (gl as WebGL2RenderingContext & { makeXRCompatible(): Promise<void> }).makeXRCompatible();
   const layer = new XRWebGLLayer(session, gl);
   session.updateRenderState({ baseLayer: layer });
   const space = await session.requestReferenceSpace("local");
+  const depth = session.enabledFeatures?.includes("depth-sensing") && session.depthUsage === "gpu-optimized"
+    ? new XRWebGLBinding(session, gl)
+    : undefined;
+
+  /** The room's depth for each view, or none for a view the headset has no valid depth for. */
+  const roomOf = (views: XRView[]): (RoomDepth | undefined)[] => {
+    if (!depth) return [];
+    return views.map((view, i) => {
+      const info = depth.getDepthInformation(view);
+      if (!info || info.isValid === false || !info.texture) return undefined;
+      const { depthNear: near, depthFar: far } = info;
+      // The projection matrices must use the depth texture's planes. A change applies from the next frame.
+      if (session.renderState.depthNear !== near || session.renderState.depthFar !== far) {
+        session.updateRenderState({ depthNear: near, depthFar: far });
+      }
+      return { texture: info.texture, layer: info.imageIndex ?? i, near, far };
+    });
+  };
+
+  /** Spheres covering every tracked hand. */
+  const handsOf = (frame: XRFrame): Sphere[] => {
+    const spheres: Sphere[] = [];
+    for (const source of session.inputSources) {
+      if (!source.hand || !frame.getJointPose) continue;
+      const joints = [...source.hand.values()].map((joint): Joint | undefined => {
+        const pose = frame.getJointPose!(joint, space);
+        if (!pose) return undefined;
+        const m = pose.transform.matrix;
+        return { position: { x: m[12], y: m[13], z: m[14] }, radius: pose.radius ?? 0 };
+      });
+      spheres.push(...handSpheres(joints));
+    }
+    return spheres;
+  };
 
   // Session-local pointer IDs. A hand keeps its ID when the browser drops and recreates its
   // source after tracking loss, so a held press can resume; other sources get one per object.
@@ -144,15 +202,18 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     const viewer = frame.getViewerPose(space);
     const out = host.frame(input.drain(), planesOf(frame));
     if (!viewer) return;
+    const room = roomOf(viewer.views);
     renderer.draw(
       out,
-      viewer.views.map((v) => ({
+      viewer.views.map((v, i) => ({
         projection: v.projectionMatrix,
         view: v.transform.inverse.matrix,
         viewport: layer.getViewport(v),
+        room: room[i],
       })),
       layer.framebuffer,
-      mode === "immersive-ar",
+      passthrough,
+      passthrough ? handsOf(frame) : [],
     );
   };
   session.requestAnimationFrame(onFrame);
