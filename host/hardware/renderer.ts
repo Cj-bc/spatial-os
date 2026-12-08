@@ -6,13 +6,38 @@ import { axes, corners, LOOP } from "./math.ts";
 
 export type Mat4 = Float32Array;
 
+/**
+ * The headset's measured depth of the real world for one view, the user's hands included: a
+ * layer of a 2D array texture holding window-space depth under `projection`. The far plane may
+ * be infinite, so depth is converted through the matrix rather than through near and far.
+ */
+export interface SensedDepth {
+  texture: WebGLTexture;
+  layer: number;
+  /** Column-major projection the depth was written with. */
+  projection: Mat4;
+}
+
 export interface View {
   /** Column-major projection matrix. */
   projection: Mat4;
   /** Column-major world-to-eye matrix. */
   view: Mat4;
   viewport: { x: number; y: number; width: number; height: number };
+  /** When present, real things hide content behind them in this view. */
+  depth?: SensedDepth;
 }
+
+/**
+ * How far behind a measured surface it is taken to be: a surface `d` metres away is treated as
+ * `d * (1 + RELATIVE) + ABSOLUTE`. Sensed depth wobbles every frame, more so further away, and
+ * panels stuck to a wall sit only 1 cm off it, so without this they would flicker behind it.
+ * The values are the ones tuned on a Quest 3 in the webxr-fable-demo project.
+ */
+const DEPTH_BIAS_ABSOLUTE = 0.02;
+const DEPTH_BIAS_RELATIVE = 0.03;
+/** How far, in pixels, around each pixel the depth pass also looks, keeping the furthest value. */
+const DEPTH_TAP_RADIUS = 4;
 
 export function multiply(a: Mat4, b: Mat4): Mat4 {
   const out = new Float32Array(16);
@@ -100,6 +125,49 @@ uniform vec4 tint;
 out vec4 color;
 void main() { color = tint; }`;
 
+// The sensed depth is written without colour, so content behind a real thing fails the depth
+// test and the camera feed shows through.
+const DEPTH_VS = `#version 300 es
+void main() {
+  // One triangle that covers the viewport: (-1,-1), (3,-1), (-1,3).
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const DEPTH_FS = `#version 300 es
+precision highp float;
+precision highp sampler2DArray;
+uniform sampler2DArray depth;
+uniform float layer;
+uniform vec4 viewport;
+// The z coefficients (elements 10 and 14) of the projection the depth was written with, and of
+// the one content is drawn with. They turn window depth into metres and back, finite far or not.
+uniform vec2 sensed;
+uniform vec2 drawn;
+out vec4 color;
+float sensedAt(vec2 pixel) {
+  vec2 uv = (pixel - viewport.xy) / viewport.zw;
+  return texture(depth, vec3(uv, layer)).r;
+}
+void main() {
+  // The furthest of a few neighbours: at a real thing's outline the depth flips between near and
+  // far, and leaning far makes that read as content showing slightly past the edge, not flicker.
+  vec2 p = gl_FragCoord.xy;
+  const float r = ${DEPTH_TAP_RADIUS.toFixed(1)};
+  float w = sensedAt(p);
+  w = max(w, sensedAt(p + vec2(r, r)));
+  w = max(w, sensedAt(p + vec2(-r, r)));
+  w = max(w, sensedAt(p + vec2(r, -r)));
+  w = max(w, sensedAt(p + vec2(-r, -r)));
+  // Zero means no measurement (or a texture that cannot be sampled). Taken at face value it would
+  // put a real thing at the near plane and hide everything, so leave such a pixel unoccluded.
+  if (w <= 0.0) discard;
+  float meters = sensed.y / min(w * 2.0 - 1.0 + sensed.x, -1e-6);
+  meters = meters * (1.0 + ${DEPTH_BIAS_RELATIVE.toFixed(4)}) + ${DEPTH_BIAS_ABSOLUTE.toFixed(4)};
+  gl_FragDepth = clamp((drawn.y / meters - drawn.x) * 0.5 + 0.5, 0.0, 1.0);
+  color = vec4(0.0);
+}`;
+
 function program(gl: WebGL2RenderingContext, vs: string, fs: string) {
   const p = gl.createProgram()!;
   for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
@@ -122,6 +190,8 @@ export class Renderer {
   #lineVao: WebGLVertexArrayObject;
   #lineBuffer: WebGLBuffer;
   #mesh: WebGLProgram;
+  #depth: WebGLProgram;
+  #depthVao: WebGLVertexArrayObject;
   #textures = new Map<SurfaceId, { texture: WebGLTexture; version: number }>();
   #meshes = new Map<
     VolumeId,
@@ -149,7 +219,28 @@ export class Renderer {
     const position = gl.getAttribLocation(this.#line, "position");
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 3, gl.FLOAT, false, 0, 0);
+
+    this.#depth = program(gl, DEPTH_VS, DEPTH_FS);
+    this.#depthVao = gl.createVertexArray()!;
     gl.bindVertexArray(null);
+  }
+
+  /** Writes the sensed depth of real things, the hands included, without colour, so content behind them is not drawn. */
+  #occlude(depth: SensedDepth, viewport: View["viewport"], drawn: Mat4) {
+    const gl = this.#gl;
+    const p = this.#depth;
+    gl.colorMask(false, false, false, false);
+    gl.useProgram(p);
+    gl.bindVertexArray(this.#depthVao);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, depth.texture);
+    gl.uniform1f(gl.getUniformLocation(p, "layer"), depth.layer);
+    gl.uniform4f(gl.getUniformLocation(p, "viewport"), viewport.x, viewport.y, viewport.width, viewport.height);
+    gl.uniform2f(gl.getUniformLocation(p, "sensed"), depth.projection[10], depth.projection[14]);
+    gl.uniform2f(gl.getUniformLocation(p, "drawn"), drawn[10], drawn[14]);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+    // The texture is the browser's and only valid this frame; do not keep it bound.
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+    gl.colorMask(true, true, true, true);
   }
 
   /** Uploads changed surfaces and drops textures for surfaces no longer drawn. */
@@ -243,7 +334,10 @@ export class Renderer {
     }
   }
 
-  /** With `passthrough`, the background is cleared to transparent so the camera feed shows through. */
+  /**
+   * With `passthrough`, the background is cleared to transparent so the camera feed shows
+   * through. Content behind a real thing in a view's sensed `depth` is hidden.
+   */
   draw(frame: Frame, views: View[], framebuffer: WebGLFramebuffer | null, passthrough = false) {
     const gl = this.#gl;
     this.#sync(frame);
@@ -276,6 +370,7 @@ export class Renderer {
     for (const v of views) {
       gl.viewport(v.viewport.x, v.viewport.y, v.viewport.width, v.viewport.height);
       const viewProj = multiply(v.projection, v.view);
+      if (v.depth) this.#occlude(v.depth, v.viewport, v.projection);
 
       // Volumes are opaque and depth-tested, so they can go first in any order.
       gl.useProgram(this.#mesh);

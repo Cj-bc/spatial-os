@@ -5,7 +5,7 @@ import type { Host } from "../runtime/host.ts";
 import type { Plane, Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
 import { planeFromXR } from "./math.ts";
-import type { Renderer } from "./renderer.ts";
+import type { Renderer, SensedDepth } from "./renderer.ts";
 
 // Minimal WebXR typing: only what this backend touches.
 interface XRRigidTransform {
@@ -22,6 +22,22 @@ interface XRView {
 interface XRInputSource {
   handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
+}
+/**
+ * WebXR depth sensing, GPU form: window-space depth in a texture array layer per view. On
+ * Quest the user's hands are in it too, unless an app asks for them to be removed.
+ */
+interface XRWebGLDepthInformation {
+  isValid?: boolean;
+  texture: WebGLTexture | null;
+  imageIndex?: number;
+  /** The projection the depth was written with, when it differs from the view's. */
+  projectionMatrix?: Float32Array;
+  depthNear: number;
+  depthFar: number;
+}
+interface XRWebGLBinding {
+  getDepthInformation(view: XRView): XRWebGLDepthInformation | null;
 }
 /** WebXR plane detection. On Quest these are the room's surfaces from Space Setup. */
 interface XRPlane {
@@ -47,8 +63,10 @@ interface XRWebGLLayer {
 interface XRSession extends EventTarget {
   inputSources: Iterable<XRInputSource>;
   visibilityState: string;
-  renderState: { baseLayer?: XRWebGLLayer };
-  updateRenderState(state: { baseLayer: XRWebGLLayer }): void;
+  renderState: { baseLayer?: XRWebGLLayer; depthNear: number; depthFar: number };
+  enabledFeatures?: readonly string[];
+  depthUsage?: string;
+  updateRenderState(state: { baseLayer?: XRWebGLLayer; depthNear?: number; depthFar?: number }): void;
   requestReferenceSpace(type: string): Promise<unknown>;
   requestAnimationFrame(cb: (t: number, frame: XRFrame) => void): number;
   end(): Promise<void>;
@@ -58,6 +76,7 @@ interface XRSystem {
   requestSession(mode: string, init: object): Promise<XRSession>;
 }
 declare const XRWebGLLayer: new (session: XRSession, gl: WebGL2RenderingContext) => XRWebGLLayer;
+declare const XRWebGLBinding: new (session: XRSession, gl: WebGL2RenderingContext) => XRWebGLBinding;
 
 export const xr = (navigator as Navigator & { xr?: XRSystem }).xr;
 
@@ -79,15 +98,42 @@ export function poseRay(pose: XRPose): Ray {
 
 /** Starts an immersive session. Must be called from a user gesture. Resolves when it ends. */
 export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Renderer, input: InputQueue) {
+  // Real things hide panels only where the user sees the real world.
+  const passthrough = mode === "immersive-ar";
   const session = await xr!.requestSession(mode, {
     requiredFeatures: ["local"],
     // Planes need the user's Space Setup and their consent; without them there are none.
-    optionalFeatures: ["hand-tracking", "plane-detection"],
+    optionalFeatures: ["hand-tracking", "plane-detection", ...(passthrough ? ["depth-sensing"] : [])],
+    depthSensing: { usagePreference: ["gpu-optimized"], dataFormatPreference: [] },
   });
   await (gl as WebGL2RenderingContext & { makeXRCompatible(): Promise<void> }).makeXRCompatible();
   const layer = new XRWebGLLayer(session, gl);
   session.updateRenderState({ baseLayer: layer });
   const space = await session.requestReferenceSpace("local");
+  const binding = session.enabledFeatures?.includes("depth-sensing") && session.depthUsage === "gpu-optimized"
+    ? new XRWebGLBinding(session, gl)
+    : undefined;
+
+  /** The sensed depth for each view, or none for a view the headset has no valid depth for. */
+  const depthOf = (views: XRView[]): (SensedDepth | undefined)[] => {
+    if (!binding) return [];
+    return views.map((view, i) => {
+      const info = binding.getDepthInformation(view);
+      if (!info || info.isValid === false || !info.texture) return undefined;
+      const { depthNear: near, depthFar: far } = info;
+      // Draw with the depth texture's planes, as three.js does, so a view's projection also
+      // describes its depth when the depth carries none of its own. The far plane may be
+      // infinite. A change applies from the next frame.
+      if (near > 0 && far > near && (session.renderState.depthNear !== near || session.renderState.depthFar !== far)) {
+        session.updateRenderState({ depthNear: near, depthFar: far });
+      }
+      return {
+        texture: info.texture,
+        layer: info.imageIndex ?? i,
+        projection: info.projectionMatrix ?? view.projectionMatrix,
+      };
+    });
+  };
 
   // Session-local pointer IDs. A hand keeps its ID when the browser drops and recreates its
   // source after tracking loss, so a held press can resume; other sources get one per object.
@@ -144,15 +190,17 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     const viewer = frame.getViewerPose(space);
     const out = host.frame(input.drain(), planesOf(frame));
     if (!viewer) return;
+    const depth = depthOf(viewer.views);
     renderer.draw(
       out,
-      viewer.views.map((v) => ({
+      viewer.views.map((v, i) => ({
         projection: v.projectionMatrix,
         view: v.transform.inverse.matrix,
         viewport: layer.getViewport(v),
+        depth: depth[i],
       })),
       layer.framebuffer,
-      mode === "immersive-ar",
+      passthrough,
     );
   };
   session.requestAnimationFrame(onFrame);
