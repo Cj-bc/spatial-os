@@ -38,7 +38,16 @@ const APPS: Record<string, CatalogApp> = {
 };
 
 const status = document.getElementById("status")!;
-const log = (msg: string) => (status.textContent = msg);
+let calm: ReturnType<typeof setTimeout> | undefined;
+/** Shows a message in the status line. "ready" stays in the text, for scripts that wait on it,
+ * but is not shown: only messages worth reading take up the screen. A message given a
+ * lifetime in milliseconds goes back to "ready" after it. */
+const log = (msg: string, lifetime?: number) => {
+  clearTimeout(calm);
+  status.textContent = msg;
+  status.hidden = msg === "ready";
+  if (lifetime !== undefined) calm = setTimeout(() => log("ready"), lifetime);
+};
 
 /** A touch screen too small for floating panels. */
 const phone = matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 600;
@@ -101,7 +110,7 @@ if (stored() === null && await xrSupported()) {
         console.warn("XR is not available here", e);
         enter.hidden = true;
         stored("1");
-        log("VR is not available on this device");
+        log("VR is not available on this device", 4000);
       } else {
         log(`XR failed: ${e}`);
       }
