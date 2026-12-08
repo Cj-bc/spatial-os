@@ -104,7 +104,7 @@ WebXR needs a secure context. Two ways to get one:
 
 Press **Enter VR**. Point with a controller or a pinching hand and select to press buttons.
 
-In passthrough, real things in front of a panel or volume hide it, the user's hands included. If the browser grants `depth-sensing` with GPU depth, the headset's measured depth is written to the depth buffer, without colour, before the content is drawn. Quest's depth includes the hands, so they need no separate treatment. That depth is pushed back 4 cm first, so a panel stuck to a wall (1 cm off it) stays visible despite sensor noise. In the opaque `immersive-vr` fallback it does not apply, since the real world cannot be seen there.
+In passthrough, real things in front of a panel or volume hide it, the user's hands included. If the browser grants `depth-sensing` with GPU depth, the headset's measured depth is written to the depth buffer, without colour, before the content is drawn. Quest's depth includes the hands, so they need no separate treatment. Each measured surface is taken to be 3% plus 2 cm further away than measured, and the furthest of a few neighbouring pixels is used, so a panel stuck to a wall (1 cm off it) stays visible despite sensor noise. These values come from webxr-fable-demo, where they were tuned on a Quest 3. In the opaque `immersive-vr` fallback it does not apply, since the real world cannot be seen there.
 
 ## Architecture
 
