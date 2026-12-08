@@ -136,11 +136,27 @@
         border-radius: 8px;
         background: rgb(20 23 32 / 0.95);
       }
+      /* The button keeps its place at the right edge. A long status, such as an error,
+         wraps upward to its left and never reaches the menu button. */
       #bar {
         left: auto;
         right: 12px;
         min-height: 32px;
+        max-width: calc(100% - 124px);
+        flex-direction: row-reverse;
+        align-items: flex-end;
         font-size: 12px;
+      }
+      #bar button {
+        flex: none;
+        white-space: nowrap;
+      }
+      #status {
+        padding: 4px 8px;
+        border-radius: 6px;
+        background: rgb(20 23 32 / 0.85);
+        text-align: right;
+        overflow-wrap: anywhere;
       }
     }
     </style>
