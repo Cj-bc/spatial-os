@@ -34,8 +34,10 @@ const vp =
 // Project a point on the z=-2 plane through the desktop camera (60 degree vertical FOV).
 const t = Math.tan(Math.PI / 6);
 const at = (X: number, Y: number) => [vp[0] / 2 * (1 + X / 2 / (t * vp[0] / vp[1])), vp[1] / 2 * (1 - Y / 2 / t)];
-const plus = at(-0.5, -0.2);
-const blue = at(0.5 + (157 / 256 - 0.5) * 0.8, (0.5 - 212 / 256) * 0.8);
+// Three 0.8 m panels 1 m apart: counter at x=-1, color at 0, clock at +1. The "+" sits on
+// the counter's center column, so the counter's turn toward the origin does not move it.
+const plus = at(-1, -0.2);
+const blue = at((157 / 256 - 0.5) * 0.8, (0.5 - 212 / 256) * 0.8);
 console.log("viewport", vp, "plus", plus, "blue", blue);
 await click(plus[0], plus[1]);
 await click(plus[0], plus[1]);

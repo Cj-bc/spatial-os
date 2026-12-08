@@ -2,11 +2,12 @@
 // and bundles the web page into dist/. Run inside the dev container: `deno task build`.
 import { transpile } from "@bytecodealliance/jco-transpile";
 
-type World = "app" | "compositor";
+type World = "app" | "timed-app" | "compositor";
 
 /** Imports each world may have. Anything else fails the build. */
 export const ALLOWED_IMPORTS: Record<World, readonly string[]> = {
   app: ["spatial:system/surfaces"],
+  "timed-app": ["spatial:system/surfaces", "spatial:system/clock"],
   compositor: [],
 };
 
@@ -20,6 +21,7 @@ interface Spec {
 export const COMPONENTS: Spec[] = [
   { name: "counter", crate: "counter", world: "app" },
   { name: "color", crate: "color", world: "app" },
+  { name: "clock", crate: "clock", world: "timed-app" },
   { name: "compositor", crate: "compositor", world: "compositor" },
   { name: "compositor-vertical", crate: "compositor", world: "compositor", features: ["vertical"] },
 ];

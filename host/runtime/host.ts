@@ -1,6 +1,7 @@
 // Trusted host runtime. Instantiates components with explicit per-instance imports,
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
+import { bindClock, currentSecond, type HostClock, systemClock } from "./clock.ts";
 import { bindSurfaces, type OwnerId, type Surface, SURFACE_LIMITS, SurfaceRegistry } from "../surfaces/registry.ts";
 import type {
   Cursor,
@@ -43,15 +44,27 @@ export interface CompositorExports {
   compositor: { frame(surfaces: SurfaceInfo[], events: SpatialEvent[], planes: Plane[]): FrameResult };
 }
 
+export interface TimedAppExports extends AppExports {
+  ticker: { tick(): void };
+}
+
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
+type TimedAppImports = SurfacesImport & { "spatial:system/clock": ReturnType<typeof bindClock> };
 export type AppModule = ComponentModule<SurfacesImport, AppExports>;
+/** A `timed-app` component: an app that also gets the wall clock and is ticked each second. */
+export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
 // The compositor world imports nothing, so it gets an empty import object.
 export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
+
+/** The worlds an app can be built for. Each has its own import allowlist in scripts/build.ts. */
+export type AppWorld = "app" | "timed-app";
 
 export interface App {
   readonly name: string;
   readonly owner: OwnerId;
   readonly exports: AppExports & { _util: { stop(): void } };
+  /** Present only for `timed-app` components. */
+  readonly ticker?: TimedAppExports["ticker"];
 }
 
 /** A frame the backend can draw. Every ID in it refers to a live surface. */
@@ -143,25 +156,64 @@ export class Host {
   #compositor: CompositorExports["compositor"];
   #loadCore: CoreLoader;
   #events: HostEvents;
+  #clock: HostClock;
+  /** The wall-clock second of the last tick. Timed apps are ticked when it changes. */
+  #lastSecond: number;
 
-  private constructor(compositor: CompositorExports["compositor"], loadCore: CoreLoader, events: HostEvents) {
+  private constructor(
+    compositor: CompositorExports["compositor"],
+    loadCore: CoreLoader,
+    events: HostEvents,
+    clock: HostClock,
+  ) {
     this.#compositor = compositor;
     this.#loadCore = loadCore;
     this.#events = events;
+    this.#clock = clock;
+    this.#lastSecond = currentSecond(clock);
   }
 
-  static async create(name: string, compositor: CompositorModule, loadCore: CoreLoader, events: HostEvents = {}) {
+  /** `clock` is where `timed-app` components read the time; tests pass a fake one. */
+  static async create(
+    name: string,
+    compositor: CompositorModule,
+    loadCore: CoreLoader,
+    events: HostEvents = {},
+    clock: HostClock = systemClock,
+  ) {
     const exports = await compositor.instantiate((p) => loadCore(name, p), {});
-    return new Host(exports.compositor, loadCore, events);
+    return new Host(exports.compositor, loadCore, events, clock);
   }
 
-  /** Instantiates an app now; it is initialized at the start of the next frame. */
-  async launch(name: string, module: AppModule): Promise<OwnerId> {
+  /**
+   * Instantiates an app now; it is initialized at the start of the next frame.
+   * Only a `timed-app` launch grants `spatial:system/clock`. A component that imports it
+   * but is launched as a plain `app` fails to instantiate.
+   */
+  launch(name: string, module: AppModule, world?: "app"): Promise<OwnerId>;
+  launch(name: string, module: TimedAppModule, world: "timed-app"): Promise<OwnerId>;
+  async launch(name: string, module: AppModule | TimedAppModule, world: AppWorld = "app"): Promise<OwnerId> {
     const owner = this.registry.newOwner();
-    const imports = { "spatial:system/surfaces": bindSurfaces(this.registry, owner) };
-    const exports = await module.instantiate((p) => this.#loadCore(name, p), imports);
+    const loader = (p: string) => this.#loadCore(name, p);
+    const surfaces = bindSurfaces(this.registry, owner);
+    let exports: App["exports"];
+    let ticker: App["ticker"];
+    if (world === "timed-app") {
+      const timed = await (module as TimedAppModule).instantiate(loader, {
+        "spatial:system/surfaces": surfaces,
+        "spatial:system/clock": bindClock(this.#clock),
+      });
+      if (typeof timed.ticker?.tick !== "function") {
+        timed._util.stop();
+        throw new TypeError(`${name} does not export spatial:system/ticker`);
+      }
+      exports = timed;
+      ticker = timed.ticker;
+    } else {
+      exports = await (module as AppModule).instantiate(loader, { "spatial:system/surfaces": surfaces });
+    }
     this.#lifecycle.push(() => {
-      const app = { name, owner, exports };
+      const app: App = { name, owner, exports, ticker };
       this.#apps.set(owner, app);
       this.#guard(app, () => exports.application.init());
     });
@@ -186,11 +238,12 @@ export class Host {
   }
 
   /**
-   * One frame: lifecycle, compositor, validation, delivery. Returns what to draw.
+   * One frame: lifecycle, ticks, compositor, validation, delivery. Returns what to draw.
    * `planes` are the room's surfaces as the backend knows them, if any.
    */
   frame(input: SpatialEvent[], planes: Plane[] = []): Frame {
     for (const change of this.#lifecycle.splice(0)) change();
+    this.#tick();
 
     const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
     const surfaces = this.registry.all().map(({ id, width, height }) => ({ id, width, height }));
@@ -207,6 +260,17 @@ export class Host {
       if (app) this.#guard(app, () => app.exports.application.onPointer(event));
     }
     return checked.frame;
+  }
+
+  /** Ticks every timed app once if the wall-clock second has changed since the last tick. */
+  #tick() {
+    const second = currentSecond(this.#clock);
+    if (second === this.#lastSecond) return;
+    this.#lastSecond = second;
+    for (const app of this.#apps.values()) {
+      const ticker = app.ticker;
+      if (ticker) this.#guard(app, () => ticker.tick());
+    }
   }
 
   /** Runs a call into an app; a trap or rejected host call terminates that app only. */

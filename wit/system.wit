@@ -60,10 +60,33 @@ interface surfaces {
     }
 }
 
+/// Wall-clock time. Only components built for the `timed-app` world can import it.
+interface clock {
+    /// A point in time as seconds and nanoseconds since the Unix epoch (1970-01-01T00:00:00Z).
+    record datetime { seconds: s64, nanoseconds: u32 }
+
+    /// The current time. It is not monotonic: it can jump when the system clock is set.
+    /// The host may coarsen it; see the README for the current resolution.
+    now: func() -> datetime;
+
+    /// The offset of the user's local time from UTC at `when`, in seconds east of UTC,
+    /// daylight saving included. Local time is `when.seconds + utc-offset(when)`.
+    /// A `when` the host cannot represent is a rejected call.
+    utc-offset: func(when: datetime) -> s32;
+}
+
 interface application {
     use types.{pointer-event};
     init: func();
     on-pointer: func(event: pointer-event);
+}
+
+/// Exported by `timed-app` components so they can redraw as time passes.
+interface ticker {
+    /// Called once at the start of each frame in which the wall-clock second has changed
+    /// since the previous call, before the compositor runs. Frames can be skipped, so
+    /// consecutive calls can be more than a second apart.
+    tick: func();
 }
 
 interface compositor {
@@ -109,6 +132,13 @@ interface compositor {
 world app {
     import surfaces;
     export application;
+}
+
+/// An app that also reads the wall clock.
+world timed-app {
+    include app;
+    import clock;
+    export ticker;
 }
 
 world compositor-component {

@@ -3,6 +3,7 @@
 import { assert, assertEquals, assertNotEquals, assertRejects, assertThrows } from "@std/assert";
 import { GRACE_MS, InputQueue } from "../host/hardware/input.ts";
 import { axes } from "../host/hardware/math.ts";
+import { bindClock, ClockError, type HostClock } from "../host/runtime/clock.ts";
 import {
   type AppModule,
   type CompositorModule,
@@ -10,6 +11,7 @@ import {
   FrameError,
   FRAME_LIMITS,
   Host,
+  type TimedAppModule,
   validateFrame,
 } from "../host/runtime/host.ts";
 import type { FrameResult, Plane, Ray, SpatialEvent, Vec3 } from "../host/runtime/types.ts";
@@ -234,6 +236,83 @@ Deno.test("a component with an unauthorized import does not instantiate", async 
   await assertRejects(() => host.launch("rogue", rogue), TypeError, "test:fixtures/steal");
   host.frame([]);
   assertEquals(host.registry.all().length, count);
+});
+
+/** A clock the test moves by hand. `ms` is UTC; `offset` is seconds east of UTC. */
+function fakeClock(ms: number, offset = 0): HostClock & { ms: number; offset: number } {
+  return {
+    ms,
+    offset,
+    now() {
+      return this.ms;
+    },
+    utcOffset() {
+      return this.offset;
+    },
+  };
+}
+
+/** 2026-12-07T00:00:00Z */
+const DEC_7 = 1_796_601_600_000;
+
+async function bootClock(clock: HostClock) {
+  const faults: string[] = [];
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load, {
+    onFault: (who) => faults.push(who),
+  }, clock);
+  const owner = await host.launch("clock", await mod<TimedAppModule>("clock"), "timed-app");
+  host.frame([]);
+  return { host, owner, faults };
+}
+
+Deno.test("the clock app redraws once each new second and not in between", async () => {
+  const clock = fakeClock(DEC_7 + 100);
+  const { host, owner, faults } = await bootClock(clock);
+  const first = surfaceOf(host, owner);
+  const [v0, p0] = [first.version, first.pixels];
+
+  clock.ms += 800;
+  host.frame([]);
+  assertEquals(surfaceOf(host, owner).version, v0, "same second, no tick");
+
+  clock.ms += 200;
+  host.frame([]);
+  assertEquals(surfaceOf(host, owner).version, v0 + 1, "next second ticks once");
+  assertNotEquals(surfaceOf(host, owner).pixels, p0, "the seconds changed");
+  host.frame([]);
+  assertEquals(surfaceOf(host, owner).version, v0 + 1);
+  assertEquals(faults, []);
+});
+
+Deno.test("the clock app shows local time: the UTC offset is applied", async () => {
+  // 00:00 UTC seen from UTC+9 is the same wall time as 09:00 UTC seen from UTC.
+  const tokyo = await bootClock(fakeClock(DEC_7, 9 * 3600));
+  const utc = await bootClock(fakeClock(DEC_7 + 9 * 3600 * 1000, 0));
+  const midnight = await bootClock(fakeClock(DEC_7, 0));
+  const px = ({ host, owner }: { host: Host; owner: OwnerId }) => surfaceOf(host, owner).pixels;
+  assertEquals(px(tokyo), px(utc));
+  assertNotEquals(px(tokyo), px(midnight));
+});
+
+Deno.test("the clock interface is granted only to timed-app launches", async () => {
+  const { host } = await boot();
+  const count = host.registry.all().length;
+  const clock = await mod<AppModule>("clock");
+  await assertRejects(() => host.launch("clock", clock), TypeError, "spatial:system/clock");
+  // A plain app launched as timed-app has no ticker to call.
+  const counter = await mod<TimedAppModule>("counter");
+  await assertRejects(() => host.launch("counter", counter, "timed-app"), TypeError, "spatial:system/ticker");
+  host.frame([]);
+  assertEquals(host.registry.all().length, count);
+});
+
+Deno.test("clock binding gives whole seconds and rejects times it cannot represent", () => {
+  const clock = bindClock(fakeClock(DEC_7 + 999, 3600));
+  assertEquals(clock.now(), { seconds: BigInt(DEC_7 / 1000), nanoseconds: 0 });
+  assertEquals(clock.utcOffset(clock.now()), 3600);
+  assertThrows(() => clock.utcOffset({ seconds: 2n ** 62n, nanoseconds: 0 }), ClockError);
+  const broken = bindClock(fakeClock(0, 0.5));
+  assertThrows(() => broken.utcOffset({ seconds: 0n, nanoseconds: 0 }), ClockError);
 });
 
 Deno.test("an invalid surface update terminates only the offending app", async () => {
