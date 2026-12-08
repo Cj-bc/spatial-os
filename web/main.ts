@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 // Page entry: loads the components, picks the compositor named in the URL, and runs the
 // desktop backend until the user enters VR. `?compositor=vertical` swaps the compositor.
+import * as clock from "./gen/clock/clock.js";
 import * as color from "./gen/color/color.js";
 import * as compositor from "./gen/compositor/compositor.js";
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
@@ -10,7 +11,7 @@ import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
 import { runXR, xrSupported } from "../host/hardware/xr.ts";
-import { type AppModule, type CompositorModule, Host } from "../host/runtime/host.ts";
+import { type AppModule, type CompositorModule, Host, type TimedAppModule, type VolumeAppModule } from "../host/runtime/host.ts";
 
 const COMPOSITORS: Record<string, CompositorModule> = {
   "compositor": compositor as unknown as CompositorModule,
@@ -19,7 +20,6 @@ const COMPOSITORS: Record<string, CompositorModule> = {
 const APPS: [string, AppModule][] = [
   ["counter", counter as unknown as AppModule],
   ["color", color as unknown as AppModule],
-  ["cube", cube as unknown as AppModule],
 ];
 
 const status = document.getElementById("status")!;
@@ -35,13 +35,15 @@ const host = await Host.create(
   { onFault: (who, e) => (console.error(who, e), log(`${who} faulted: ${e}`)) },
 );
 for (const [app, module] of APPS) await host.launch(app, module);
+await host.launch("clock", clock as unknown as TimedAppModule, "timed-app");
+await host.launch("cube", cube as unknown as VolumeAppModule, "volume-app");
 
 const canvas = document.querySelector("canvas")!;
 const gl = canvas.getContext("webgl2", { xrCompatible: true, antialias: true })!;
 const renderer = new Renderer(gl);
 const input = new InputQueue();
 let stopDesktop = startDesktop(canvas, host, renderer, input);
-log(`${name} with ${APPS.map(([a]) => a).join(", ")}`);
+log(`${name} with ${[...APPS.map(([a]) => a), "clock", "cube"].join(", ")}`);
 
 const enter = document.getElementById("enter-vr") as HTMLButtonElement;
 if (await xrSupported()) {
