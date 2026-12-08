@@ -33,6 +33,8 @@ interface XRWebGLDepthInformation {
   imageIndex?: number;
   /** The projection the depth was written with, when it differs from the view's. */
   projectionMatrix?: Float32Array;
+  width: number;
+  height: number;
   depthNear: number;
   depthFar: number;
 }
@@ -131,6 +133,8 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
         texture: info.texture,
         layer: info.imageIndex ?? i,
         projection: info.projectionMatrix ?? view.projectionMatrix,
+        width: info.width,
+        height: info.height,
       };
     });
   };
