@@ -123,6 +123,8 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
       const info = depth.getDepthInformation(view);
       if (!info || info.isValid === false || !info.texture) return undefined;
       const { depthNear: near, depthFar: far } = info;
+      // The shader's depth conversion needs a finite far plane.
+      if (!(near > 0 && Number.isFinite(far) && far > near)) return undefined;
       // The projection matrices must use the depth texture's planes. A change applies from the next frame.
       if (session.renderState.depthNear !== near || session.renderState.depthFar !== far) {
         session.updateRenderState({ depthNear: near, depthFar: far });

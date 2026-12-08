@@ -143,6 +143,9 @@ out vec4 color;
 void main() {
   vec2 uv = (gl_FragCoord.xy - viewport.xy) / viewport.zw;
   float w = texture(depth, vec3(uv, layer)).r;
+  // Zero means no measurement (or a texture that cannot be sampled). Taken at face value it would
+  // put the room at the near plane and hide everything, so leave such a pixel unoccluded.
+  if (w <= 0.0) discard;
   // Window depth to metres, pushed back, and back to window depth.
   float d = near * far / (far - w * (far - near)) + tolerance;
   gl_FragDepth = far * (1.0 - near / d) / (far - near);
