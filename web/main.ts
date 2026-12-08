@@ -76,8 +76,20 @@ let stopDesktop = startDesktop(canvas, host, renderer, input);
 (document.getElementById("panel") as HTMLDetailsElement).open = !phone;
 log("ready");
 
+// Some browsers, such as Chrome on Android phones, say they support XR and then refuse to
+// start a session. Once one has refused this way, the button goes away for good in this
+// browser version; a refusal for another reason, such as the user saying no, keeps it.
+const XR_REFUSED = `spatial-os:xr-refused:${navigator.userAgent}`;
+const stored = (write?: string) => {
+  try {
+    if (write) localStorage.setItem(XR_REFUSED, write);
+    return localStorage.getItem(XR_REFUSED);
+  } catch {
+    return null; // Storage can be off; then the button is only hidden until the page reloads.
+  }
+};
 const enter = document.getElementById("enter-vr") as HTMLButtonElement;
-if (await xrSupported()) {
+if (stored() === null && await xrSupported()) {
   enter.hidden = false;
   enter.onclick = async () => {
     stopDesktop();
@@ -85,7 +97,14 @@ if (await xrSupported()) {
     try {
       await runXR(gl, host, renderer, input);
     } catch (e) {
-      log(`XR failed: ${e}`);
+      if (e instanceof DOMException && e.name === "NotSupportedError") {
+        console.warn("XR is not available here", e);
+        enter.hidden = true;
+        stored("1");
+        log("VR is not available on this device");
+      } else {
+        log(`XR failed: ${e}`);
+      }
     }
     enter.disabled = false;
     stopDesktop = startDesktop(canvas, host, renderer, input);
