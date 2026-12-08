@@ -22,3 +22,6 @@ tests/gen/
 # Wrangler / npm
 .wrangler/
 node_modules/
+
+# Verification runs (.claude/skills/verify-spatial-os)
+.verify/
