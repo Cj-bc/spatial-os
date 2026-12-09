@@ -26,6 +26,8 @@ export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<O
 export interface Catalog {
   apps: Record<string, CatalogApp>;
   compositors: Record<string, CompositorModule>;
+  /** The compositor the page starts with when the URL names none. */
+  defaultCompositor: string;
 }
 
 export interface LauncherElements {
@@ -75,7 +77,7 @@ export function startLauncher(
     ui.compositor.value = host.compositorName;
     ui.compositor.disabled = false;
     const url = new URL(location.href);
-    if (host.compositorName === "compositor") url.searchParams.delete("compositor");
+    if (host.compositorName === catalog.defaultCompositor) url.searchParams.delete("compositor");
     else url.searchParams.set("compositor", host.compositorName.replace(/^compositor-/, ""));
     history.replaceState(null, "", url);
 

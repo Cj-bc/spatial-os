@@ -1,19 +1,9 @@
 // Desktop mock backend: a fixed camera at the reference-space origin looking down -Z.
 // Mouse and touch pointers become rays through the clicked pixel.
 import type { Host } from "../runtime/host.ts";
-import type { Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
+import { canvasScreen, FOV_Y, pixelRay } from "./math.ts";
 import { IDENTITY, perspective, type Renderer } from "./renderer.ts";
-
-const FOV_Y = Math.PI / 3;
-
-/** Ray from the camera through a canvas pixel. */
-export function pixelRay(x: number, y: number, width: number, height: number): Ray {
-  const t = Math.tan(FOV_Y / 2);
-  const nx = (2 * x) / width - 1;
-  const ny = 1 - (2 * y) / height;
-  return { origin: { x: 0, y: 0, z: 0 }, direction: { x: nx * t * (width / height), y: ny * t, z: -1 } };
-}
 
 export function startDesktop(canvas: HTMLCanvasElement, host: Host, renderer: Renderer, input: InputQueue) {
   const positions = new Map<number, { x: number; y: number }>();
@@ -46,13 +36,14 @@ export function startDesktop(canvas: HTMLCanvasElement, host: Host, renderer: Re
   for (const [type, h] of handlers) canvas.addEventListener(type, h as EventListener);
 
   let raf = 0;
-  const tick = () => {
+  const tick = (time: number) => {
     const dpr = devicePixelRatio;
     const width = Math.round(canvas.clientWidth * dpr);
     const height = Math.round(canvas.clientHeight * dpr);
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     for (const [id, p] of positions) input.sample(id, pixelRay(p.x, p.y, canvas.clientWidth, canvas.clientHeight));
-    const frame = host.frame(input.drain());
+    const screen = canvasScreen(canvas.clientWidth, canvas.clientHeight);
+    const frame = host.frame(input.drain(), [], { screen, time });
     renderer.draw(frame, [{
       projection: perspective(FOV_Y, width / height, 0.05, 100),
       view: IDENTITY,

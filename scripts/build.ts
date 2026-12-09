@@ -26,6 +26,7 @@ export const COMPONENTS: Spec[] = [
   { name: "cube", crate: "cube", world: "volume-app" },
   { name: "compositor", crate: "compositor", world: "compositor" },
   { name: "compositor-vertical", crate: "compositor", world: "compositor", features: ["vertical"] },
+  { name: "compositor-mobile", crate: "compositor-mobile", world: "compositor" },
 ];
 
 /** Returns the imports outside the world's allowlist. */
@@ -41,7 +42,8 @@ async function run(cmd: string, ...args: string[]) {
 export async function buildComponent(spec: Spec, outDir: string): Promise<string> {
   const features = spec.features?.length ? ["--features", spec.features.join(",")] : [];
   await run("cargo", "build", "--release", "--target", "wasm32-unknown-unknown", "-p", spec.crate, ...features);
-  const core = `target/wasm32-unknown-unknown/release/${spec.crate}.wasm`;
+  // Cargo names the library after the crate with hyphens turned into underscores.
+  const core = `target/wasm32-unknown-unknown/release/${spec.crate.replaceAll("-", "_")}.wasm`;
   const component = `${outDir}/${spec.name}.wasm`;
   await run("wasm-tools", "component", "new", core, "-o", component);
   await run("wasm-tools", "validate", component);

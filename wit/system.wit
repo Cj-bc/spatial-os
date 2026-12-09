@@ -68,6 +68,31 @@ interface types {
         collider: collider,
     }
 
+    /// A flat display the backend shows the reference space on, such as a phone or a
+    /// monitor. Like a quad, it faces +Z before `orientation` is applied. Seen from `eye`,
+    /// the `width` by `height` metre rectangle at `center` covers exactly the visible
+    /// picture. `pixel-width` and `pixel-height` give the same rectangle in the backend's
+    /// logical pixels (CSS pixels in a browser), so a compositor can size things for
+    /// fingers. Pixel (0, 0) is the top-left corner as seen from `eye`.
+    record screen {
+        center: vec3,
+        orientation: quat,
+        width: f32,
+        height: f32,
+        pixel-width: f32,
+        pixel-height: f32,
+        eye: vec3,
+    }
+
+    /// What the backend knows about a frame apart from its input.
+    record frame-context {
+        /// Milliseconds on a clock that never goes back, from an arbitrary start. For
+        /// animation; it says nothing about the time of day.
+        time: f64,
+        /// The flat display the frame is drawn on, if there is one. A headset has none.
+        screen: option<screen>,
+    }
+
     /// A volume in reference space. Before `orientation` is applied its box is
     /// axis-aligned and its front faces +Z, like a quad.
     record volume-placement {
@@ -155,7 +180,7 @@ interface volume-application {
 interface compositor {
     use types.{
         surface-info, spatial-event, pointer-event, quad, quat, ray, vec3, plane,
-        volume-info, volume-placement, volume-pointer-event,
+        volume-info, volume-placement, volume-pointer-event, frame-context,
     };
 
     record delivery { surface-id: u32, event: pointer-event }
@@ -170,7 +195,10 @@ interface compositor {
     }
 
     /// `snap-guide` marks where a dragged panel will go if it is released now.
-    enum decoration-kind { handle, handle-active, snap-guide }
+    /// `backdrop` is an opaque sheet behind content, such as a window's background.
+    /// `indicator` and `indicator-dim` are small marks drawn over everything, such as a
+    /// phone's home bar and the dots that show which page is shown.
+    enum decoration-kind { handle, handle-active, snap-guide, backdrop, indicator, indicator-dim }
 
     /// A solid panel the compositor asks the backend to draw, such as a drag
     /// handle. It has no surface and never receives pixels from an app.
@@ -192,6 +220,10 @@ interface compositor {
         decorations: list<decoration>,
         volumes: list<volume-placement>,
         volume-deliveries: list<volume-delivery>,
+        /// Surfaces or volumes whose apps the user asked to close, for example by
+        /// flicking a card away. The host stops each owning app, with everything it
+        /// owns, at the start of the next frame.
+        dismissals: list<u32>,
     }
 
     /// `planes` are the room's surfaces as the backend knows them this frame, if any.
@@ -201,6 +233,7 @@ interface compositor {
         volumes: list<volume-info>,
         events: list<spatial-event>,
         planes: list<plane>,
+        context: frame-context,
     ) -> frame-result;
 }
 

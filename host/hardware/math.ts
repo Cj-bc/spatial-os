@@ -1,5 +1,5 @@
 // Pure geometry for drawing panels. No DOM or WebGL here, so it can be tested on its own.
-import type { Plane, Quat, Vec3 } from "../runtime/types.ts";
+import type { Plane, Quat, Ray, Screen, Vec3 } from "../runtime/types.ts";
 
 /** A panel's width and height directions in reference space, from its orientation. */
 export function axes(q: Quat): { right: Vec3; up: Vec3 } {
@@ -88,5 +88,33 @@ export function planeFromXR(
     orientation: quatFromAxes(x, { x: -z.x, y: -z.y, z: -z.z }, n),
     width: x1 - x0,
     height: z1 - z0,
+  };
+}
+
+/** Vertical field of view of the page's camera, which sits at the origin looking down -Z. */
+export const FOV_Y = Math.PI / 3;
+
+/** Ray from the camera through a canvas pixel. */
+export function pixelRay(x: number, y: number, width: number, height: number): Ray {
+  const t = Math.tan(FOV_Y / 2);
+  const nx = (2 * x) / width - 1;
+  const ny = 1 - (2 * y) / height;
+  return { origin: { x: 0, y: 0, z: 0 }, direction: { x: nx * t * (width / height), y: ny * t, z: -1 } };
+}
+
+/**
+ * The canvas as a screen in reference space: the rectangle one metre in front of the camera
+ * that the picture shows exactly, with its size in CSS pixels.
+ */
+export function canvasScreen(width: number, height: number): Screen {
+  const h = 2 * Math.tan(FOV_Y / 2);
+  return {
+    center: { x: 0, y: 0, z: -1 },
+    orientation: { x: 0, y: 0, z: 0, w: 1 },
+    width: h * (width / height),
+    height: h,
+    pixelWidth: width,
+    pixelHeight: height,
+    eye: { x: 0, y: 0, z: 0 },
   };
 }

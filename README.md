@@ -54,11 +54,26 @@ deno task serve   # serve dist/ on port 8443
 
 The first build needs network access to fetch crates, JSR packages and esbuild. Later builds work with `--network none`. The page loads nothing from outside `dist/`.
 
-To view the desktop mock, publish the port with `-p 8443:8443` on the `run` command and open `http://localhost:8443/`. Add `?compositor=vertical` to start with the replacement compositor. The host code is the same either way.
+To view the desktop mock, publish the port with `-p 8443:8443` on the `run` command and open `http://localhost:8443/`. Add `?compositor=vertical` to start with the replacement compositor, or `?compositor=mobile` for the phone one described below. The host code is the same in every case.
 
-The panel at the top left lists the running apps. Press × next to one to close it, or pick an app and press **Add** to start another copy. Only the apps built into the page can be added. The compositor menu swaps the compositor while the apps keep running; the new one starts from its own layout, and a press or drag in progress at that moment is cancelled. The panel is part of the page, so it is not shown in VR.
+The panel at the top left lists the running apps. On a phone it sits at the bottom, just above the strip for swiping home, and starts folded; tap **Menu** to open it. Press × next to one to close it, or pick an app and press **Add** to start another copy. Only the apps built into the page can be added. The compositor menu swaps the compositor while the apps keep running; the new one starts from its own layout, and a press or drag in progress at that moment is cancelled. The panel is part of the page, so it is not shown in VR.
 
 `tests/browser/click.ts` checks the page in a real browser from the host machine. Start a Chromium-family browser with `--remote-debugging-port=9333` on `http://localhost:8443/`, then run `deno run --no-config --allow-net=127.0.0.1:9333 --allow-write=. tests/browser/click.ts out.png`. It clicks with real mouse events and fails unless the counter reads 2 and the swatch is blue.
+
+### Phone
+
+On a phone (a touch screen under 600 px on its short side) the page starts with the mobile compositor (`components/compositor-mobile`) instead of the spatial one. It works like a phone's home screen and is driven with fingers. Every app is a card that moves between three places:
+
+- **Home screen.** Each app is a tile showing its live content. Tap a tile to open the app. With more apps than fit on one screen, the tiles go onto pages: swipe sideways to turn them, and the dots at the bottom show which page is shown. Swipe up from the bottom edge for the app switcher.
+- **An open app** fills the screen and gets every touch, except in the strip along the bottom edge under the home bar, which belongs to the system. A finger put down there moves the app's card:
+  - flick up, or drag nearly halfway up, to go home; the card shrinks back into its tile;
+  - drag up a little and let go for the app switcher;
+  - swipe sideways along the bottom to move between apps. They lie in a row in the switcher's order, older ones to the left: swipe right to go back to the app used before, and keep swiping right to go further back; swipe left to come forward again. While you keep swiping the row stays as it is. Once you rest on an app for 3 seconds, touch it, or leave it for the switcher or home, it becomes the most recent app.
+- **App switcher.** One card per app, the most recent in the middle. Swipe sideways to go through them, tap one to open it, and flick one up to close the app. Tap between cards, or swipe up from the bottom edge, to go home.
+
+Cards move on springs. The speed of the finger when it lets go carries into the animation, and a scroll past its end gives a little and springs back. A finger resting on an app is cancelled if the app leaves the screen under it. An app started from the menu opens at once.
+
+Apps are drawn at the size they asked for (256×256 for the apps here) and scaled to fit, so on a tall screen a square app has a band above and below it. Volumes, such as the cube, are cards too: they are placed nearer or further away so that they look the size of their card, and once open they take touches on their collider. With a mouse on a desktop, `?compositor=mobile` gives the same thing, with the mouse as a finger. In VR, where there is no flat screen, the phone floats half a metre ahead.
 
 ### Deploy to Cloudflare Workers
 
@@ -102,7 +117,7 @@ WebXR needs a secure context. Two ways to get one:
 - **USB, no certificate.** Connect the headset with developer mode on, run `adb reverse tcp:8443 tcp:8443`, and open `http://localhost:8443/` in the Quest Browser. Browsers treat `localhost` as secure.
 - **Wi-Fi, with TLS.** Put a certificate and key in the repo (for example from `mkcert`, with the CA installed on the headset, or a self-signed pair you click through), then serve with `-e TLS_CERT=/work/certs/cert.pem -e TLS_KEY=/work/certs/key.pem -p 8443:8443` and open `https://<pc-ip>:8443/`. Windows Firewall may need to allow the port.
 
-Press **Enter VR**. Point with a controller or a pinching hand and select to press buttons.
+Press **Enter VR**. Some browsers, such as Chrome on Android phones, offer the button and then cannot start VR; there the button goes away after the first try, and stays away in that browser version. The status line shows only messages worth reading: "ready" stays out of sight, and the note that VR is unavailable fades after a few seconds. Point with a controller or a pinching hand and select to press buttons.
 
 In passthrough, real things in front of a panel or volume hide it, the user's hands included. If the browser grants `depth-sensing` with GPU depth, the headset's measured depth is written to the depth buffer, without colour, before the content is drawn. Quest's depth includes the hands, so they need no separate treatment. Each measured surface is taken to be 3% plus 2 cm further away than measured, and the furthest of a few neighbouring pixels is used, so a panel stuck to a wall (1 cm off it) stays visible despite sensor noise. These values come from webxr-fable-demo, where they were tuned on a Quest 3. In the opaque `immersive-vr` fallback it does not apply, since the real world cannot be seen there.
 
@@ -120,7 +135,7 @@ host/hardware ──events──▶ host/runtime ──frame(surfaces, events)�
 ```
 
 - **`wit/system.wit`** is the contract. Apps get the `app` world: they import `surfaces` and export `application`. An app that needs the time is built for `timed-app`, which adds the `clock` import and the `ticker` export. Apps that show 3D content get `volume-app`, which adds the `volumes` import and the `volume-application` export. The compositor gets `compositor-component`: it imports nothing and exports `frame`.
-- **Compositor** (`components/compositor`) owns placement, hit testing, pointer capture, focus and draw order. Each frame it receives a surface snapshot and ordered input, and returns quads, per-surface deliveries, cursors, focus and decorations. Nothing calls back into it during a frame, so there is no reentrancy.
+- **Compositor** (`components/compositor`) owns placement, hit testing, pointer capture, focus and draw order. Each frame it receives a surface snapshot and ordered input, plus a monotonic time for animation and, when the backend draws on a flat display, the screen: the rectangle the picture shows in reference space and its size in CSS pixels. It returns quads, per-surface deliveries, cursors, focus and decorations, and can ask the host to close apps. Nothing calls back into it during a frame, so there is no reentrancy. `components/compositor-mobile` is a second compositor for phones, laid out in the screen's pixels.
 - **Apps** (`components/apps/*`) draw their own 256×256 RGBA pixels with a shared bitmap-font helper (`components/gfx`). A click is a down and an up inside the same button. A cancel resets it. `clock` is a `timed-app`: it shows the local time and date and redraws on each tick.
 - **Volumes** are boxes of 3D content. An app creates one with a size, then gives it a triangle mesh to draw (positions, normals, per-vertex colors, indices) and a separate, coarse collider mesh. The compositor never sees the drawn mesh: it hit-tests pointer rays against the collider, picks the nearest of panels and volumes, and delivers the ray and the collider hit point to the owning app in the volume's own coordinates, so the app can decide what was pressed. A volume without a collider cannot be pointed at. Volumes stay upright and turn toward the origin about the vertical only, and a plate under each box is its drag handle. They do not stick to walls. A volume that appears later goes where no other volume is, the same way as a panel. `components/apps/cube` is the example: clicking a face toggles its color.
 - **Clock** (`host/runtime/clock.ts`). `now` returns the time since the Unix epoch, and `utc-offset` returns the local offset in seconds (from the browser's time zone), so an app works out local time itself. The host calls each timed app's `tick` at the start of the first frame of every new second, before the compositor runs, so the new pixels show in that frame. Ticks follow frames, so none happen while the page is hidden.
@@ -150,7 +165,7 @@ What is enforced:
 - **Clock.** Only `timed-app` launches get `clock`; a component that imports it but is launched as a plain `app` fails to instantiate. `now` is truncated to whole seconds (`nanoseconds` is always 0), so the clock is no use as a fine timer. A `utc-offset` call with a time outside what a JS `Date` holds is rejected. The offset tells the app the user's time zone.
 - **Surfaces.** Sizes must be 1–1024 per side, with at most 4 surfaces per component and 16 in total. An update must be exactly width × height × 4 bytes. A handle works only in the instance that created it, enforced by per-instance classes and a second ownership check in the registry.
 - **Volumes.** Each side must be over 0 and at most 2 m, with at most 2 volumes per component and 8 in total. Every vertex of a mesh or collider must be finite and inside the box, so an app cannot draw outside the space it was given; every index must name a vertex. A mesh has at most 65536 vertices and 65536 triangles, with one normal and one color per vertex. A collider has at most 256 triangles, because the compositor tests every collider each frame. Handles are per instance, as for surfaces.
-- **Compositor output.** The host checks every surface and volume ID, requires finite coordinates and sizes, rejects duplicate quads, and caps counts per frame. It delivers only for pointers present in that frame's input. A bad frame is dropped and nothing from it is applied.
+- **Compositor output.** The host checks every surface and volume ID, dismissals included, requires finite coordinates and sizes, rejects duplicate quads, and caps counts per frame. It delivers only for pointers present in that frame's input. A bad frame is dropped and nothing from it is applied.
 - **Faults.** An app that traps or makes a rejected host call is terminated and its surfaces are released. Other components keep running.
 
 What is not claimed:
@@ -174,6 +189,9 @@ Measured on the dev machine (Windows 11, `wslc`, headless Edge with SwiftShader 
 | Browser: the cube volume renders, and a real mouse click on it repaints the clicked face (headless Chromium, SwiftShader, by hand with Playwright) | pass |
 | Quest 3, volumes | **not tested yet.** |
 | Browser: real mouse clicks reach only the target app (`tests/browser/click.ts`) | pass |
+| Mobile compositor: tiles, opening, touches inside an app, the bottom-edge gestures, the switcher, paging, closing apps, volumes and a cancel for a finger the app loses (`cargo test --workspace`); opening an app and tapping it, and closing an app from the switcher, through the real host and apps (`deno task test`) | pass |
+| Browser, phone: an emulated iPhone 13 starts with the mobile compositor, and real touch events open the counter and count, go to the switcher, close an app by flicking its card, open the cube and turn a face, switch back by swiping along the bottom, and go home (headless Chromium with SwiftShader, Linux container, by hand with Playwright) | pass (screenshots) |
+| Real phone | **not tested yet.** iOS Safari and Android Chrome have their own gestures on the screen's bottom edge, which may take a swipe before the page sees it. |
 | Quest 3 (Quest Browser, Enter VR) | **works on a real device**, confirmed by the author by hand. The three apps render in the headset and take input. |
 | Quest 3, dragging and turned panels | works. Passthrough also works. The drag gains and the tracking-loss grace period are **not tested yet**. |
 | Quest 3, snapping to Space Setup walls | **not tested yet.** The conversion from `XRPlane` assumes the plane space's +Y is its normal and its polygon lies in x-z, as the WebXR plane detection spec says; only unit tests cover it. |
