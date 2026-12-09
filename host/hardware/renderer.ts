@@ -16,9 +16,6 @@ export interface SensedDepth {
   layer: number;
   /** Column-major projection the depth was written with. */
   projection: Mat4;
-  /** Size of the depth image in texels, far coarser than the view on Quest (about 256x192). */
-  width: number;
-  height: number;
 }
 
 export interface View {
@@ -40,19 +37,16 @@ export interface View {
 const DEPTH_BIAS_ABSOLUTE = 0.02;
 const DEPTH_BIAS_RELATIVE = 0.03;
 /**
+ * How far, in pixels, around each pixel the sensed depth is checked. Content fades by the share of
+ * checks it is behind, so a wider radius blurs a real thing's outline more and flickers less.
+ */
+const DEPTH_SOFT_RADIUS = 12;
+/**
  * How far behind a measured surface content must be to vanish: `ABSOLUTE + RELATIVE * d` for
  * content `d` metres away. In between it fades, so sensor wobble shows as shading, not popping.
  */
 const DEPTH_FADE_ABSOLUTE = 0.04;
 const DEPTH_FADE_RELATIVE = 0.04;
-/**
- * How much of the last frame's share of wall each outline keeps. Sensed depth at an outline flips
- * between hand and wall from one frame to the next, and keeping some history turns that into a
- * steady blend. More is steadier but trails a moving outline longer.
- */
-const DEPTH_HISTORY = 0.0;
-/** An outline whose near and far depths both moved by more than this share starts over instead of trailing. */
-const DEPTH_HISTORY_RESET = 0.15;
 
 export function multiply(a: Mat4, b: Mat4): Mat4 {
   const out = new Float32Array(16);
@@ -74,118 +68,48 @@ export function perspective(fovY: number, aspect: number, near: number, far: num
 
 export const IDENTITY: Mat4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
 
-// The z coefficients (elements 10 and 14) of a projection turn window depth into metres, finite
-// far or not.
-const METERS = `
-float meters(float window, vec2 z) {
-  return z.y / min(window * 2.0 - 1.0 + z.x, -1e-6);
-}`;
-
-// Each texel of the sensed depth becomes a summary of the 4x4 texels around it: the mean depth of
-// the near cluster (within 15% of the nearest), of the far cluster (within 15% of the furthest),
-// the overall mean, and how far that mean sits from near to far (the share of the block that is
-// the far thing). Adapted from the MinMax soft occlusion of Meta's Immersive Web SDK. The summary
-// is small, so it also keeps a history across frames, which a per-pixel test could not afford.
-const MIN_MAX_VS = `#version 300 es
-void main() {
-  // One triangle that covers the viewport: (-1,-1), (3,-1), (-1,3).
-  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
-}`;
-
-const MIN_MAX_FS = `#version 300 es
-precision highp float;
-precision highp sampler2DArray;
-uniform sampler2DArray sensedDepth;
-uniform int layer;
-uniform vec2 sensed;
-uniform sampler2D previous;
-uniform bool fresh;
-out vec4 summary;
-${METERS}
-void main() {
-  ivec2 size = textureSize(sensedDepth, 0).xy;
-  ivec2 base = ivec2(gl_FragCoord.xy) - 1;
-  float d[16];
-  float lo = 1e20, hi = 0.0, sum = 0.0, count = 0.0;
-  for (int i = 0; i < 16; i++) {
-    ivec2 p = clamp(base + ivec2(i % 4, i / 4), ivec2(0), size - 1);
-    float w = texelFetch(sensedDepth, ivec3(p, layer), 0).r;
-    // Zero means no measurement. Taken at face value it would put a real thing at the near plane.
-    d[i] = w > 0.0 ? meters(w, sensed) : 0.0;
-    if (d[i] > 0.0) { lo = min(lo, d[i]); hi = max(hi, d[i]); sum += d[i]; count += 1.0; }
-  }
-  // Nothing measured: put it far away, so content stays visible and filtering fades into it.
-  if (count == 0.0) { summary = vec4(1000.0, 1000.0, 1000.0, 1.0); return; }
-  float near = 0.0, nearCount = 0.0, far = 0.0, farCount = 0.0;
-  for (int i = 0; i < 16; i++) {
-    if (d[i] <= 0.0) continue;
-    if (d[i] <= lo * 1.15) { near += d[i]; nearCount += 1.0; }
-    if (d[i] >= hi * 0.85) { far += d[i]; farCount += 1.0; }
-  }
-  near /= nearCount;
-  far /= farCount;
-  float mean = sum / count;
-  const float reset = ${DEPTH_HISTORY_RESET.toFixed(4)};
-  // A block with one thing in it has no outline; its share is unused, so say "all far".
-  bool outline = far - near > reset * near;
-  summary = vec4(near, far, mean, outline ? (mean - near) / (far - near) : 1.0);
-  if (fresh) return;
-  vec4 was = texelFetch(previous, ivec2(gl_FragCoord.xy), 0);
-  bool hadOutline = was.y - was.x > reset * was.x;
-  const float keep = ${DEPTH_HISTORY.toFixed(4)};
-  if (outline) {
-    float wasShare;
-    if (hadOutline) {
-      // Something that moved nearer or further shifts both clusters; an outline wobbling across
-      // the block shifts only one, and that is the flicker to smooth.
-      if (abs(was.x - near) > reset * near && abs(was.y - far) > reset * far) return;
-      wasShare = was.w;
-    } else if (abs(was.z - near) <= reset * near) {
-      // The outline wobbled onto a block that held only the near thing,
-      wasShare = 0.0;
-    } else if (abs(was.z - far) <= reset * far) {
-      // or only the far thing.
-      wasShare = 1.0;
-    } else {
-      return;
-    }
-    summary.w = mix(summary.w, wasShare, keep);
-  } else if (hadOutline) {
-    // The outline wobbled off the block, or left it. Keep its two depths, with the share easing
-    // towards the one that is left, only until it has settled: kept longer, they would outlive
-    // what they measured and leave content half hidden behind a hand that has gone.
-    float target;
-    if (abs(mean - was.x) <= reset * was.x) target = 0.0;
-    else if (abs(mean - was.y) <= reset * was.y) target = 1.0;
-    else return;
-    float share = mix(target, was.w, keep);
-    if (abs(share - target) > 0.02) summary = vec4(was.x, was.y, mean, share);
-  }
-}`;
-
-// Every content shader compares its own depth with the summary and fades by `visibility()`.
+// Every content shader compares its own depth with the sensed depth and fades by `visibility()`.
 // Passthrough is composited by the framebuffer's premultiplied alpha, so scaling colour and alpha
 // together lets the real world show through.
 const OCCLUSION = `
-uniform sampler2D minMax;
+precision highp sampler2DArray;
+uniform sampler2DArray sensedDepth;
 uniform bool occluded;
+uniform float layer;
 uniform vec4 viewport;
+// The z coefficients (elements 10 and 14) of the projection the depth was written with, and of
+// the one content is drawn with. They turn window depth into metres, finite far or not.
+uniform vec2 sensed;
 uniform vec2 drawn;
-${METERS}
+float meters(float window, vec2 z) {
+  return z.y / min(window * 2.0 - 1.0 + z.x, -1e-6);
+}
+// 1 where content is in front of the real thing at this offset, 0 where it is well behind.
+float tap(vec2 offset, float content, float fade) {
+  vec2 uv = (gl_FragCoord.xy + offset - viewport.xy) / viewport.zw;
+  float w = texture(sensedDepth, vec3(uv, layer)).r;
+  // Zero means no measurement. Taken at face value it would put a real thing at the near plane.
+  if (w <= 0.0) return 1.0;
+  float real = meters(w, sensed) * (1.0 + ${DEPTH_BIAS_RELATIVE.toFixed(4)}) + ${DEPTH_BIAS_ABSOLUTE.toFixed(4)};
+  return clamp((real - content) / fade + 1.0, 0.0, 1.0);
+}
+// The average of the comparisons, not of the depths: averaging depths at an outline would make up
+// a distance between the hand and the wall behind it that nothing is at.
 float visibility() {
   if (!occluded) return 1.0;
-  // Filtered, so the outline moves smoothly between the coarse depth texels.
-  vec4 m = texture(minMax, (gl_FragCoord.xy - viewport.xy) / viewport.zw);
   float content = meters(gl_FragCoord.z, drawn);
   float fade = ${DEPTH_FADE_ABSOLUTE.toFixed(4)} + ${DEPTH_FADE_RELATIVE.toFixed(4)} * content;
-  vec3 real = m.rgb * (1.0 + ${DEPTH_BIAS_RELATIVE.toFixed(4)}) + ${DEPTH_BIAS_ABSOLUTE.toFixed(4)};
-  // 1 where content is in front of the near cluster, the far cluster and the mean, 0 well behind.
-  vec3 a = clamp((real - content) / fade + 1.0, 0.0, 1.0);
-  if (a.y - a.x <= 0.03) return a.z;
-  // Content between a hand and the wall behind it: blend by the share of the block that is wall,
-  // not by the mean depth, which at an outline is a distance nothing is at.
-  return mix(a.x, a.y, m.a);
+  const float r = ${DEPTH_SOFT_RADIUS.toFixed(1)};
+  const float d = r * 0.7071;
+  const float h = r * 0.5;
+  float sum = tap(vec2(0.0), content, fade) * 2.0;
+  sum += tap(vec2(r, 0.0), content, fade) + tap(vec2(-r, 0.0), content, fade);
+  sum += tap(vec2(0.0, r), content, fade) + tap(vec2(0.0, -r), content, fade);
+  sum += tap(vec2(d, d), content, fade) + tap(vec2(-d, d), content, fade);
+  sum += tap(vec2(d, -d), content, fade) + tap(vec2(-d, -d), content, fade);
+  sum += tap(vec2(h, 0.0), content, fade) + tap(vec2(-h, 0.0), content, fade);
+  sum += tap(vec2(0.0, h), content, fade) + tap(vec2(0.0, -h), content, fade);
+  return sum / 14.0;
 }
 vec4 occlude(vec4 color) {
   float v = visibility();
@@ -262,24 +186,8 @@ uniform vec4 tint;
 out vec4 color;
 void main() { color = occlude(tint); }`;
 
-/** The texture unit for the sensed depth and its summary, apart from unit 0 where panels' surfaces go. */
-const DEPTH_UNIT = 1;
-/** The texture unit for the last frame's summary while the next one is made. */
-const HISTORY_UNIT = 2;
-
-/**
- * A view's summaries of its sensed depth, at the depth's resolution: this frame's is drawn from
- * the last frame's, so there are two that swap.
- */
-interface MinMax {
-  targets: { texture: WebGLTexture; framebuffer: WebGLFramebuffer }[];
-  /** Index into `targets` of the latest summary. */
-  latest: number;
-  width: number;
-  height: number;
-  /** The `draw` call that last made a summary, to tell whether the latest one is the last frame's. */
-  drawnAt: number;
-}
+/** The texture unit the sensed depth is bound to, apart from unit 0 where panels' surfaces go. */
+const SENSED_DEPTH_UNIT = 1;
 
 function program(gl: WebGL2RenderingContext, vs: string, fs: string) {
   const p = gl.createProgram()!;
@@ -303,11 +211,6 @@ export class Renderer {
   #lineVao: WebGLVertexArrayObject;
   #lineBuffer: WebGLBuffer;
   #mesh: WebGLProgram;
-  #minMax: WebGLProgram;
-  #triangleVao: WebGLVertexArrayObject;
-  /** One per view index. Without float render targets there are none, and nothing is occluded. */
-  #summaries: MinMax[] | undefined;
-  #draws = 0;
   #textures = new Map<SurfaceId, { texture: WebGLTexture; version: number }>();
   #meshes = new Map<
     VolumeId,
@@ -336,82 +239,22 @@ export class Renderer {
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 3, gl.FLOAT, false, 0, 0);
 
-    this.#minMax = program(gl, MIN_MAX_VS, MIN_MAX_FS);
-    this.#triangleVao = gl.createVertexArray()!;
-    // The summary is a float texture drawn into, which WebGL2 allows only with this extension.
-    this.#summaries = gl.getExtension("EXT_color_buffer_float") ? [] : undefined;
-
     for (const p of [this.#quad, this.#mesh, this.#line]) {
       gl.useProgram(p);
-      gl.uniform1i(gl.getUniformLocation(p, "minMax"), DEPTH_UNIT);
+      gl.uniform1i(gl.getUniformLocation(p, "sensedDepth"), SENSED_DEPTH_UNIT);
     }
-    gl.useProgram(this.#minMax);
-    gl.uniform1i(gl.getUniformLocation(this.#minMax, "sensedDepth"), DEPTH_UNIT);
-    gl.uniform1i(gl.getUniformLocation(this.#minMax, "previous"), HISTORY_UNIT);
     gl.bindVertexArray(null);
   }
 
-  /** Summarises the view's sensed depth, blended with its last summary, and returns the result. */
-  #summarise(i: number, depth: SensedDepth): WebGLTexture | undefined {
+  /** Points the program in use at the view's sensed depth, or tells it there is none to fade by. */
+  #occlusion(p: WebGLProgram, v: View) {
     const gl = this.#gl;
-    if (!this.#summaries) return undefined;
-    let s = this.#summaries[i];
-    if (!s) {
-      const target = () => {
-        const texture = gl.createTexture()!;
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-        gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
-        return { texture, framebuffer: gl.createFramebuffer()! };
-      };
-      s = this.#summaries[i] = { targets: [target(), target()], latest: 0, width: 0, height: 0, drawnAt: -1 };
-    }
-    if (s.width !== depth.width || s.height !== depth.height) {
-      for (const { texture, framebuffer } of s.targets) {
-        gl.bindTexture(gl.TEXTURE_2D, texture);
-        // Half floats filter in core WebGL2, which full floats do not; metres need no more precision.
-        gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA16F, depth.width, depth.height, 0, gl.RGBA, gl.HALF_FLOAT, null);
-        gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
-        gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
-      }
-      s.width = depth.width;
-      s.height = depth.height;
-      s.drawnAt = -1;
-    }
-    const previous = s.targets[s.latest];
-    s.latest ^= 1;
-    const next = s.targets[s.latest];
-    gl.bindFramebuffer(gl.FRAMEBUFFER, next.framebuffer);
-    gl.viewport(0, 0, s.width, s.height);
-    gl.useProgram(this.#minMax);
-    gl.bindVertexArray(this.#triangleVao);
-    gl.activeTexture(gl.TEXTURE0 + HISTORY_UNIT);
-    gl.bindTexture(gl.TEXTURE_2D, previous.texture);
-    gl.activeTexture(gl.TEXTURE0 + DEPTH_UNIT);
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, depth.texture);
-    gl.uniform1i(gl.getUniformLocation(this.#minMax, "layer"), depth.layer);
-    gl.uniform2f(gl.getUniformLocation(this.#minMax, "sensed"), depth.projection[10], depth.projection[14]);
-    // History older than the last frame, or from before a resize, describes a different view.
-    gl.uniform1i(gl.getUniformLocation(this.#minMax, "fresh"), s.drawnAt === this.#draws - 1 ? 0 : 1);
-    gl.drawArrays(gl.TRIANGLES, 0, 3);
-    s.drawnAt = this.#draws;
-    // The sensed depth texture is the browser's and only valid this frame; do not keep it bound.
-    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
-    gl.activeTexture(gl.TEXTURE0 + HISTORY_UNIT);
-    gl.bindTexture(gl.TEXTURE_2D, null);
-    gl.activeTexture(gl.TEXTURE0);
-    return next.texture;
-  }
-
-  /** Points the program in use at the view's depth summary, or tells it there is none to fade by. */
-  #occlusion(p: WebGLProgram, v: View, summary: WebGLTexture | undefined) {
-    const gl = this.#gl;
-    gl.uniform1i(gl.getUniformLocation(p, "occluded"), summary ? 1 : 0);
-    if (!summary) return;
+    gl.uniform1i(gl.getUniformLocation(p, "occluded"), v.depth ? 1 : 0);
+    if (!v.depth) return;
     const { viewport, projection } = v;
+    gl.uniform1f(gl.getUniformLocation(p, "layer"), v.depth.layer);
     gl.uniform4f(gl.getUniformLocation(p, "viewport"), viewport.x, viewport.y, viewport.width, viewport.height);
+    gl.uniform2f(gl.getUniformLocation(p, "sensed"), v.depth.projection[10], v.depth.projection[14]);
     gl.uniform2f(gl.getUniformLocation(p, "drawn"), projection[10], projection[14]);
   }
 
@@ -514,8 +357,6 @@ export class Renderer {
     const gl = this.#gl;
     this.#sync(frame);
     this.#syncMeshes(frame);
-    this.#draws++;
-    const summaries = views.map((v, i) => v.depth && this.#summarise(i, v.depth));
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     if (passthrough) gl.clearColor(0, 0, 0, 0);
     else gl.clearColor(0.06, 0.07, 0.09, 1);
@@ -541,17 +382,16 @@ export class Renderer {
     gl.bindBuffer(gl.ARRAY_BUFFER, this.#lineBuffer);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...lines, ...points, ...outline, ...decorations]), gl.STREAM_DRAW);
 
-    views.forEach((v, i) => {
-      const summary = summaries[i];
+    for (const v of views) {
       gl.viewport(v.viewport.x, v.viewport.y, v.viewport.width, v.viewport.height);
       const viewProj = multiply(v.projection, v.view);
-      gl.activeTexture(gl.TEXTURE0 + DEPTH_UNIT);
-      gl.bindTexture(gl.TEXTURE_2D, summary ?? null);
+      gl.activeTexture(gl.TEXTURE0 + SENSED_DEPTH_UNIT);
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, v.depth?.texture ?? null);
       gl.activeTexture(gl.TEXTURE0);
 
       // Volumes are opaque and depth-tested, so they can go first in any order.
       gl.useProgram(this.#mesh);
-      this.#occlusion(this.#mesh, v, summary);
+      this.#occlusion(this.#mesh, v);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.#mesh, "viewProj"), false, viewProj);
       for (const { volume, placement } of frame.volumes) {
         const entry = this.#meshes.get(volume.id)!;
@@ -564,7 +404,7 @@ export class Renderer {
       }
 
       gl.useProgram(this.#quad);
-      this.#occlusion(this.#quad, v, summary);
+      this.#occlusion(this.#quad, v);
       gl.bindVertexArray(this.#quadVao);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.#quad, "viewProj"), false, viewProj);
       for (const { surface, quad } of frame.quads) {
@@ -578,7 +418,7 @@ export class Renderer {
       }
 
       gl.useProgram(this.#line);
-      this.#occlusion(this.#line, v, summary);
+      this.#occlusion(this.#line, v);
       gl.bindVertexArray(this.#lineVao);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.#line, "viewProj"), false, viewProj);
       const tint = gl.getUniformLocation(this.#line, "tint");
@@ -599,10 +439,10 @@ export class Renderer {
         gl.uniform4f(tint, 1.0, 0.85, 0.2, 1);
         gl.drawArrays(gl.LINE_LOOP, (lines.length + points.length) / 3, 4);
       }
-    });
-    // Unbound, so the next frame's summary pass does not draw into a texture it is sampling.
-    gl.activeTexture(gl.TEXTURE0 + DEPTH_UNIT);
-    gl.bindTexture(gl.TEXTURE_2D, null);
+    }
+    // The sensed depth texture is the browser's and only valid this frame; do not keep it bound.
+    gl.activeTexture(gl.TEXTURE0 + SENSED_DEPTH_UNIT);
+    gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
     gl.activeTexture(gl.TEXTURE0);
     gl.bindVertexArray(null);
   }
