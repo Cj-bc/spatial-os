@@ -121,4 +121,4 @@ if (stored() === null && await xrSupported()) {
 }
 
 // Handle for browser automation and manual poking from devtools.
-Object.assign(globalThis, { spatial: { host, input } });
+Object.assign(globalThis, { spatial: { host, input, renderer } });

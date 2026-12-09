@@ -69,6 +69,7 @@ the K-th instance of an app (by owner id, 0-based).
 | `add <app>` / `close <app>` | use the side panel: pick in "App to add" + press **Add**; press the × labelled `Close <app> #<owner>` |
 | `compositor <name>` | pick `compositor` or `compositor-vertical` in the Compositor menu with the keyboard |
 | `screenshot <file>` | PNG of the page; the path must be under `.verify/` |
+| `occlusion-flicker [frames] [seed]` | draws the current scene through the real renderer over a synthetic 256×192 sensed depth (hand at 1 m left, wall at 6 m right, the edge texels reassigned at random each frame) and reports per-pixel alpha change between frames. Compare runs with the same seed; the first frame has no history, so use 30+ frames |
 
 How it finds things: on connect it shadows `spatial.host.frame` on the instance (the handle
 `web/main.ts` exposes for automation) to remember the last frame the host drew. Panel and volume

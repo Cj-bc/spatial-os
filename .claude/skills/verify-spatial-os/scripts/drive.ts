@@ -20,6 +20,10 @@ const HELP = `commands:
   close <app>                    press the x of the first running <app> in the panel
   compositor <name>              pick <name> in the Compositor menu (compositor | compositor-vertical)
   screenshot <file.png>          capture the page (path must be under .verify/)
+  occlusion-flicker [frames] [seed] [hand m] [wall m] [leave]
+                                 draw the current scene over a synthetic noisy hand edge as sensed
+                                 depth, and report how much each pixel's alpha changes per frame
+                                 and how many pixels away from the edge are left half transparent
   --nth N (click-panel, click-volume, drag-panel, pixel, count, close): pick the Nth instance, 0-based`;
 
 type Vec3 = { x: number; y: number; z: number };
@@ -326,6 +330,86 @@ switch (cmd) {
     const shot = await send("Page.captureScreenshot", { format: "png" });
     await Deno.writeFile(file, Uint8Array.from(atob(shot.data), (c) => c.charCodeAt(0)));
     out({ ok: true, file });
+    break;
+  }
+  case "occlusion-flicker": {
+    // A Quest-sized depth image (256x192): a hand on the left (1 m away by default), a wall on the
+    // right (6 m), split by a slanted edge across the middle panel, which is 2 m away. Every frame,
+    // texels within 1.5 of the edge are reassigned to hand or wall at random, and every depth gets
+    // 1% noise. That noise model is a guess at the sensor's, not a recording of it. Away from the
+    // edge every pixel should end fully drawn or fully hidden; `ghostPixels` counts those that do
+    // not in the last frame. Put the hand and wall close to 2 m to stress that.
+    const n = num(rest[0] ?? "30", "frames"), seed = num(rest[1] ?? "1", "seed");
+    const handM = num(rest[2] ?? "1", "hand"), wallM = num(rest[3] ?? "6", "wall");
+    // With "leave", the hand is gone for the second half, so every pixel should end fully drawn.
+    const leave = rest[4] === "leave";
+    const r = await evaluate(`(async () => {
+      const R = spatial.renderer, gl = document.querySelector("canvas").getContext("webgl2");
+      let views, frame;
+      R.draw = function (f, v, ...a) { frame = f; views = v; return Object.getPrototypeOf(R).draw.call(this, f, v, ...a); };
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+      delete R.draw;
+      const P = views[0].projection, W = 256, H = 192;
+      let s = ${seed} >>> 0;
+      const rand = () => { s = (s + 0x6d2b79f5) >>> 0; let t = Math.imul(s ^ (s >>> 15), 1 | s);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+      const gauss = () => Math.sqrt(-2 * Math.log(1 - rand())) * Math.cos(2 * Math.PI * rand());
+      const windowOf = (m) => (-P[10] + P[14] / m) * 0.5 + 0.5;
+      const tex = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D_ARRAY, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R32F, W, H, 1);
+      const depth = new Float32Array(W * H);
+      const w = gl.drawingBufferWidth, h = gl.drawingBufferHeight;
+      let prev = null, cur = new Uint8Array(w * h * 4);
+      const changed = new Uint8Array(w * h), diffs = [];
+      let partial = 0;
+      for (let k = 0; k < ${n}; k++) {
+        for (let y = 0; y < H; y++) {
+          const edge = W * (0.5 + 0.1 * (y / H - 0.5));
+          for (let x = 0; x < W; x++) {
+            const d = x + 0.5 - edge;
+            const hand = ${leave} && k >= ${n} / 2 ? false : Math.abs(d) < 1.5 ? rand() < 0.5 - d / 3 : d < 0;
+            depth[y * W + x] = windowOf((hand ? ${handM} : ${wallM}) * (1 + 0.01 * gauss()));
+          }
+        }
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, tex);
+        gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, W, H, 1, gl.RED, gl.FLOAT, depth);
+        gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
+        const depthOf = { texture: tex, layer: 0, projection: P, width: W, height: H };
+        Object.getPrototypeOf(R).draw.call(R, frame, views.map((v) => ({ ...v, depth: depthOf })), null, true);
+        gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, cur);
+        for (let i = 0; i < w * h; i++) {
+          const a = cur[i * 4 + 3];
+          if (a > 0 && a < 255) partial++;
+          if (prev) { const dA = Math.abs(a - prev[i * 4 + 3]); if (dA) { changed[i] = 1; diffs.push(dA); } }
+        }
+        [prev, cur] = [cur, prev ?? new Uint8Array(w * h * 4)];
+      }
+      gl.deleteTexture(tex);
+      // prev holds the last frame. The edge, in window pixels (y up): x = w * (0.5 + 0.1 * (y / h - 0.5)).
+      let ghosts = 0;
+      for (let y = 0; y < h; y++) {
+        const edge = w * (0.5 + 0.1 * (y / h - 0.5));
+        for (let x = 0; x < w; x++) {
+          const a = prev[(y * w + x) * 4 + 3];
+          if (a > 0 && a < 255 && (${leave} || Math.abs(x + 0.5 - edge) > 40)) ghosts++;
+        }
+      }
+      diffs.sort((a, b) => a - b);
+      const pairs = ${n} - 1, flickering = changed.reduce((a, b) => a + b, 0);
+      const q = (p) => diffs.length ? diffs[Math.min(diffs.length - 1, Math.floor(p * diffs.length))] : 0;
+      return {
+        frames: ${n}, seed: ${seed}, hand: ${handM}, wall: ${wallM}, size: [w, h], ghostPixels: ghosts,
+        softPixelsPerFrame: Math.round(partial / ${n}),
+        flickeringPixels: flickering,
+        alphaChangePerFrame: { mean: +(diffs.reduce((a, b) => a + b, 0) / Math.max(1, flickering * pairs)).toFixed(2),
+          p50: q(0.5), p95: q(0.95), max: q(1) },
+        changesOver25PerFrame: Math.round(diffs.filter((d) => d > 25).length / pairs),
+      };
+    })()`);
+    out({ ok: true, ...r });
     break;
   }
   default:
