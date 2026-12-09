@@ -8,7 +8,6 @@ function room(id: string, savedAt: number): SavedRoom {
     savedAt,
     features: {
       planes: [{
-        id: 1,
         kind: "wall",
         center: { x: 0, y: 1.2, z: -2 },
         orientation: { x: 0, y: 0, z: 0, w: 1 },
@@ -89,5 +88,9 @@ Deno.test("bad rooms are rejected and leave the store unchanged", async () => {
   const blank = room("a", 1);
   blank.apps[0].appId = "";
   await assertRejects(() => store.put(blank), RoomStoreError);
+  const furnished = room("a", 1);
+  // A table, say, as the hardware reports it: kind "other". The type does not allow it.
+  furnished.features.planes.push({ ...furnished.features.planes[0], kind: "other" as "wall" });
+  await assertRejects(() => store.put(furnished), RoomStoreError, "other");
   assertEquals(await store.list(), []);
 });

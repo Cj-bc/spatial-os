@@ -2,7 +2,7 @@
 // IndexedDB can sit behind it later (#23); `MemoryRoomStore` is the first implementation
 // and keeps everything until the page is closed.
 import type { AppWorld } from "../runtime/host.ts";
-import type { Plane } from "../runtime/types.ts";
+import type { Quat, Vec3 } from "../runtime/types.ts";
 
 /** Names a saved room. Chosen by whoever saves the room first; never reused for another. */
 export type RoomId = string;
@@ -13,7 +13,19 @@ export type RoomId = string;
  * needs from these planes, so a change to the matching does not change what is saved.
  */
 export interface RoomFeatures {
-  planes: Plane[];
+  planes: RoomPlane[];
+}
+
+/**
+ * A wall, floor or ceiling as saved. Unlike `Plane` it has no `id`, because plane IDs
+ * are numbered afresh in each session and mean nothing once the page is closed.
+ */
+export interface RoomPlane {
+  kind: "wall" | "floor" | "ceiling";
+  center: Vec3;
+  orientation: Quat;
+  width: number;
+  height: number;
 }
 
 /** An app that was running in the room, to be launched again when the room comes back. */
@@ -102,6 +114,11 @@ export class MemoryRoomStore implements RoomStore {
 export function checkRoom(room: SavedRoom): void {
   if (typeof room.id !== "string" || room.id === "") throw new RoomStoreError("room id must be a non-empty string");
   if (!Number.isFinite(room.savedAt)) throw new RoomStoreError(`room ${room.id}: savedAt must be finite`);
+  for (const plane of room.features.planes) {
+    if (!(["wall", "floor", "ceiling"] as unknown[]).includes(plane.kind)) {
+      throw new RoomStoreError(`room ${room.id}: only walls, floors and ceilings are saved, not ${plane.kind}`);
+    }
+  }
   const ids = new Set<string>();
   for (const app of room.apps) {
     if (app.appId === "") throw new RoomStoreError(`room ${room.id}: app id must be non-empty`);
