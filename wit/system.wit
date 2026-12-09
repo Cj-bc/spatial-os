@@ -194,7 +194,7 @@ interface compositor {
         hit: bool,
     }
 
-    /// `snap-guide` marks where a dragged panel will go if it is released now.
+    /// `snap-guide` marks where a dragged panel or volume will go if it is released now.
     /// `backdrop` is an opaque sheet behind content, such as a window's background.
     /// `indicator` and `indicator-dim` are small marks drawn over everything, such as a
     /// phone's home bar and the dots that show which page is shown.
