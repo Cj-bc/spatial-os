@@ -138,12 +138,13 @@ const DEPTH_GAIN: f32 = 4.0;
 const WALL_GAP: f32 = 0.01;
 
 /// A dragged panel whose center comes this close to a wall offers to stick to it.
-const SNAP_DISTANCE: f32 = 0.03;
+const SNAP_DISTANCE: f32 = 0.15;
 
-/// A panel stuck to a wall slides along it while dragged, and comes off only when the
-/// drag would take its center further than this from the wall. Being larger than
-/// SNAP_DISTANCE, a panel just pulled off does not offer to stick again at once.
-const DETACH_DISTANCE: f32 = 0.3;
+/// A panel stuck to a wall slides along it while dragged, and comes off as soon as the
+/// drag would take its center further than this from the wall. Being smaller than
+/// SNAP_DISTANCE, a panel just pulled off still offers to stick again: it is free while
+/// dragged, but releasing it within SNAP_DISTANCE puts it back on the wall.
+const DETACH_DISTANCE: f32 = 0.03;
 
 /// Where a panel centered at `c` would sit on `wall`: straight across from `c`, just off
 /// the wall on the side the origin is on, flat against the wall and upright. `None` if
@@ -2716,11 +2717,38 @@ mod tests {
     #[test]
     fn pulling_a_stuck_panel_a_little_keeps_it_on_the_wall() {
         let (mut st, _) = stuck_state();
-        // The panel is pulled in by DEPTH_GAIN + 1 times the hand's movement.
-        let (q, _) = drag_stuck(&mut st, pulled(0.04));
+        // The panel is pulled in by DEPTH_GAIN + 1 times the hand's movement: 2 cm here.
+        let (q, _) = drag_stuck(&mut st, pulled(0.004));
         assert!(
             (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
             "{:?}",
+            dbg3(q.center)
+        );
+    }
+
+    #[test]
+    fn a_panel_pulled_just_off_its_wall_comes_free_but_offers_to_stick_again() {
+        let (mut st, _) = stuck_state();
+        // 10 cm off: past DETACH_DISTANCE, within SNAP_DISTANCE.
+        let (q, r) = drag_stuck(&mut st, pulled(0.02));
+        assert!(
+            q.center.z > -2.95,
+            "came off the wall: {:?}",
+            dbg3(q.center)
+        );
+        assert!(
+            near(
+                basis_of(&q.orientation).normal,
+                normalize(scale(q.center, -1.0)).unwrap()
+            ),
+            "faces the origin while free"
+        );
+        assert_eq!(guides(&r).len(), 4, "the guide shows again");
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        assert!(
+            (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
+            "released within reach of the wall, it goes back: {:?}",
             dbg3(q.center)
         );
     }
@@ -3249,12 +3277,14 @@ mod volume_tests {
     fn dragging_a_resting_volume_slides_it_along_the_surface() {
         let (mut st, _) = resting_state();
         let (v, r) = drag_resting(&mut st, |g| Ray {
-            direction: add(g.direction, v3(0.2, 0.03, 0.0)),
+            // A drag swings the volume about the hand, which lifts it as it goes sideways:
+            // keep the move short enough to stay within DETACH_DISTANCE.
+            direction: add(g.direction, v3(0.08, 0.0, 0.0)),
             ..g
         });
         assert!((v.center.y - RESTING_Y).abs() < 1e-4, "{:?}", v.center.y);
         assert!(
-            v.center.x > JUST_ABOVE.x + 0.1,
+            v.center.x > JUST_ABOVE.x + 0.05,
             "it moved: {:?}",
             v.center.x
         );
