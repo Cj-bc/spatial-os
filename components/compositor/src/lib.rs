@@ -138,7 +138,7 @@ const DEPTH_GAIN: f32 = 4.0;
 const WALL_GAP: f32 = 0.01;
 
 /// A dragged panel whose center comes this close to a wall offers to stick to it.
-const SNAP_DISTANCE: f32 = 0.3;
+const SNAP_DISTANCE: f32 = 0.03;
 
 /// A panel stuck to a wall slides along it while dragged, and comes off only when the
 /// drag would take its center further than this from the wall. Being larger than
