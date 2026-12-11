@@ -1,4 +1,5 @@
-//! Software drawing for sample apps: an RGBA canvas, rectangles, a 3x5 bitmap font,
+//! Software drawing for sample apps: an RGBA canvas, rectangles, a 3x5 bitmap font
+//! (digits, A to Z with lower case drawn as upper case, and a few signs),
 //! and a button press tracker that turns pointer events into clicks.
 
 pub type Rgba = [u8; 4];
@@ -74,7 +75,7 @@ pub fn text_width(s: &str, scale: u32) -> u32 {
 }
 
 fn glyph(ch: char) -> [u8; 5] {
-    match ch {
+    match ch.to_ascii_uppercase() {
         '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
         '1' => [0b010, 0b110, 0b010, 0b010, 0b111],
         '2' => [0b111, 0b001, 0b111, 0b100, 0b111],
@@ -88,6 +89,36 @@ fn glyph(ch: char) -> [u8; 5] {
         '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
         '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
         ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '<' => [0b001, 0b010, 0b100, 0b010, 0b001],
+        '>' => [0b100, 0b010, 0b001, 0b010, 0b100],
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b110, 0b011],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
         _ => [0; 5],
     }
 }
@@ -180,6 +211,15 @@ mod tests {
         p.handle(&B, 2, Phase::Down, 25.0, 5.0);
         assert_eq!(p.handle(&B, 2, Phase::Up, 25.0, 5.0), Some(1));
         assert_eq!(p.handle(&B, 1, Phase::Up, 5.0, 5.0), Some(0));
+    }
+
+    #[test]
+    fn every_letter_has_a_glyph_and_lower_case_draws_as_upper() {
+        for ch in 'A'..='Z' {
+            assert_ne!(glyph(ch), [0; 5], "{ch}");
+            assert_eq!(glyph(ch.to_ascii_lowercase()), glyph(ch));
+        }
+        assert_eq!(glyph(' '), [0; 5]);
     }
 
     #[test]

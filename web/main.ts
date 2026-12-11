@@ -10,6 +10,7 @@ import * as compositorMobile from "./gen/compositor-mobile/compositor-mobile.js"
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
 import * as cube from "./gen/cube/cube.js";
+import * as modelViewer from "./gen/model-viewer/model-viewer.js";
 import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
@@ -35,6 +36,7 @@ const APPS: Record<string, CatalogApp> = {
   "color": { world: "app", module: color as unknown as AppModule },
   "clock": { world: "timed-app", module: clock as unknown as TimedAppModule },
   "cube": { world: "volume-app", module: cube as unknown as VolumeAppModule },
+  "model-viewer": { world: "volume-app", module: modelViewer as unknown as VolumeAppModule },
 };
 
 const status = document.getElementById("status")!;

@@ -748,6 +748,28 @@ Deno.test("a click on the cube's collider reaches only the cube, which repaints 
   assertEquals(surfaceOf(host, counter).pixels, counterPixels, "the counter saw nothing");
 });
 
+Deno.test("dragging the model viewer's model turns it, and only while the press lasts", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  const viewer = await host.launch("model-viewer", await mod<VolumeAppModule>("model-viewer"), "volume-app");
+  const [{ volume, placement }] = host.frame([]).volumes;
+  assertEquals(volume.owner, viewer);
+  assertEquals(host.registry.ownedBy(viewer).length, 1, "and a panel of controls");
+  const before = volume.mesh.positions.slice();
+
+  const at = { origin: { x: 0, y: 0, z: 0 }, direction: placement.center };
+  const aside = { origin: at.origin, direction: { ...placement.center, x: placement.center.x + 0.05 } };
+  host.frame([ev(1, "down", at)]);
+  assertEquals(host.registry.getVolume(volume.id)!.version, 1, "a press alone turns nothing");
+  host.frame([ev(1, "move", aside)]);
+  const turned = host.registry.getVolume(volume.id)!;
+  assertEquals(turned.version, 2);
+  assert(turned.mesh.positions.some((p, i) => Math.abs(p - before[i]) > 1e-3), "the model turned");
+  host.frame([ev(1, "up", aside)]);
+  const released = host.registry.getVolume(volume.id)!.version;
+  host.frame([ev(1, "move", at)]);
+  assertEquals(host.registry.getVolume(volume.id)!.version, released, "a move after the release turns nothing");
+});
+
 Deno.test("replacing the compositor cancels a press on a volume too", async () => {
   const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
   const real = await mod<VolumeAppModule>("cube");
