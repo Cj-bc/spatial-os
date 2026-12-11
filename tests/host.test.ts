@@ -834,6 +834,42 @@ Deno.test("a volume pulled larger by its plate's corner is drawn scaled and stil
   assertEquals(host.registry.getVolume(volume.id)!.version, 2, "a click on the larger cube reaches it");
 });
 
+Deno.test("two hands on the cube's plate scale it by how far apart they move", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  await host.launch("cube", await mod<VolumeAppModule>("cube"), "volume-app");
+  const [{ volume, placement }] = host.frame([]).volumes;
+  const { x: side } = volume.size;
+  const { right, up } = axes(placement.orientation);
+  const front = { x: right.y * up.z - right.z * up.y, y: right.z * up.x - right.x * up.z, z: right.x * up.y - right.y * up.x };
+  // Two spots on the rim of the plate, 1 cm under the box: the middle of its front edge and
+  // its front-left corner. Each hand points at its spot from beside the viewer.
+  const out = side / 2 + 0.02;
+  const c = placement.center;
+  const spot = (sideways: number): Vec3 => ({
+    x: c.x + front.x * out + right.x * sideways - up.x * (side / 2 + 0.01),
+    y: c.y + front.y * out + right.y * sideways - up.y * (side / 2 + 0.01),
+    z: c.z + front.z * out + right.z * sideways - up.z * (side / 2 + 0.01),
+  });
+  const spots = [spot(0), spot(-out)];
+  const hands = [{ x: 0.2, y: -0.3, z: -0.4 }, { x: -0.2, y: -0.3, z: -0.4 }];
+  const ray = (hand: Vec3, to: Vec3): Ray => ({
+    origin: hand,
+    direction: { x: to.x - hand.x, y: to.y - hand.y, z: to.z - hand.z },
+  });
+  host.frame([ev(1, "down", ray(hands[0], spots[0]))]);
+  host.frame([ev(2, "down", ray(hands[1], spots[1]))]);
+  // Move each hand away from the other, so the held spots end up twice as far apart.
+  const half = { x: (spots[1].x - spots[0].x) / 2, y: (spots[1].y - spots[0].y) / 2, z: (spots[1].z - spots[0].z) / 2 };
+  const shift = (v: Vec3, k: number): Vec3 => ({ x: v.x + half.x * k, y: v.y + half.y * k, z: v.z + half.z * k });
+  const apart = [-1, 1].map((k, i) => ({ ...ray(hands[i], spots[i]), origin: shift(hands[i], k) }));
+  const grown = host.frame([ev(1, "move", apart[0]), ev(2, "move", apart[1])]);
+  const after = grown.volumes[0].placement;
+  assert(Math.abs(after.scale - 2) < 1e-3, `scale ${after.scale}`);
+  host.frame([ev(1, "up", apart[0]), ev(2, "up", apart[1])]);
+  assertEquals(host.registry.getVolume(volume.id)!.version, 1, "the cube saw no input");
+  assertEquals(host.frame([]).volumes[0].placement.scale, after.scale, "it keeps its size");
+});
+
 Deno.test("replacing the compositor cancels a press on a volume too", async () => {
   const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
   const real = await mod<VolumeAppModule>("cube");
