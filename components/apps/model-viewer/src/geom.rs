@@ -129,6 +129,107 @@ impl Model {
             *p = scale(sub(*p, center), s);
         }
     }
+
+    /// The model with no more than `max_triangles` triangles and without vertices no
+    /// triangle uses. A model over the limit is simplified by vertex clustering: the box
+    /// around it is cut into a grid of cubes, the vertices in each cube merge into one at
+    /// their mean, and triangles that lose a corner that way go. The grid is made as fine
+    /// as the limit allows. Normals are worked out again from the merged surface.
+    pub fn simplify(&self, max_triangles: usize) -> Model {
+        if self.triangles() <= max_triangles {
+            return self.compact();
+        }
+        let (lo, hi) = self.bounds();
+        let extent = (0..3).map(|k| hi[k] - lo[k]).fold(0.0, f32::max).max(1e-12);
+        // Triangles left grow about with the square of the cells along a side.
+        let mut cells = 2.0 * (max_triangles as f32).sqrt();
+        loop {
+            let m = self.cluster(lo, extent / cells);
+            if m.triangles() <= max_triangles || cells < 2.0 {
+                return m;
+            }
+            let shrink = (max_triangles as f32 / m.triangles() as f32).sqrt();
+            cells *= shrink.clamp(0.5, 0.95);
+        }
+    }
+
+    fn bounds(&self) -> (V3, V3) {
+        let mut lo = [f32::INFINITY; 3];
+        let mut hi = [f32::NEG_INFINITY; 3];
+        for p in &self.positions {
+            for k in 0..3 {
+                lo[k] = lo[k].min(p[k]);
+                hi[k] = hi[k].max(p[k]);
+            }
+        }
+        (lo, hi)
+    }
+
+    /// Keeps only the vertices some triangle uses, in the order first used.
+    fn compact(&self) -> Model {
+        let mut map = vec![u32::MAX; self.positions.len()];
+        let mut m = Model::default();
+        for &i in &self.indices {
+            let i = i as usize;
+            if map[i] == u32::MAX {
+                map[i] = m.positions.len() as u32;
+                m.positions.push(self.positions[i]);
+                m.normals.push(self.normals[i]);
+                m.colors.push(self.colors[i]);
+            }
+            m.indices.push(map[i]);
+        }
+        m
+    }
+
+    /// Merges the vertices in each cube of side `cell`, counted from `lo`.
+    fn cluster(&self, lo: V3, cell: f32) -> Model {
+        use std::collections::HashMap;
+        let key = |p: V3| [0, 1, 2].map(|k| ((p[k] - lo[k]) / cell) as i32);
+        let mut clusters: HashMap<[i32; 3], u32> = HashMap::new();
+        // Per cluster: sum of positions, sum of colors, count.
+        let mut sums: Vec<(V3, [u32; 4], u32)> = vec![];
+        let mut of_vertex = vec![u32::MAX; self.positions.len()];
+        let mut indices = Vec::with_capacity(self.indices.len());
+        let mut seen = std::collections::HashSet::new();
+        for t in 0..self.triangles() {
+            let corners = self.corners(t).map(|i| {
+                if of_vertex[i] == u32::MAX {
+                    let next = sums.len() as u32;
+                    let c = *clusters.entry(key(self.positions[i])).or_insert(next);
+                    if c == next {
+                        sums.push(([0.0; 3], [0; 4], 0));
+                    }
+                    let s = &mut sums[c as usize];
+                    s.0 = add(s.0, self.positions[i]);
+                    for k in 0..4 {
+                        s.1[k] += self.colors[i][k] as u32;
+                    }
+                    s.2 += 1;
+                    of_vertex[i] = c;
+                }
+                of_vertex[i]
+            });
+            let [a, b, c] = corners;
+            if a == b || b == c || c == a {
+                continue;
+            }
+            // The same triangle turned around its corners is still the same triangle.
+            let first = (0..3).min_by_key(|&k| corners[k]).unwrap_or(0);
+            let turned = [0, 1, 2].map(|k| corners[(first + k) % 3]);
+            if seen.insert(turned) {
+                indices.extend(turned);
+            }
+        }
+        let mut m = Model {
+            positions: sums.iter().map(|s| scale(s.0, 1.0 / s.2 as f32)).collect(),
+            normals: vec![],
+            colors: sums.iter().map(|s| s.1.map(|c| (c / s.2) as u8)).collect(),
+            indices,
+        };
+        m.smooth_normals();
+        m.compact()
+    }
 }
 
 /// How the model is turned: first `yaw` about +Y, then `pitch` about +X, in radians.

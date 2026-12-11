@@ -21,9 +21,10 @@ import {
   Host,
   type TimedAppModule,
   type VolumeAppModule,
+  type VolumeOpenerAppModule,
 } from "../host/runtime/host.ts";
 import { cachedCoreLoader } from "./cores.ts";
-import { type CatalogApp, launchFrom, startLauncher } from "./launcher.ts";
+import { acceptDroppedFiles, type CatalogApp, launchFrom, startLauncher } from "./launcher.ts";
 
 const COMPOSITORS: Record<string, CompositorModule> = {
   "compositor": compositor as unknown as CompositorModule,
@@ -36,7 +37,7 @@ const APPS: Record<string, CatalogApp> = {
   "color": { world: "app", module: color as unknown as AppModule },
   "clock": { world: "timed-app", module: clock as unknown as TimedAppModule },
   "cube": { world: "volume-app", module: cube as unknown as VolumeAppModule },
-  "model-viewer": { world: "volume-app", module: modelViewer as unknown as VolumeAppModule },
+  "model-viewer": { world: "volume-opener-app", module: modelViewer as unknown as VolumeOpenerAppModule },
 };
 
 const status = document.getElementById("status")!;
@@ -85,6 +86,7 @@ const input = new InputQueue();
 let stopDesktop = startDesktop(canvas, host, renderer, input);
 // The panel would cover a phone's screen, so there it starts folded away.
 (document.getElementById("panel") as HTMLDetailsElement).open = !phone;
+acceptDroppedFiles(host, document.body, log);
 log("ready");
 
 // Some browsers, such as Chrome on Android phones, say they support XR and then refuse to

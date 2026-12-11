@@ -11,8 +11,11 @@ import {
   FrameError,
   FRAME_LIMITS,
   Host,
+  OPEN_LIMITS,
+  OpenError,
   type TimedAppModule,
   type VolumeAppModule,
+  type VolumeOpenerAppModule,
   validateFrame,
 } from "../host/runtime/host.ts";
 import type { FrameResult, Plane, Ray, SpatialEvent, Vec3 } from "../host/runtime/types.ts";
@@ -750,7 +753,7 @@ Deno.test("a click on the cube's collider reaches only the cube, which repaints 
 
 Deno.test("dragging the model viewer's model turns it, and only while the press lasts", async () => {
   const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
-  const viewer = await host.launch("model-viewer", await mod<VolumeAppModule>("model-viewer"), "volume-app");
+  const viewer = await host.launch("model-viewer", await mod<VolumeOpenerAppModule>("model-viewer"), "volume-opener-app");
   const [{ volume, placement }] = host.frame([]).volumes;
   assertEquals(volume.owner, viewer);
   assertEquals(host.registry.ownedBy(viewer).length, 1, "and a panel of controls");
@@ -768,6 +771,53 @@ Deno.test("dragging the model viewer's model turns it, and only while the press 
   const released = host.registry.getVolume(volume.id)!.version;
   host.frame([ev(1, "move", at)]);
   assertEquals(host.registry.getVolume(volume.id)!.version, released, "a move after the release turns nothing");
+});
+
+const TRIANGLE_OBJ = new TextEncoder().encode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n");
+
+Deno.test("a file handed to the model viewer is opened at the next frame and shown", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  const viewer = await host.launch("model-viewer", await mod<VolumeOpenerAppModule>("model-viewer"), "volume-opener-app");
+  host.frame([]);
+  const [app] = host.apps();
+  assertEquals(app.accepts, ["obj", "stl", "ply", "glb", "gltf"]);
+  const bytes = TRIANGLE_OBJ.slice();
+  const opened = host.open(viewer, "C:\\models\\tri.OBJ", bytes);
+  bytes.fill(0);
+  host.frame([]);
+  await opened;
+  const [volume] = host.registry.volumesOwnedBy(viewer);
+  assertEquals(volume.mesh.indices.length, 3, "the viewer shows the triangle, from the bytes as they were handed over");
+});
+
+Deno.test("the host refuses files an app cannot take, and passes on the app's own refusal", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  const counter = await host.launch("counter", await mod<AppModule>("counter"));
+  const viewer = await host.launch("model-viewer", await mod<VolumeOpenerAppModule>("model-viewer"), "volume-opener-app");
+  host.frame([]);
+  await assertRejects(() => host.open(counter, "a.obj", TRIANGLE_OBJ), OpenError, "does not open files");
+  await assertRejects(() => host.open(viewer, "a.txt", TRIANGLE_OBJ), OpenError, "does not open a.txt");
+  await assertRejects(
+    () => host.open(viewer, "big.obj", new Uint8Array(OPEN_LIMITS.maxBytes + 1)),
+    OpenError,
+    "larger than",
+  );
+  const refused = host.open(viewer, "empty.obj", new TextEncoder().encode("# nothing\n"));
+  host.frame([]);
+  await assertRejects(() => refused, OpenError, "no faces");
+  assertEquals(host.apps().length, 2, "a refusal is not a fault");
+
+  // Asked while the app still runs, but it stops first.
+  host.terminate(viewer);
+  const gone = host.open(viewer, "late.obj", TRIANGLE_OBJ);
+  host.frame([]);
+  await assertRejects(() => gone, OpenError, "closed before");
+});
+
+Deno.test("an app launched to open files must export the opener", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  const cube = await mod<VolumeOpenerAppModule>("cube");
+  await assertRejects(() => host.launch("cube", cube, "volume-opener-app"), TypeError, "spatial:system/opener");
 });
 
 Deno.test("replacing the compositor cancels a press on a volume too", async () => {

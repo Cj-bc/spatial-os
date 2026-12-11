@@ -1,6 +1,11 @@
 //! A volume app that shows 3D models. The model sits in a volume and turns when dragged;
-//! a panel beside it names the model and has buttons to page through the built-in models,
-//! switch between smooth and flat shading, color by normal, and reset the turn.
+//! a panel beside it names the model and has buttons to page through the models, switch
+//! between smooth and flat shading, color by normal, and reset the turn.
+//!
+//! Besides the models built into it, it opens model files the user hands it through the
+//! host (`opener::open`): OBJ, STL, PLY and glTF, whose color textures it shows as
+//! colors at the vertices. An opened model joins the list after the
+//! built-in ones and is shown at once. One with more triangles than fit is simplified.
 //!
 //! The flow of one interaction:
 //! - a press on the volume's collider starts a drag, remembering the ray's direction;
@@ -13,23 +18,26 @@
 //!
 //! Everything but the two host resources lives in `View`, so the tests run without a host.
 
+mod formats;
 mod geom;
 mod models;
 mod obj;
+mod texture;
 
 use std::cell::RefCell;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 use exports::spatial::system::application::Guest as Application;
+use exports::spatial::system::opener::Guest as Opener;
 use exports::spatial::system::volume_application::Guest as VolumeApplication;
 use geom::{Model, Rotation, V3, normalize};
 use gfx::{Canvas, Phase, Presses, Rect, text_width};
-use models::MODELS;
+use models::{Entry, MODELS};
 use spatial::system::surfaces::Window;
 use spatial::system::types::{Collider, PointerEvent, PointerPhase, Ray, Vec3, VolumePointerEvent};
 use spatial::system::volumes::{Mesh, Volume};
 
-wit_bindgen::generate!({ world: "volume-app", path: "../../../wit" });
+wit_bindgen::generate!({ world: "volume-opener-app", path: "../../../wit" });
 
 /// Side of the volume's box in metres.
 const SIDE: f32 = 0.4;
@@ -37,6 +45,11 @@ const SIDE: f32 = 0.4;
 const RADIUS: f32 = 0.19;
 /// How many times the ray's swing the model turns, so a short drag turns it a long way.
 const GAIN: f32 = 4.0;
+/// The most triangles a model keeps. Flat shading gives each its own three corners, and
+/// the host takes at most 65536 vertices.
+const MAX_TRIANGLES: usize = 65536 / 3;
+/// Opened models kept in the list. Opening another drops the oldest.
+const MAX_OPENED: usize = 8;
 
 const SIZE: u32 = 256;
 const PREV: Rect = Rect::new(12, 112, 64, 52);
@@ -74,8 +87,28 @@ fn wrap(a: f32) -> f32 {
     (a + PI).rem_euclid(2.0 * PI) - PI
 }
 
+/// Where a model in the list comes from.
+enum Source {
+    Builtin(&'static Entry),
+    /// Read from a file, simplified if need be and fitted into the unit sphere.
+    Opened {
+        model: Model,
+        /// Its triangles in the file, if it had to be simplified.
+        simplified_from: Option<usize>,
+    },
+}
+
+struct Item {
+    name: String,
+    /// Whether it starts with flat shading.
+    flat: bool,
+    source: Source,
+}
+
 /// The app's state, apart from the host resources it draws into.
 struct View {
+    /// The built-in models, then the opened ones, oldest first.
+    items: Vec<Item>,
     index: usize,
     /// The current model, fitted into the unit sphere, smooth and flat.
     smooth: Model,
@@ -89,7 +122,16 @@ struct View {
 
 impl View {
     fn new() -> Self {
+        let items = MODELS
+            .iter()
+            .map(|e| Item {
+                name: e.name.into(),
+                flat: e.flat,
+                source: Source::Builtin(e),
+            })
+            .collect();
         let mut v = View {
+            items,
             index: 0,
             smooth: Model::default(),
             faceted: Model::default(),
@@ -112,13 +154,40 @@ impl View {
     }
 
     fn select(&mut self, index: usize) {
-        let entry = &MODELS[index];
+        let item = &self.items[index];
         self.index = index;
-        self.smooth = entry.build();
+        self.smooth = match &item.source {
+            Source::Builtin(entry) => entry.build(),
+            Source::Opened { model, .. } => model.clone(),
+        };
         self.faceted = self.smooth.flat();
-        self.flat = entry.flat;
+        self.flat = item.flat;
         self.rotation = Self::initial();
         self.drag = None;
+    }
+
+    /// Reads a model file, adds it to the list and shows it.
+    fn open(&mut self, name: &str, bytes: &[u8]) -> Result<(), String> {
+        let opened = formats::open(name, bytes)?;
+        let triangles = opened.model.triangles();
+        let mut model = opened.model.simplify(MAX_TRIANGLES);
+        model.fit_unit();
+        let simplified_from = (triangles > MAX_TRIANGLES).then_some(triangles);
+        let title = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        let opened_count = self.items.len() - MODELS.len();
+        if opened_count >= MAX_OPENED {
+            self.items.remove(MODELS.len());
+        }
+        self.items.push(Item {
+            name: title.to_ascii_uppercase(),
+            flat: opened.flat,
+            source: Source::Opened {
+                model,
+                simplified_from,
+            },
+        });
+        self.select(self.items.len() - 1);
+        Ok(())
     }
 
     fn model(&self) -> &Model {
@@ -136,7 +205,7 @@ impl View {
             // A press or a cancel changes how a button looks; a move never does.
             return !moved;
         };
-        let n = MODELS.len();
+        let n = self.items.len();
         // In the order of `BUTTONS`.
         match button {
             0 => self.select((self.index + n - 1) % n),
@@ -217,11 +286,39 @@ impl View {
             c.text((SIZE - text_width(s, scale)) / 2, y, scale, s, color);
         };
         centered(&mut c, 10, 2, "MODEL VIEWER", DIM);
-        centered(&mut c, 32, 5, MODELS[self.index].name, BRIGHT);
-        let page = format!("{}/{}", self.index + 1, MODELS.len());
+        let name = &self.items[self.index].name;
+        // As large as fits, and cut short at the smallest size.
+        let (scale, name) = match [5, 3, 2]
+            .into_iter()
+            .find(|&s| text_width(name, s) <= SIZE - 16)
+        {
+            Some(s) => (s, name.clone()),
+            None => {
+                let fit = ((SIZE - 16) / 8) as usize - 2;
+                (
+                    2,
+                    format!("{}..", name.chars().take(fit).collect::<String>()),
+                )
+            }
+        };
+        centered(&mut c, 42 - 5 * scale / 2, scale, &name, BRIGHT);
+        let simplified_from = match self.items[self.index].source {
+            Source::Opened {
+                simplified_from, ..
+            } => simplified_from,
+            Source::Builtin(_) => None,
+        };
+        let mut page = format!("{}/{}", self.index + 1, self.items.len());
+        if simplified_from.is_some() {
+            page += "  SIMPLIFIED";
+        }
         centered(&mut c, 64, 2, &page, DIM);
         let m = self.model();
-        let stats = format!("V {}  T {}", m.positions.len(), m.triangles());
+        // A simplified model also shows how many triangles the file had.
+        let mut stats = format!("V {}  T {}", m.positions.len(), m.triangles());
+        if let Some(n) = simplified_from {
+            stats += &format!("/{n}");
+        }
         centered(&mut c, 84, 2, &stats, DIM);
 
         let labels = [
@@ -393,6 +490,24 @@ impl Application for Component {
     }
 }
 
+impl Opener for Component {
+    fn accepts() -> Vec<String> {
+        formats::EXTENSIONS.iter().map(|e| e.to_string()).collect()
+    }
+
+    fn open(name: String, contents: Vec<u8>) -> Result<(), String> {
+        APP.with_borrow_mut(|a| {
+            let Some(app) = a else {
+                return Err("the viewer has not started yet".into());
+            };
+            app.view.open(&name, &contents)?;
+            app.draw_panel();
+            app.draw_model();
+            Ok(())
+        })
+    }
+}
+
 impl VolumeApplication for Component {
     fn on_volume_pointer(event: VolumePointerEvent) {
         APP.with_borrow_mut(|a| {
@@ -533,6 +648,82 @@ mod tests {
             }
             click(&mut v, NEXT);
         }
+    }
+
+    #[test]
+    fn an_opened_file_joins_the_list_and_is_shown() {
+        let mut v = View::new();
+        v.open("tri.obj", b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+            .unwrap();
+        assert_eq!(v.index, MODELS.len());
+        assert_eq!(v.items[v.index].name, "TRI");
+        assert!(v.flat, "an OBJ without normals starts flat");
+        assert_eq!(v.mesh().indices.len(), 3);
+        click(&mut v, NEXT);
+        assert_eq!(v.index, 0, "paging wraps past the opened model");
+        assert!(v.open("junk.obj", b"f 1 2 3\n").is_err());
+        assert_eq!(
+            v.items.len(),
+            MODELS.len() + 1,
+            "a file that fails adds nothing"
+        );
+    }
+
+    #[test]
+    fn only_the_newest_opened_models_are_kept() {
+        let mut v = View::new();
+        for i in 0..MAX_OPENED + 2 {
+            v.open(
+                &format!("m{i}.obj"),
+                b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(v.items.len(), MODELS.len() + MAX_OPENED);
+        assert_eq!(v.items[MODELS.len()].name, "M2");
+        assert_eq!(v.index, v.items.len() - 1);
+    }
+
+    #[test]
+    fn a_model_with_too_many_triangles_is_simplified_to_fit() {
+        // A grid of 200 by 200 squares: 80000 triangles.
+        let n = 200;
+        let mut src = String::new();
+        for i in 0..=n {
+            for j in 0..=n {
+                src += &format!("v {i} {} {j}\n", ((i * j) as f32 * 0.01).sin());
+            }
+        }
+        for i in 0..n {
+            for j in 0..n {
+                let k = |i: usize, j: usize| i * (n + 1) + j + 1;
+                src += &format!(
+                    "f {} {} {} {}\n",
+                    k(i, j),
+                    k(i, j + 1),
+                    k(i + 1, j + 1),
+                    k(i + 1, j)
+                );
+            }
+        }
+        let mut v = View::new();
+        v.open("terrain.obj", src.as_bytes()).unwrap();
+        let t = v.model().triangles();
+        assert!(t <= MAX_TRIANGLES && t > MAX_TRIANGLES / 4, "{t} triangles");
+        v.flat = true;
+        let m = v.mesh();
+        assert!(m.positions.len() / 3 <= 65536);
+        assert!(m.positions.iter().all(|p| p.abs() <= SIDE / 2.0));
+        assert!(v.panel().pixels.len() == (SIZE * SIZE * 4) as usize);
+    }
+
+    #[test]
+    fn a_long_name_is_cut_short_to_fit_the_panel() {
+        let mut v = View::new();
+        let long = format!("{}.obj", "A".repeat(80));
+        v.open(&long, b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n")
+            .unwrap();
+        v.panel();
     }
 
     #[test]

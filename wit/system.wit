@@ -177,6 +177,18 @@ interface volume-application {
     on-volume-pointer: func(event: volume-pointer-event);
 }
 
+/// Exported by apps that open files the user hands them. The app never reaches the file
+/// system: the host reads a file the user picked, such as one dropped on the page, and
+/// passes its name and contents.
+interface opener {
+    /// The kinds of file the app opens, as lower-case extensions without the dot, such
+    /// as "obj". The host offers the app only files with one of them.
+    accepts: func() -> list<string>;
+    /// Opens a file. `name` is its name without any folder. An error is a short message
+    /// for the user.
+    open: func(name: string, contents: list<u8>) -> result<_, string>;
+}
+
 interface compositor {
     use types.{
         surface-info, spatial-event, pointer-event, quad, quat, ray, vec3, plane,
@@ -254,6 +266,12 @@ world volume-app {
     include app;
     import volumes;
     export volume-application;
+}
+
+/// A volume app that also opens files the user hands it, such as a model viewer.
+world volume-opener-app {
+    include volume-app;
+    export opener;
 }
 
 world compositor-component {
