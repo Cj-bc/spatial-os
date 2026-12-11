@@ -16,6 +16,8 @@ export const SURFACE_LIMITS = {
 export const VOLUME_LIMITS = {
   /** Metres along each side of a volume's box. */
   maxSize: 2,
+  /** Metres along each side of a volume's box as the compositor draws it, scale included. */
+  maxPlacedSize: 4,
   maxVolumesPerOwner: 2,
   maxVolumes: 8,
   maxVertices: 65536,

@@ -139,8 +139,9 @@ uniform sampler2D surface;
 out vec4 color;
 void main() { color = occlude(texture(surface, uv)); }`;
 
-// A volume's mesh, turned by its placement's quaternion and moved to its center, lit by one
-// fixed light from above so its faces read as solid.
+// A volume's mesh, scaled, turned by its placement's quaternion and moved to its center, lit
+// by one fixed light from above so its faces read as solid. The scale is the same along every
+// axis, so the normals only need turning.
 const MESH_VS = `#version 300 es
 in vec3 position;
 in vec3 normal;
@@ -148,6 +149,7 @@ in vec4 color;
 uniform mat4 viewProj;
 uniform vec3 center;
 uniform vec4 orientation;
+uniform float scale;
 out vec3 vNormal;
 out vec4 vColor;
 vec3 turn(vec3 v) {
@@ -157,7 +159,7 @@ vec3 turn(vec3 v) {
 void main() {
   vNormal = turn(normal);
   vColor = color;
-  gl_Position = viewProj * vec4(center + turn(position), 1.0);
+  gl_Position = viewProj * vec4(center + turn(position * scale), 1.0);
 }`;
 
 const MESH_FS = `#version 300 es
@@ -409,6 +411,7 @@ export class Renderer {
         const { center: c, orientation: q } = placement;
         gl.uniform3f(gl.getUniformLocation(this.#mesh, "center"), c.x, c.y, c.z);
         gl.uniform4f(gl.getUniformLocation(this.#mesh, "orientation"), q.x, q.y, q.z, q.w);
+        gl.uniform1f(gl.getUniformLocation(this.#mesh, "scale"), placement.scale);
         gl.bindVertexArray(entry.vao);
         gl.drawElements(gl.TRIANGLES, entry.count, gl.UNSIGNED_INT, 0);
       }

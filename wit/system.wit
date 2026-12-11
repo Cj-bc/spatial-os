@@ -94,15 +94,19 @@ interface types {
     }
 
     /// A volume in reference space. Before `orientation` is applied its box is
-    /// axis-aligned and its front faces +Z, like a quad.
+    /// axis-aligned and its front faces +Z, like a quad. `scale` enlarges the box and
+    /// everything in it evenly about `center`: a volume-local point p is drawn at
+    /// center + orientation(p * scale). The app keeps working in its own coordinates.
     record volume-placement {
         volume-id: u32,
         center: vec3,
         orientation: quat,
+        scale: f32,
     }
 
     /// Volume-local event. `ray` is the pointer's ray in the volume's own coordinates,
-    /// and `point` is where it meets the volume's collider, if it does.
+    /// and `point` is where it meets the volume's collider, if it does. Both are
+    /// unaffected by the placement's `scale`.
     record volume-pointer-event {
         pointer-id: u32,
         phase: pointer-phase,
