@@ -2,13 +2,15 @@
 // and bundles the web page into dist/. Run inside the dev container: `deno task build`.
 import { transpile } from "@bytecodealliance/jco-transpile";
 
-type World = "app" | "timed-app" | "volume-app" | "compositor";
+type World = "app" | "timed-app" | "volume-app" | "volume-opener-app" | "compositor";
 
 /** Imports each world may have. Anything else fails the build. */
 export const ALLOWED_IMPORTS: Record<World, readonly string[]> = {
   app: ["spatial:system/surfaces"],
   "timed-app": ["spatial:system/surfaces", "spatial:system/clock"],
   "volume-app": ["spatial:system/surfaces", "spatial:system/volumes"],
+  // Opening files adds an export, not an import: the app is handed bytes, never a path.
+  "volume-opener-app": ["spatial:system/surfaces", "spatial:system/volumes"],
   compositor: [],
 };
 
@@ -24,6 +26,7 @@ export const COMPONENTS: Spec[] = [
   { name: "color", crate: "color", world: "app" },
   { name: "clock", crate: "clock", world: "timed-app" },
   { name: "cube", crate: "cube", world: "volume-app" },
+  { name: "model-viewer", crate: "model-viewer", world: "volume-opener-app" },
   { name: "compositor", crate: "compositor", world: "compositor" },
   { name: "compositor-vertical", crate: "compositor", world: "compositor", features: ["vertical"] },
   { name: "compositor-mobile", crate: "compositor-mobile", world: "compositor" },

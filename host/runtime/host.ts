@@ -44,6 +44,22 @@ export const FRAME_LIMITS = {
   maxDecorations: 4 * SURFACE_LIMITS.maxSurfaces + (4 + 2) * MAX_POINTERS + VOLUME_LIMITS.maxVolumes,
 } as const;
 
+/** What the host passes to an app that opens files. */
+export const OPEN_LIMITS = {
+  /** Bytes in one file. */
+  maxBytes: 64 * 1024 * 1024,
+  /** Characters kept of a file's name. */
+  maxName: 255,
+  /** Extensions an app may say it opens, and characters in each. */
+  maxExtensions: 32,
+  maxExtension: 16,
+} as const;
+
+/** A file the host would not pass on, or one the app could not open. `message` is for the user. */
+export class OpenError extends Error {
+  override name = "OpenError";
+}
+
 export type CoreLoader = (component: string, path: string) => Promise<WebAssembly.Module>;
 
 /** The shape jco's `instantiation: "async"` output exports. */
@@ -77,6 +93,13 @@ export interface TimedAppExports extends AppExports {
 export interface VolumeAppExports extends AppExports {
   volumeApplication: { onVolumePointer(event: VolumePointerEvent): void };
 }
+export interface OpenerExports extends VolumeAppExports {
+  opener: {
+    accepts(): string[];
+    /** Throws the app's message as a string when the file cannot be opened. */
+    open(name: string, contents: Uint8Array): void;
+  };
+}
 type CompositorInstance = { name: string; exports: CompositorExports & { _util: { stop(): void } } };
 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
@@ -87,11 +110,13 @@ export type AppModule = ComponentModule<SurfacesImport, AppExports>;
 export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
 /** A `volume-app` component: an app that also shows 3D volumes. */
 export type VolumeAppModule = ComponentModule<VolumeAppImports, VolumeAppExports>;
+/** A `volume-opener-app` component: a volume app that also opens files the user hands it. */
+export type VolumeOpenerAppModule = ComponentModule<VolumeAppImports, OpenerExports>;
 // The compositor world imports nothing, so it gets an empty import object.
 export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
 
 /** The worlds an app can be built for. Each has its own import allowlist in scripts/build.ts. */
-export type AppWorld = "app" | "timed-app" | "volume-app";
+export type AppWorld = "app" | "timed-app" | "volume-app" | "volume-opener-app";
 
 export interface App {
   readonly name: string;
@@ -99,6 +124,21 @@ export interface App {
   readonly exports: AppExports & { _util: { stop(): void } };
   /** Present only for `timed-app` components. */
   readonly ticker?: TimedAppExports["ticker"];
+  /** Present only for `volume-opener-app` components. */
+  readonly opener?: OpenerExports["opener"];
+  /** The extensions the app opens, lower case and without the dot. Empty if it opens none. */
+  readonly accepts: readonly string[];
+}
+
+/** `name` without any folder, cut to the length the host passes on. */
+function baseName(name: string): string {
+  return [...(name.split(/[\\/]/).pop() ?? "")].slice(0, OPEN_LIMITS.maxName).join("");
+}
+
+/** The lower-case extension of `name`, without the dot, or "" if it has none. */
+export function extensionOf(name: string): string {
+  const dot = name.lastIndexOf(".");
+  return dot > 0 ? name.slice(dot + 1).toLowerCase() : "";
 }
 
 /** A frame the backend can draw. Every ID in it refers to a live surface. */
@@ -333,17 +373,25 @@ export class Host {
    * Instantiates an app now; it is initialized at the start of the next frame.
    * Only a `timed-app` launch grants `spatial:system/clock`. A component that imports it
    * but is launched as a plain `app` fails to instantiate. Likewise only a `volume-app`
-   * launch grants `spatial:system/volumes`.
+   * launch grants `spatial:system/volumes`, and so does `volume-opener-app`, which also
+   * lets the user hand the app files with `open`.
    */
   launch(name: string, module: AppModule, world?: "app"): Promise<OwnerId>;
   launch(name: string, module: TimedAppModule, world: "timed-app"): Promise<OwnerId>;
   launch(name: string, module: VolumeAppModule, world: "volume-app"): Promise<OwnerId>;
-  async launch(name: string, module: AppModule | TimedAppModule | VolumeAppModule, world: AppWorld = "app"): Promise<OwnerId> {
+  launch(name: string, module: VolumeOpenerAppModule, world: "volume-opener-app"): Promise<OwnerId>;
+  async launch(
+    name: string,
+    module: AppModule | TimedAppModule | VolumeAppModule | VolumeOpenerAppModule,
+    world: AppWorld = "app",
+  ): Promise<OwnerId> {
     const owner = this.registry.newOwner();
     const loader = (p: string) => this.#loadCore(name, p);
     const surfaces = bindSurfaces(this.registry, owner);
     let exports: App["exports"];
     let ticker: App["ticker"];
+    let opener: App["opener"];
+    let accepts: string[] = [];
     if (world === "timed-app") {
       const timed = await (module as TimedAppModule).instantiate(loader, {
         "spatial:system/surfaces": surfaces,
@@ -355,8 +403,8 @@ export class Host {
       }
       exports = timed;
       ticker = timed.ticker;
-    } else if (world === "volume-app") {
-      const volume = await (module as VolumeAppModule).instantiate(loader, {
+    } else if (world === "volume-app" || world === "volume-opener-app") {
+      const volume = await (module as VolumeOpenerAppModule).instantiate(loader, {
         "spatial:system/surfaces": surfaces,
         "spatial:system/volumes": bindVolumes(this.registry, owner),
       });
@@ -364,16 +412,69 @@ export class Host {
         volume._util.stop();
         throw new TypeError(`${name} does not export spatial:system/volume-application`);
       }
+      if (world === "volume-opener-app") {
+        if (typeof volume.opener?.open !== "function" || typeof volume.opener?.accepts !== "function") {
+          volume._util.stop();
+          throw new TypeError(`${name} does not export spatial:system/opener`);
+        }
+        opener = volume.opener;
+        try {
+          accepts = opener.accepts()
+            .slice(0, OPEN_LIMITS.maxExtensions)
+            .map((e) => e.replace(/^\./, "").toLowerCase())
+            .filter((e) => e.length > 0 && e.length <= OPEN_LIMITS.maxExtension);
+        } catch (e) {
+          volume._util.stop();
+          throw e;
+        }
+      }
       exports = volume;
     } else {
       exports = await (module as AppModule).instantiate(loader, { "spatial:system/surfaces": surfaces });
     }
     this.#lifecycle.push(() => {
-      const app: App = { name, owner, exports, ticker };
+      const app: App = { name, owner, exports, ticker, opener, accepts };
       this.#apps.set(owner, app);
       this.#guard(app, () => exports.application.init());
     });
     return owner;
+  }
+
+  /**
+   * Hands an app a file the user picked. The host checks it now and passes it at the start
+   * of the next frame, with its name cut to the base name and its bytes copied, so the
+   * caller may reuse them. Resolves once the app has opened it. Rejects with an
+   * `OpenError` if the app does not open files of that kind, the file is too large, the
+   * app is gone, or the app could not open it; the message says which. An app that traps
+   * while opening is stopped, like any app that traps.
+   */
+  open(owner: OwnerId, name: string, contents: Uint8Array): Promise<void> {
+    const app = this.#apps.get(owner);
+    const file = baseName(name);
+    if (!app?.opener) return Promise.reject(new OpenError(`${app?.name ?? "that app"} does not open files`));
+    if (!app.accepts.includes(extensionOf(file))) {
+      return Promise.reject(new OpenError(`${app.name} does not open ${file || "files without a name"}`));
+    }
+    if (contents.length > OPEN_LIMITS.maxBytes) {
+      return Promise.reject(new OpenError(`${file} is larger than ${OPEN_LIMITS.maxBytes / 1024 / 1024} MiB`));
+    }
+    const bytes = contents.slice();
+    return new Promise((resolve, reject) => {
+      this.#lifecycle.push(() => {
+        const now = this.#apps.get(owner);
+        if (now !== app || !app.opener) return reject(new OpenError(`${app.name} closed before ${file} was opened`));
+        try {
+          app.opener.open(file, bytes);
+          resolve();
+        } catch (e) {
+          // An error the app returns arrives as its message. Anything else is a trap.
+          if (typeof e === "string") return reject(new OpenError(e));
+          this.#events.onFault?.(app.name, e);
+          this.terminate(app.owner);
+          reject(new OpenError(`${app.name} stopped while opening ${file}`));
+        }
+      });
+    });
   }
 
   /** Stops an app at the start of the next frame and releases everything it owns. */
