@@ -107,6 +107,8 @@ export interface VolumePlacement {
   volumeId: number;
   center: Vec3;
   orientation: Quat;
+  /** Enlarges the box and its contents evenly about `center`. */
+  scale: number;
 }
 export interface VolumePointerEvent {
   pointerId: number;
