@@ -140,10 +140,11 @@ const WALL_GAP: f32 = 0.01;
 /// A dragged panel whose center comes this close to a wall offers to stick to it.
 const SNAP_DISTANCE: f32 = 0.15;
 
-/// A panel stuck to a wall slides along it while dragged, and comes off only when the
-/// drag would take its center further than this from the wall. Being larger than
-/// SNAP_DISTANCE, a panel just pulled off does not offer to stick again at once.
-const DETACH_DISTANCE: f32 = 0.3;
+/// A panel stuck to a wall slides along it while dragged, and comes off as soon as the
+/// drag would take its center further than this from the wall. Being smaller than
+/// SNAP_DISTANCE, a panel just pulled off still offers to stick again: it is free while
+/// dragged, but releasing it within SNAP_DISTANCE puts it back on the wall.
+const DETACH_DISTANCE: f32 = 0.03;
 
 /// Where a panel centered at `c` would sit on `wall`: straight across from `c`, just off
 /// the wall on the side the origin is on, flat against the wall and upright. `None` if
@@ -188,6 +189,49 @@ fn snap_wall(planes: &[Plane], c: Vec3) -> Option<Plane> {
         .filter(|p| p.kind == PlaneKind::Wall)
         .filter(|p| distance_to(p, c) <= SNAP_DISTANCE && spot_on(p, c).is_some())
         .min_by(|a, b| distance_to(a, c).total_cmp(&distance_to(b, c)))
+        .copied()
+}
+
+/// A plane counts as level when its normal is within about 18° of straight up or down.
+const LEVEL_COS: f32 = 0.95;
+
+/// Whether a volume can rest on `plane`: a floor, or an unnamed surface such as a table,
+/// that lies level. Ceilings are left out, since a volume would rest on their far side.
+fn is_level_surface(plane: &Plane) -> bool {
+    matches!(plane.kind, PlaneKind::Floor | PlaneKind::Other)
+        && basis_of(&plane.orientation).normal.y.abs() >= LEVEL_COS
+}
+
+/// The bottom of a volume centered at `c` with box `size`: the underside of its plate.
+fn underside(c: Vec3, size: Vec3) -> Vec3 {
+    sub(c, v3(0.0, size.y / 2.0 + PLATE_GAP, 0.0))
+}
+
+/// Where a volume centered at `c` would rest on `surface`: straight above or below `c`,
+/// with its plate WALL_GAP above the surface. `None` if `c` is not over the surface itself.
+/// The box stays upright, so only its center moves.
+fn rest_on(surface: &Plane, c: Vec3, size: Vec3) -> Option<Vec3> {
+    let b = basis_of(&surface.orientation);
+    let rel = sub(c, surface.center);
+    let (x, y) = (dot(rel, b.right), dot(rel, b.up));
+    if !(x.abs() <= surface.width / 2.0 && y.abs() <= surface.height / 2.0) {
+        return None;
+    }
+    // How far the underside is above the surface, measured straight up.
+    let drop = dot(sub(underside(c, size), surface.center), b.normal) / b.normal.y;
+    let on = sub(c, v3(0.0, drop - WALL_GAP, 0.0));
+    (on.x.is_finite() && on.y.is_finite() && on.z.is_finite()).then_some(on)
+}
+
+/// The surface a volume centered at `c` would rest on if released now: the nearest level
+/// one within SNAP_DISTANCE of its underside that it is over or under.
+fn snap_surface(planes: &[Plane], c: Vec3, size: Vec3) -> Option<Plane> {
+    let bottom = underside(c, size);
+    planes
+        .iter()
+        .filter(|p| is_level_surface(p))
+        .filter(|p| distance_to(p, bottom) <= SNAP_DISTANCE && rest_on(p, c, size).is_some())
+        .min_by(|a, b| distance_to(a, bottom).total_cmp(&distance_to(b, bottom)))
         .copied()
 }
 
@@ -679,7 +723,8 @@ enum Grip {
         /// updated with; pushes and pulls are added up frame by frame.
         range: f32,
         last: Ray,
-        /// The wall the panel would stick to if released now.
+        /// The wall the panel would stick to, or the level surface the volume would
+        /// rest on, if released now.
         snap: Option<Plane>,
     },
 }
@@ -708,8 +753,9 @@ struct State {
     /// Where each live panel's center is. A panel gets its slot from `layout` when it
     /// first appears and keeps it, or wherever the user dragged it, until it goes away.
     placements: BTreeMap<u32, Vec3>,
-    /// Panels stuck to a wall, and the wall as it was when they stuck. A stuck panel
-    /// lies flat against it instead of facing the origin.
+    /// Panels stuck to a wall and volumes resting on a level surface, and the plane as it
+    /// was when they snapped. A stuck panel lies flat against its wall instead of facing
+    /// the origin; a resting volume stays upright and turns as before.
     stuck: BTreeMap<u32, Plane>,
     /// The room's surfaces as the backend last reported them.
     planes: Vec<Plane>,
@@ -733,8 +779,9 @@ impl State {
         self.placements.retain(|id, _| {
             surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
         });
-        self.stuck
-            .retain(|id, _| surfaces.iter().any(|s| s.id == *id));
+        self.stuck.retain(|id, _| {
+            surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
+        });
         for slot in &slots {
             if !self.placements.contains_key(&slot.surface_id) {
                 // Panels make room for panels only; volumes have a layout of their own.
@@ -987,7 +1034,8 @@ impl State {
                 ) => {
                     if ev.phase == PointerPhase::Up {
                         pointer.grip = Grip::Free;
-                        // Released while a guide showed: the panel goes where the guide was.
+                        // Released while a guide showed: the panel or volume goes where the
+                        // guide was.
                         if let Some(wall) = snap
                             && let Some(q) = quads.iter_mut().find(|q| q.surface_id == held)
                             && let Some((on, flat)) = spot_on(&wall, q.center)
@@ -996,6 +1044,15 @@ impl State {
                             q.orientation = quat_from(flat);
                             self.placements.insert(held, on);
                             self.stuck.insert(held, wall);
+                        } else if let Some(surface) = snap
+                            && let Some(size) = self.volume_info(held).map(|i| i.size)
+                            && let Some(v) = vols.iter_mut().find(|v| v.volume_id == held)
+                            && let Some(on) = rest_on(&surface, v.center, size)
+                        {
+                            v.center = on;
+                            v.orientation = quat_from(level_facing_origin(on));
+                            self.placements.insert(held, on);
+                            self.stuck.insert(held, surface);
                         }
                     } else if let Some(ray) = &ev.target_ray
                         && let range = pushed(range, &last, ray)
@@ -1009,8 +1066,24 @@ impl State {
                         if !(center.x.is_finite() && center.y.is_finite() && center.z.is_finite()) {
                             // Leave everything where it was.
                         } else if let Some(v) = vols.iter_mut().find(|v| v.volume_id == held) {
-                            // Volumes do not stick to walls; they only follow the drag.
                             let center = clamp_reach(center);
+                            // Volumes do not stick to walls but rest on level surfaces. One
+                            // resting slides along its surface until the drag takes it too
+                            // far off; a free one offers to rest on a surface nearby.
+                            let size = self.volume_info(held).map_or(v3(0.0, 0.0, 0.0), |i| i.size);
+                            let slid = self.stuck.get(&held).and_then(|surface| {
+                                (distance_to(surface, underside(center, size)) <= DETACH_DISTANCE)
+                                    .then(|| rest_on(surface, center, size))
+                                    .flatten()
+                            });
+                            let center = match slid {
+                                Some(on) => on,
+                                None => {
+                                    self.stuck.remove(&held);
+                                    snap = snap_surface(&self.planes, center, size);
+                                    center
+                                }
+                            };
                             v.center = center;
                             v.orientation = quat_from(level_facing_origin(center));
                             self.placements.insert(held, center);
@@ -1194,6 +1267,37 @@ impl State {
                 })
             })
             .collect();
+        // A volume's guide is its plate where it would rest.
+        let volume_guides: Vec<Decoration> = self
+            .pointers
+            .values()
+            .filter_map(|p| match p.grip {
+                Grip::Dragging {
+                    id,
+                    snap: Some(surface),
+                    ..
+                } => Some((id, surface)),
+                _ => None,
+            })
+            .filter_map(|(id, surface)| {
+                let v = vols.iter().find(|v| v.volume_id == id)?;
+                let size = self.volume_info(id)?.size;
+                let on = rest_on(&surface, v.center, size)?;
+                let resting = VolumePlacement {
+                    center: on,
+                    orientation: quat_from(level_facing_origin(on)),
+                    ..*v
+                };
+                let (center, basis, width, height) = plate(&resting, size);
+                Some(Decoration {
+                    center,
+                    orientation: quat_from(basis),
+                    width,
+                    height,
+                    kind: DecorationKind::SnapGuide,
+                })
+            })
+            .collect();
         let plates: Vec<Decoration> = vols
             .iter()
             .filter_map(|v| {
@@ -1221,6 +1325,7 @@ impl State {
             })
             .chain(plates)
             .chain(guides)
+            .chain(volume_guides)
             .collect();
 
         FrameResult {
@@ -2612,11 +2717,38 @@ mod tests {
     #[test]
     fn pulling_a_stuck_panel_a_little_keeps_it_on_the_wall() {
         let (mut st, _) = stuck_state();
-        // The panel is pulled in by DEPTH_GAIN + 1 times the hand's movement.
-        let (q, _) = drag_stuck(&mut st, pulled(0.04));
+        // The panel is pulled in by DEPTH_GAIN + 1 times the hand's movement: 2 cm here.
+        let (q, _) = drag_stuck(&mut st, pulled(0.004));
         assert!(
             (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
             "{:?}",
+            dbg3(q.center)
+        );
+    }
+
+    #[test]
+    fn a_panel_pulled_just_off_its_wall_comes_free_but_offers_to_stick_again() {
+        let (mut st, _) = stuck_state();
+        // 10 cm off: past DETACH_DISTANCE, within SNAP_DISTANCE.
+        let (q, r) = drag_stuck(&mut st, pulled(0.02));
+        assert!(
+            q.center.z > -2.95,
+            "came off the wall: {:?}",
+            dbg3(q.center)
+        );
+        assert!(
+            near(
+                basis_of(&q.orientation).normal,
+                normalize(scale(q.center, -1.0)).unwrap()
+            ),
+            "faces the origin while free"
+        );
+        assert_eq!(guides(&r).len(), 4, "the guide shows again");
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        assert!(
+            (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
+            "released within reach of the wall, it goes back: {:?}",
             dbg3(q.center)
         );
     }
@@ -2977,6 +3109,214 @@ mod volume_tests {
         assert!(r.volumes.is_empty());
         assert_eq!(r.focus, None);
         assert!(!st.placements.contains_key(&7));
+    }
+
+    // Resting on level surfaces: near a floor or table a dragged volume shows its plate
+    // where it would rest, releasing there sets it down, and it slides along the surface
+    // until pulled well away. Walls and ceilings do not take volumes.
+
+    /// A level plane at height `y` under the default cube spot, 2 m wide and 1 m deep,
+    /// facing up.
+    fn level(kind: PlaneKind, y: f32) -> Plane {
+        let h = std::f32::consts::FRAC_1_SQRT_2;
+        Plane {
+            id: 3,
+            kind,
+            center: v3(0.0, y, -1.4),
+            orientation: Quat {
+                x: -h,
+                y: 0.0,
+                z: 0.0,
+                w: h,
+            },
+            width: 2.0,
+            height: 1.0,
+        }
+    }
+
+    const TABLE_Y: f32 = -0.65;
+
+    /// Where the cube's center ends up resting on a surface at TABLE_Y.
+    const RESTING_Y: f32 = TABLE_Y + WALL_GAP + PLATE_GAP + CUBE / 2.0;
+
+    /// Puts cube 7 at `at` with `planes`, grabs its plate from the origin and holds still
+    /// for a frame. Returns the grab ray and the frame after the hold.
+    fn hold_cube_at(st: &mut State, at: Vec3) -> (Ray, FrameResult) {
+        st.placements.insert(7, at);
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let (plate_center, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
+        let front = basis_of(&v.orientation).normal;
+        let grab = from_origin_to(add(plate_center, scale(front, CUBE / 2.0 + 0.02)));
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(grab))]);
+        (grab, r)
+    }
+
+    fn with_cube_over(plane: Plane) -> State {
+        State {
+            planes: vec![plane],
+            ..with_cube()
+        }
+    }
+
+    fn guides(r: &FrameResult) -> Vec<&Decoration> {
+        r.decorations
+            .iter()
+            .filter(|d| matches!(d.kind, DecorationKind::SnapGuide))
+            .collect()
+    }
+
+    /// The cube is put just above a table, so its underside is 6 cm over it.
+    const JUST_ABOVE: Vec3 = v3(0.2, -0.55, -1.4);
+
+    #[test]
+    fn dragging_a_volume_near_a_level_surface_shows_its_plate_resting_there() {
+        for kind in [PlaneKind::Floor, PlaneKind::Other] {
+            let mut st = with_cube_over(level(kind, TABLE_Y));
+            let (_, r) = hold_cube_at(&mut st, JUST_ABOVE);
+            assert!(
+                near(placed(&r, 7).center, JUST_ABOVE),
+                "the volume itself still follows the drag"
+            );
+            let got = guides(&r);
+            let [g] = got.as_slice() else {
+                panic!("expected one guide for {kind:?}, got {}", got.len())
+            };
+            assert!(
+                near(g.center, v3(JUST_ABOVE.x, TABLE_Y + WALL_GAP, JUST_ABOVE.z)),
+                "{:?}",
+                (g.center.x, g.center.y, g.center.z)
+            );
+            assert!(near(basis_of(&g.orientation).normal, v3(0.0, 1.0, 0.0)));
+        }
+    }
+
+    #[test]
+    fn a_volume_far_from_or_beside_a_surface_shows_no_guide() {
+        let mut st = with_cube_over(level(PlaneKind::Floor, -1.6));
+        let (_, r) = hold_cube_at(&mut st, JUST_ABOVE);
+        assert!(guides(&r).is_empty(), "too far above the floor");
+        let mut st = with_cube_over(level(PlaneKind::Other, TABLE_Y));
+        let (_, r) = hold_cube_at(&mut st, v3(1.3, -0.55, -1.4));
+        assert!(guides(&r).is_empty(), "past the table's edge");
+    }
+
+    #[test]
+    fn walls_ceilings_and_tilted_planes_do_not_take_volumes() {
+        let mut tilted = level(PlaneKind::Other, TABLE_Y);
+        // Tipped 45° from level.
+        let (s, c) = (std::f32::consts::PI / 8.0).sin_cos();
+        tilted.orientation = Quat {
+            x: -s,
+            y: 0.0,
+            z: 0.0,
+            w: c,
+        };
+        let planes = [
+            level(PlaneKind::Wall, TABLE_Y),
+            level(PlaneKind::Ceiling, TABLE_Y),
+            tilted,
+        ];
+        for plane in planes {
+            let mut st = with_cube_over(plane);
+            let (grab, r) = hold_cube_at(&mut st, JUST_ABOVE);
+            assert!(guides(&r).is_empty(), "{:?}", plane.kind);
+            let r = st.frame(panels(), vec![ev(1, PointerPhase::Up, Some(grab))]);
+            assert!(near(placed(&r, 7).center, JUST_ABOVE));
+        }
+    }
+
+    fn resting_state() -> (State, Ray) {
+        let mut st = with_cube_over(level(PlaneKind::Other, TABLE_Y));
+        let (grab, _) = hold_cube_at(&mut st, JUST_ABOVE);
+        st.frame(panels(), vec![ev(1, PointerPhase::Up, Some(grab))]);
+        (st, grab)
+    }
+
+    #[test]
+    fn releasing_while_a_guide_shows_sets_the_volume_down_on_the_surface() {
+        let (mut st, _) = resting_state();
+        let r = st.frame(panels(), vec![]);
+        let v = placed(&r, 7);
+        assert!(
+            near(v.center, v3(JUST_ABOVE.x, RESTING_Y, JUST_ABOVE.z)),
+            "{:?}",
+            (v.center.x, v.center.y, v.center.z)
+        );
+        let b = basis_of(&v.orientation);
+        assert!(
+            b.normal.y.abs() < 1e-5 && near(b.up, v3(0.0, 1.0, 0.0)),
+            "still level"
+        );
+        assert!(guides(&r).is_empty(), "the guide goes away");
+    }
+
+    #[test]
+    fn cancelling_near_a_surface_does_not_set_the_volume_down() {
+        let mut st = with_cube_over(level(PlaneKind::Other, TABLE_Y));
+        hold_cube_at(&mut st, JUST_ABOVE);
+        st.frame(panels(), vec![ev(1, PointerPhase::Cancel, None)]);
+        let r = st.frame(panels(), vec![]);
+        assert!(near(placed(&r, 7).center, JUST_ABOVE));
+        assert!(guides(&r).is_empty());
+    }
+
+    /// Grabs resting cube 7's plate from the origin, then moves to what `to` makes of
+    /// the grab ray. Returns the volume after the move.
+    fn drag_resting(st: &mut State, to: impl Fn(Ray) -> Ray) -> (VolumePlacement, FrameResult) {
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let (plate_center, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
+        let front = basis_of(&v.orientation).normal;
+        let grab = from_origin_to(add(plate_center, scale(front, CUBE / 2.0 + 0.02)));
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to(grab)))]);
+        (placed(&r, 7), r)
+    }
+
+    #[test]
+    fn dragging_a_resting_volume_slides_it_along_the_surface() {
+        let (mut st, _) = resting_state();
+        let (v, r) = drag_resting(&mut st, |g| Ray {
+            // A drag swings the volume about the hand, which lifts it as it goes sideways:
+            // keep the move short enough to stay within DETACH_DISTANCE.
+            direction: add(g.direction, v3(0.08, 0.0, 0.0)),
+            ..g
+        });
+        assert!((v.center.y - RESTING_Y).abs() < 1e-4, "{:?}", v.center.y);
+        assert!(
+            v.center.x > JUST_ABOVE.x + 0.05,
+            "it moved: {:?}",
+            v.center.x
+        );
+        assert!(
+            guides(&r).is_empty(),
+            "no guide while it already rests there"
+        );
+    }
+
+    #[test]
+    fn lifting_a_resting_volume_well_away_takes_it_off_the_surface() {
+        let (mut st, _) = resting_state();
+        let (v, _) = drag_resting(&mut st, |g| Ray {
+            direction: add(g.direction, v3(0.0, 0.4, 0.0)),
+            ..g
+        });
+        assert!(v.center.y > RESTING_Y + 0.3, "came off: {:?}", v.center.y);
+        st.frame(panels(), vec![ev(1, PointerPhase::Up, None)]);
+        let after = placed(&st.frame(panels(), vec![]), 7);
+        assert!(
+            near(after.center, v.center),
+            "and stays off it after release"
+        );
+        assert!(!st.stuck.contains_key(&7));
+    }
+
+    #[test]
+    fn a_resting_volume_stays_put_when_its_surface_is_no_longer_reported() {
+        let (mut st, _) = resting_state();
+        st.planes.clear();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        assert!(near(v.center, v3(JUST_ABOVE.x, RESTING_Y, JUST_ABOVE.z)));
     }
 
     #[test]
