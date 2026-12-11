@@ -123,6 +123,22 @@ const MISS_LENGTH: f32 = 3.0;
 /// Each panel is surrounded by a frame this wide, which is what a drag grabs.
 const FRAME_WIDTH: f32 = 0.04;
 
+/// Each corner of a panel's frame, and of a volume's plate, is a resize handle: an L that
+/// runs this far along both edges from the outer corner and is as thick as the frame.
+const CORNER_ARM: f32 = 0.1;
+
+/// Resizing keeps a panel's longest side between these, in metres.
+const MIN_PANEL_SIDE: f32 = 0.2;
+const MAX_PANEL_SIDE: f32 = 4.0;
+
+/// Resizing keeps the longest side of a volume's box between these, in metres.
+const MIN_VOLUME_SIDE: f32 = 0.1;
+const MAX_VOLUME_SIDE: f32 = 3.0;
+
+/// A highlighted corner is drawn this far in front of the frame or plate under it, so the
+/// two do not fight for depth.
+const CORNER_LIFT: f32 = 0.002;
+
 /// Dragging keeps a panel between these distances from the reference origin: not so far
 /// that a stray ray throws it out of reach, not so near that it ends up on the viewer.
 const MAX_DISTANCE: f32 = 6.0;
@@ -334,6 +350,20 @@ fn free_spot(slot: Vec3, taken: &[Vec3], pitch: f32, (along, across): (Vec3, Vec
         .unwrap_or(slot)
 }
 
+/// A panel's width and height at `scale`: PANEL_WIDTH wide at 1, as tall as its surface's
+/// aspect makes it.
+fn panel_size(surface: &SurfaceInfo, scale: f32) -> (f32, f32) {
+    let width = PANEL_WIDTH * scale;
+    (width, width * surface.height as f32 / surface.width as f32)
+}
+
+/// `s` kept so that a side of `longest` metres at scale 1 ends up between `min` and `max`.
+/// A box too small to reach `min` at any allowed scale is held at the largest one.
+fn clamp_scale(s: f32, longest: f32, min: f32, max: f32) -> f32 {
+    let (lo, hi) = (min / longest, max / longest);
+    s.clamp(lo.min(hi), hi)
+}
+
 /// Initial placement policy. The default build puts panels side by side; the `vertical`
 /// build is the replacement compositor that stacks them. A panel that has been dragged
 /// keeps its own position; see `State::placements`.
@@ -343,8 +373,7 @@ fn layout(surfaces: &[SurfaceInfo]) -> Vec<Quad> {
         .iter()
         .enumerate()
         .map(|(i, s)| {
-            let width = PANEL_WIDTH;
-            let height = PANEL_WIDTH * s.height as f32 / s.width as f32;
+            let (width, height) = panel_size(s, 1.0);
             let offset = (i as f32 - (n - 1.0) / 2.0) * (PANEL_WIDTH + GAP);
             let center = if cfg!(feature = "vertical") {
                 Vec3 {
@@ -455,12 +484,17 @@ fn frame_strips(quad: &Quad) -> [(Vec3, f32, f32); 4] {
     ]
 }
 
-/// Where a ray lands on a panel's frame: inside the frame's outer edge, outside the content.
-fn frame_hit(quad: &Quad, ray: &Ray) -> Option<PlaneHit> {
-    let (ow, oh) = (
+/// The width and height of a panel's frame at its outer edge.
+fn outer_size(quad: &Quad) -> (f32, f32) {
+    (
         quad.width + 2.0 * FRAME_WIDTH,
         quad.height + 2.0 * FRAME_WIDTH,
-    );
+    )
+}
+
+/// Where a ray lands on a panel's frame: inside the frame's outer edge, outside the content.
+fn frame_hit(quad: &Quad, ray: &Ray) -> Option<PlaneHit> {
+    let (ow, oh) = outer_size(quad);
     let h = plane_hit(quad.center, &quad.orientation, ow, oh, ray).filter(inside)?;
     // Back to the content's own 0..1 coordinates, to tell the ring from the content.
     let u = (h.u * ow - FRAME_WIDTH) / quad.width;
@@ -469,7 +503,53 @@ fn frame_hit(quad: &Quad, ray: &Ray) -> Option<PlaneHit> {
     (!on_content).then_some(h)
 }
 
-/// What a ray points at first: a panel's content or its frame, which is the drag handle.
+/// A corner of a rectangular handle, as the signs of its offset from the handle's center
+/// along the handle's right and up axes.
+type Corner = (f32, f32);
+
+/// How far the L at each corner of a `w` by `h` handle reaches along its edges: CORNER_ARM,
+/// shortened on a small handle so the corners leave some of each edge for dragging, but
+/// never so short that the L is no longer an L.
+fn corner_arm(w: f32, h: f32) -> f32 {
+    CORNER_ARM.min(w.min(h) / 3.0).max(1.5 * FRAME_WIDTH)
+}
+
+/// The corner of a `w` by `h` handle that a hit on it is at, if it lands on the L there:
+/// within the arm's reach of the corner along both edges, and within FRAME_WIDTH of one.
+fn corner_of(hit: &PlaneHit, w: f32, h: f32) -> Option<Corner> {
+    let (x, y) = ((hit.u - 0.5) * w, (0.5 - hit.v) * h);
+    let (from_side, from_end) = (w / 2.0 - x.abs(), h / 2.0 - y.abs());
+    let arm = corner_arm(w, h);
+    let on_l = from_side <= arm
+        && from_end <= arm
+        && (from_side <= FRAME_WIDTH || from_end <= FRAME_WIDTH);
+    on_l.then(|| (x.signum(), y.signum()))
+}
+
+/// The two strips of the L at `corner` of a `w` by `h` handle centered at `center` in the
+/// plane of `b`: one along the top or bottom edge, and one down the side that stops where
+/// the first begins, so the two do not overlap.
+fn corner_strips(
+    center: Vec3,
+    b: &Basis,
+    w: f32,
+    h: f32,
+    (sx, sy): Corner,
+) -> [(Vec3, f32, f32); 2] {
+    let (arm, f) = (corner_arm(w, h), FRAME_WIDTH);
+    let at = |dx: f32, dy: f32| add(center, add(scale(b.right, dx), scale(b.up, dy)));
+    [
+        (at(sx * (w - arm) / 2.0, sy * (h - f) / 2.0), arm, f),
+        (
+            at(sx * (w - f) / 2.0, sy * (h / 2.0 - f - (arm - f) / 2.0)),
+            f,
+            arm - f,
+        ),
+    ]
+}
+
+/// What a ray points at first: a panel's content, the corners of its frame, which resize
+/// it, or the rest of the frame, which is the drag handle.
 enum Target {
     Content(Hit),
     Handle {
@@ -478,13 +558,37 @@ enum Target {
         t: f32,
         point: Vec3,
     },
+    Corner {
+        /// A panel's surface ID or a volume's ID, as for a handle.
+        id: u32,
+        t: f32,
+        point: Vec3,
+        corner: Corner,
+    },
 }
 
 impl Target {
     fn t(&self) -> f32 {
         match self {
             Target::Content(h) => h.t,
-            Target::Handle { t, .. } => *t,
+            Target::Handle { t, .. } | Target::Corner { t, .. } => *t,
+        }
+    }
+
+    /// A handle or corner on `id`, whichever the hit `h` on a `w` by `h` handle lands on.
+    fn on_handle(id: u32, hit: &PlaneHit, w: f32, h: f32) -> Target {
+        match corner_of(hit, w, h) {
+            Some(corner) => Target::Corner {
+                id,
+                t: hit.t,
+                point: hit.point,
+                corner,
+            },
+            None => Target::Handle {
+                id,
+                t: hit.t,
+                point: hit.point,
+            },
         }
     }
 }
@@ -497,15 +601,22 @@ fn nearest_target(quads: &[Quad], surfaces: &[SurfaceInfo], ray: &Ray) -> Option
         .map(Target::Content);
     let handles = quads.iter().filter_map(|q| {
         let hit = frame_hit(q, ray)?;
-        Some(Target::Handle {
-            id: q.surface_id,
-            t: hit.t,
-            point: hit.point,
-        })
+        let (w, h) = outer_size(q);
+        Some(Target::on_handle(q.surface_id, &hit, w, h))
     });
     content
         .chain(handles)
         .min_by(|a, b| a.t().total_cmp(&b.t()))
+}
+
+/// Where `ray` meets the plane through `on` with the unit `normal`, ahead of the ray's
+/// origin and on either side of the plane. `None` if it runs parallel or points away.
+fn plane_point(on: Vec3, normal: Vec3, ray: &Ray) -> Option<Vec3> {
+    let denom = dot(ray.direction, normal);
+    let t = dot(sub(on, ray.origin), normal) / denom;
+    let p = add(ray.origin, scale(ray.direction, t));
+    (denom.abs() > 1e-6 && t > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+        .then_some(p)
 }
 
 fn at(ray: &Ray, t: f32) -> Vec3 {
@@ -564,6 +675,7 @@ fn volume_layout(volumes: &[VolumeInfo]) -> Vec<VolumePlacement> {
                 volume_id: v.id,
                 center,
                 orientation: quat_from(level_facing_origin(center)),
+                scale: 1.0,
             }
         })
         .collect()
@@ -578,14 +690,21 @@ fn conjugate(q: &Quat) -> Quat {
     }
 }
 
-/// `ray` in the volume's own coordinates. Only a rotation and a shift, so a distance along
-/// the ray means the same in both.
+/// `ray` in the volume's own coordinates: shifted, turned and shrunk by the volume's scale.
+/// Origin and direction shrink alike, so a point at `t` times the direction along one ray is
+/// the same point as at `t` along the other.
 fn to_local(v: &VolumePlacement, ray: &Ray) -> Ray {
     let inv = conjugate(&v.orientation);
+    let shrink = 1.0 / v.scale;
     Ray {
-        origin: rotate(&inv, sub(ray.origin, v.center)),
-        direction: rotate(&inv, ray.direction),
+        origin: scale(rotate(&inv, sub(ray.origin, v.center)), shrink),
+        direction: scale(rotate(&inv, ray.direction), shrink),
     }
+}
+
+/// The box of a volume of `size` as it is drawn at `v`'s scale.
+fn scaled(v: &VolumePlacement, size: Vec3) -> Vec3 {
+    scale(size, v.scale)
 }
 
 /// Where a ray meets a triangle, as a multiple of its direction. Both faces count, since a
@@ -647,7 +766,8 @@ fn collider_hit(info: &VolumeInfo, v: &VolumePlacement, ray: &Ray) -> Option<Vol
 }
 
 /// Center, basis, width and depth of the plate under a volume, which is its drag handle.
-/// It lies flat, just below the box, and is a frame's width larger on every side.
+/// It lies flat, just below the box, and is a frame's width larger on every side. `size`
+/// is the box as drawn, scale included.
 fn plate(v: &VolumePlacement, size: Vec3) -> (Vec3, Basis, f32, f32) {
     let b = basis_of(&v.orientation);
     let center = sub(v.center, scale(b.up, size.y / 2.0 + PLATE_GAP));
@@ -686,7 +806,7 @@ impl AnyTarget {
     fn point(&self) -> Vec3 {
         match self {
             AnyTarget::Panel(Target::Content(h)) => h.point,
-            AnyTarget::Panel(Target::Handle { point, .. }) => *point,
+            AnyTarget::Panel(Target::Handle { point, .. } | Target::Corner { point, .. }) => *point,
             AnyTarget::Volume(h) => h.point,
         }
     }
@@ -727,6 +847,24 @@ enum Grip {
         /// rest on, if released now.
         snap: Option<Plane>,
     },
+    /// Resizing a panel or a volume by a corner of its frame or plate. `pivot` stays put:
+    /// a panel's center, or the middle of a volume's plate, so a volume resting on a table
+    /// stays on it. The ray is followed where it meets the handle's plane as it was
+    /// grabbed, measured along `toward`, the direction from `pivot` to the grabbed point.
+    /// The content's corner moves out as far as the ray does, and the frame, which does
+    /// not scale, keeps the grabbed point under the ray.
+    Resizing {
+        id: u32,
+        corner: Corner,
+        pivot: Vec3,
+        normal: Vec3,
+        toward: Vec3,
+        /// How far along `toward` the grabbed point and the content's corner were.
+        grabbed: f32,
+        content: f32,
+        /// The scale when the corner was grabbed.
+        from: f32,
+    },
 }
 
 impl Grip {
@@ -736,7 +874,7 @@ impl Grip {
             Grip::Free => None,
             Grip::Captured { surface_id, .. } => Some(surface_id),
             Grip::Holding { volume_id, .. } => Some(volume_id),
-            Grip::Dragging { id, .. } => Some(id),
+            Grip::Dragging { id, .. } | Grip::Resizing { id, .. } => Some(id),
         }
     }
 }
@@ -753,6 +891,9 @@ struct State {
     /// Where each live panel's center is. A panel gets its slot from `layout` when it
     /// first appears and keeps it, or wherever the user dragged it, until it goes away.
     placements: BTreeMap<u32, Vec3>,
+    /// How much each panel or volume the user resized is enlarged. Missing means 1: a
+    /// panel PANEL_WIDTH wide, or a volume at the size its app asked for.
+    scales: BTreeMap<u32, f32>,
     /// Panels stuck to a wall and volumes resting on a level surface, and the plane as it
     /// was when they snapped. A stuck panel lies flat against its wall instead of facing
     /// the origin; a resting volume stays upright and turns as before.
@@ -782,6 +923,9 @@ impl State {
         self.stuck.retain(|id, _| {
             surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
         });
+        self.scales.retain(|id, _| {
+            surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
+        });
         for slot in &slots {
             if !self.placements.contains_key(&slot.surface_id) {
                 // Panels make room for panels only; volumes have a layout of their own.
@@ -795,11 +939,15 @@ impl State {
         }
         slots
             .into_iter()
-            .map(|slot| {
+            .zip(surfaces)
+            .map(|(slot, s)| {
                 let center = self.placements[&slot.surface_id];
+                let (width, height) = panel_size(s, self.scale_of(s.id));
                 Quad {
                     center,
                     orientation: quat_from(self.facing(slot.surface_id, center)),
+                    width,
+                    height,
                     ..slot
                 }
             })
@@ -828,6 +976,7 @@ impl State {
                 VolumePlacement {
                     center,
                     orientation: quat_from(level_facing_origin(center)),
+                    scale: self.scale_of(slot.volume_id),
                     ..slot
                 }
             })
@@ -836,6 +985,93 @@ impl State {
 
     fn volume_info(&self, id: u32) -> Option<&VolumeInfo> {
         self.volumes.iter().find(|v| v.id == id)
+    }
+
+    fn scale_of(&self, id: u32) -> f32 {
+        self.scales.get(&id).copied().unwrap_or(1.0)
+    }
+
+    /// A volume's box as drawn, scale included.
+    fn volume_size(&self, id: u32) -> Option<Vec3> {
+        Some(scale(self.volume_info(id)?.size, self.scale_of(id)))
+    }
+
+    /// How a press at `point` on `corner` of `id` resizes it, or `None` if `id` is gone.
+    fn start_resize(
+        &self,
+        quads: &[Quad],
+        vols: &[VolumePlacement],
+        id: u32,
+        point: Vec3,
+        corner: Corner,
+    ) -> Option<Grip> {
+        // What stays still, the plane the corner moves in, and the content's half extents
+        // along that plane's axes: a panel's own, or a volume's box seen from above.
+        let (pivot, b, (half_w, half_h)) = match quads.iter().find(|q| q.surface_id == id) {
+            Some(q) => (
+                q.center,
+                basis_of(&q.orientation),
+                (q.width / 2.0, q.height / 2.0),
+            ),
+            None => {
+                let v = vols.iter().find(|v| v.volume_id == id)?;
+                let size = self.volume_size(id)?;
+                let (center, b, ..) = plate(v, size);
+                (center, b, (size.x / 2.0, size.z / 2.0))
+            }
+        };
+        let offset = sub(point, pivot);
+        let toward = normalize(sub(offset, scale(b.normal, dot(offset, b.normal))))?;
+        let (sx, sy) = corner;
+        let content_corner = add(scale(b.right, sx * half_w), scale(b.up, sy * half_h));
+        Some(Grip::Resizing {
+            id,
+            corner,
+            pivot,
+            normal: b.normal,
+            toward,
+            grabbed: dot(offset, toward),
+            content: dot(content_corner, toward),
+            from: self.scale_of(id),
+        })
+    }
+
+    /// Sets the scale of panel or volume `id`, within its limits, and applies it to this
+    /// frame's quad or placement. A panel keeps its center. A volume grows up from its
+    /// plate, whose middle is `pivot` and whose normal is `normal`.
+    fn resize(
+        &mut self,
+        id: u32,
+        s: f32,
+        (quads, surfaces): (&mut [Quad], &[SurfaceInfo]),
+        vols: &mut [VolumePlacement],
+        (pivot, normal): (Vec3, Vec3),
+    ) {
+        if !s.is_finite() {
+            return;
+        }
+        if let Some(q) = quads.iter_mut().find(|q| q.surface_id == id)
+            && let Some(surface) = surfaces.iter().find(|s| s.id == id)
+        {
+            let (w, h) = panel_size(surface, 1.0);
+            let s = clamp_scale(s, w.max(h), MIN_PANEL_SIDE, MAX_PANEL_SIDE);
+            (q.width, q.height) = panel_size(surface, s);
+            self.scales.insert(id, s);
+        } else if let Some(v) = vols.iter_mut().find(|v| v.volume_id == id)
+            && let Some(size) = self.volume_info(id).map(|i| i.size)
+        {
+            let s = clamp_scale(
+                s,
+                size.x.max(size.y).max(size.z),
+                MIN_VOLUME_SIDE,
+                MAX_VOLUME_SIDE,
+            );
+            let center = add(pivot, scale(normal, PLATE_GAP + s * size.y / 2.0));
+            v.center = center;
+            v.scale = s;
+            self.placements.insert(id, center);
+            self.scales.insert(id, s);
+        }
     }
 
     /// The nearest thing a ray points at: a panel's content or frame, a volume's collider,
@@ -851,13 +1087,9 @@ impl State {
         let volumes = vols.iter().filter_map(|v| {
             let info = self.volume_info(v.volume_id)?;
             let content = collider_hit(info, v, ray).map(AnyTarget::Volume);
-            let handle = plate_hit(v, info.size, ray).map(|h| {
-                AnyTarget::Panel(Target::Handle {
-                    id: v.volume_id,
-                    t: h.t,
-                    point: h.point,
-                })
-            });
+            let (.., w, d) = plate(v, scaled(v, info.size));
+            let handle = plate_hit(v, scaled(v, info.size), ray)
+                .map(|h| AnyTarget::Panel(Target::on_handle(v.volume_id, &h, w, d)));
             [content, handle]
                 .into_iter()
                 .flatten()
@@ -971,6 +1203,15 @@ impl State {
                     let Some(ray) = &ev.target_ray else { continue };
                     // `self.target` borrows all of `self`, so look before touching the pointer.
                     let target = self.target(&quads, &surfaces, &vols, ray);
+                    let resize = match &target {
+                        Some(AnyTarget::Panel(Target::Corner {
+                            id: held,
+                            point,
+                            corner,
+                            ..
+                        })) => self.start_resize(&quads, &vols, *held, *point, *corner),
+                        _ => None,
+                    };
                     let pointer = self.pointers.get_mut(&id).expect("inserted above");
                     match target {
                         Some(AnyTarget::Panel(Target::Content(h))) => {
@@ -1018,7 +1259,46 @@ impl State {
                             };
                             self.focus = Some(held);
                         }
+                        // So does a corner, which resizes instead.
+                        Some(AnyTarget::Panel(Target::Corner { id: held, .. })) => {
+                            // A corner pressed exactly at the pivot has no direction to
+                            // resize in and is ignored.
+                            if let Some(grip) = resize {
+                                pointer.grip = grip;
+                                self.focus = Some(held);
+                            }
+                        }
                         None => {}
+                    }
+                }
+                (
+                    PointerPhase::Move | PointerPhase::Up,
+                    Grip::Resizing {
+                        id: held,
+                        pivot,
+                        normal,
+                        toward,
+                        grabbed,
+                        content,
+                        from,
+                        ..
+                    },
+                ) => {
+                    if ev.phase == PointerPhase::Up {
+                        pointer.grip = Grip::Free;
+                    } else if let Some(ray) = &ev.target_ray
+                        && let Some(hit) = plane_point(pivot, normal, ray)
+                        && content > 1e-4
+                    {
+                        // The content's corner moves as far along `toward` as the ray did.
+                        let moved = dot(sub(hit, pivot), toward) - grabbed;
+                        self.resize(
+                            held,
+                            from * (content + moved) / content,
+                            (&mut quads, &surfaces),
+                            &mut vols,
+                            (pivot, normal),
+                        );
                     }
                 }
                 (
@@ -1045,7 +1325,7 @@ impl State {
                             self.placements.insert(held, on);
                             self.stuck.insert(held, wall);
                         } else if let Some(surface) = snap
-                            && let Some(size) = self.volume_info(held).map(|i| i.size)
+                            && let Some(size) = self.volume_size(held)
                             && let Some(v) = vols.iter_mut().find(|v| v.volume_id == held)
                             && let Some(on) = rest_on(&surface, v.center, size)
                         {
@@ -1070,7 +1350,7 @@ impl State {
                             // Volumes do not stick to walls but rest on level surfaces. One
                             // resting slides along its surface until the drag takes it too
                             // far off; a free one offers to rest on a surface nearby.
-                            let size = self.volume_info(held).map_or(v3(0.0, 0.0, 0.0), |i| i.size);
+                            let size = self.volume_size(held).unwrap_or(v3(0.0, 0.0, 0.0));
                             let slid = self.stuck.get(&held).and_then(|surface| {
                                 (distance_to(surface, underside(center, size)) <= DETACH_DISTANCE)
                                     .then(|| rest_on(surface, center, size))
@@ -1186,6 +1466,7 @@ impl State {
                 // rides at the distance it grabbed.
                 let end = match p.grip {
                     Grip::Dragging { grab, range, .. } => drag_point(&grab, range, &ray),
+                    Grip::Resizing { pivot, normal, .. } => plane_point(pivot, normal, &ray),
                     Grip::Captured { surface_id, .. } => find(&quads, &surfaces, surface_id)
                         .and_then(|(q, s)| intersect(q, s, &ray, false))
                         .map(|h| h.point),
@@ -1214,6 +1495,21 @@ impl State {
             })
             .collect();
 
+        // Corners being resized, and corners a free pointer rests on, light up. Worked out
+        // before the focused panel moves to the end, as `target` pairs quads with surfaces.
+        let hot: Vec<(u32, Corner)> = self
+            .pointers
+            .values()
+            .filter_map(|p| match p.grip {
+                Grip::Resizing { id, corner, .. } => Some((id, corner)),
+                Grip::Free => match self.target(&quads, &surfaces, &vols, &p.ray?) {
+                    Some(AnyTarget::Panel(Target::Corner { id, corner, .. })) => Some((id, corner)),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+
         let mut quads = quads;
         if let Some(f) = self.focus
             && let Some(i) = quads.iter().position(|q| q.surface_id == f)
@@ -1226,7 +1522,7 @@ impl State {
             .pointers
             .values()
             .filter_map(|p| match p.grip {
-                Grip::Dragging { id, .. } => Some(id),
+                Grip::Dragging { id, .. } | Grip::Resizing { id, .. } => Some(id),
                 _ => None,
             })
             .collect();
@@ -1281,7 +1577,7 @@ impl State {
             })
             .filter_map(|(id, surface)| {
                 let v = vols.iter().find(|v| v.volume_id == id)?;
-                let size = self.volume_info(id)?.size;
+                let size = self.volume_size(id)?;
                 let on = rest_on(&surface, v.center, size)?;
                 let resting = VolumePlacement {
                     center: on,
@@ -1301,7 +1597,7 @@ impl State {
         let plates: Vec<Decoration> = vols
             .iter()
             .filter_map(|v| {
-                let (center, basis, width, height) = plate(v, self.volume_info(v.volume_id)?.size);
+                let (center, basis, width, height) = plate(v, self.volume_size(v.volume_id)?);
                 Some(Decoration {
                     center,
                     orientation: quat_from(basis),
@@ -1311,6 +1607,32 @@ impl State {
                 })
             })
             .collect();
+        let corners: Vec<Decoration> =
+            hot.iter()
+                .filter_map(|&(id, corner)| {
+                    let (center, basis, w, h) = match quads.iter().find(|q| q.surface_id == id) {
+                        Some(q) => {
+                            let (w, h) = outer_size(q);
+                            (q.center, basis_of(&q.orientation), w, h)
+                        }
+                        None => {
+                            let v = vols.iter().find(|v| v.volume_id == id)?;
+                            plate(v, self.volume_size(id)?)
+                        }
+                    };
+                    let lifted = add(center, scale(basis.normal, CORNER_LIFT));
+                    Some(corner_strips(lifted, &basis, w, h, corner).map(
+                        |(center, width, height)| Decoration {
+                            center,
+                            orientation: quat_from(basis),
+                            width,
+                            height,
+                            kind: DecorationKind::HandleActive,
+                        },
+                    ))
+                })
+                .flatten()
+                .collect();
         let decorations = quads
             .iter()
             .flat_map(|q| {
@@ -1326,6 +1648,7 @@ impl State {
             .chain(plates)
             .chain(guides)
             .chain(volume_guides)
+            .chain(corners)
             .collect();
 
         FrameResult {
@@ -1808,13 +2131,13 @@ mod tests {
     }
 
     #[test]
-    fn pressing_any_side_or_corner_of_the_frame_drags_without_telling_the_app() {
+    fn pressing_any_side_of_the_frame_drags_without_telling_the_app() {
         let q = layout(&surfaces())[0].clone();
         let (x, y) = (
             q.width / 2.0 + FRAME_WIDTH / 2.0,
             q.height / 2.0 + FRAME_WIDTH / 2.0,
         );
-        for (dx, dy) in [(0.0, y), (0.0, -y), (-x, 0.0), (x, 0.0), (x, y), (-x, -y)] {
+        for (dx, dy) in [(0.0, y), (0.0, -y), (-x, 0.0), (x, 0.0)] {
             let mut st = State::default();
             let r = st.frame(
                 surfaces(),
@@ -1832,6 +2155,286 @@ mod tests {
                 "at ({dx}, {dy}) a drag starts"
             );
         }
+    }
+
+    // ---- Resizing a panel by a corner of its frame. ----
+
+    /// The middle of the frame's corner at signs (sx, sy), on the frame's diagonal.
+    fn corner_point(q: &Quad, (sx, sy): Corner) -> (f32, f32) {
+        (
+            sx * (q.width / 2.0 + FRAME_WIDTH / 2.0),
+            sy * (q.height / 2.0 + FRAME_WIDTH / 2.0),
+        )
+    }
+
+    /// Where the middle of the frame's corner would be if the content were `k` times as large.
+    fn grown(q: &Quad, k: f32, (sx, sy): Corner) -> (f32, f32) {
+        (
+            sx * (k * q.width / 2.0 + FRAME_WIDTH / 2.0),
+            sy * (k * q.height / 2.0 + FRAME_WIDTH / 2.0),
+        )
+    }
+
+    fn grip_of(st: &State, pointer: u32) -> Grip {
+        st.pointers[&pointer].grip
+    }
+
+    #[test]
+    fn the_corners_of_the_frame_resize_and_the_rest_of_it_drags() {
+        let q = layout(&surfaces())[0];
+        let (ow, oh) = outer_size(&q);
+        let arm = corner_arm(ow, oh);
+        let edge = q.height / 2.0 + FRAME_WIDTH / 2.0;
+        // Along the top strip: inside the arm's reach of a corner is a corner, past it is not.
+        let cases = [
+            (ow / 2.0 - arm + 0.01, edge, true),
+            (ow / 2.0 - arm - 0.01, edge, false),
+            (-(ow / 2.0 - arm + 0.01), edge, true),
+            (0.0, edge, false),
+            // Down the side strip likewise.
+            (
+                q.width / 2.0 + FRAME_WIDTH / 2.0,
+                -(oh / 2.0 - arm + 0.01),
+                true,
+            ),
+            (q.width / 2.0 + FRAME_WIDTH / 2.0, 0.0, false),
+        ];
+        for (dx, dy, corner) in cases {
+            let mut st = State::default();
+            st.frame(
+                surfaces(),
+                vec![ev(1, PointerPhase::Down, Some(aim_at(&q, dx, dy)))],
+            );
+            let resizing = matches!(grip_of(&st, 1), Grip::Resizing { id: 1, .. });
+            let dragging = matches!(grip_of(&st, 1), Grip::Dragging { id: 1, .. });
+            assert_eq!(resizing, corner, "at ({dx}, {dy}) resizing");
+            assert_eq!(dragging, !corner, "at ({dx}, {dy}) dragging");
+        }
+    }
+
+    #[test]
+    fn pulling_a_corner_outward_enlarges_the_panel_about_its_center_without_telling_the_app() {
+        let mut st = State::default();
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (x, y) = corner_point(&q, (1.0, 1.0));
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, x, y)))],
+        );
+        assert!(r.deliveries.is_empty());
+        assert_eq!(r.focus, Some(1));
+        // The corner of the frame taken to where it would be at twice the size.
+        let (gx, gy) = grown(&q, 2.0, (1.0, 1.0));
+        let to = aim_at(&q, gx, gy);
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        let big = quad_of(&r, 1);
+        assert!(
+            (big.width - 2.0 * q.width).abs() < 1e-3,
+            "{} wide",
+            big.width
+        );
+        assert!((big.height - 2.0 * q.height).abs() < 1e-3);
+        assert!(near(big.center, q.center), "the center stays put");
+        assert!(r.deliveries.is_empty());
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Up, Some(to))]);
+        assert!(matches!(grip_of(&st, 1), Grip::Free));
+        assert!(
+            (quad_of(&r, 1).width - big.width).abs() < 1e-6,
+            "it keeps its size"
+        );
+        // The grabbed corner is still under the ray, so it can be taken again from there.
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(to))]);
+        assert!(matches!(grip_of(&st, 1), Grip::Resizing { id: 1, .. }));
+        assert!(r.deliveries.is_empty());
+    }
+
+    #[test]
+    fn a_resized_panel_maps_presses_over_its_whole_new_area() {
+        let mut st = State::default();
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (x, y) = corner_point(&q, (-1.0, -1.0));
+        st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, x, y)))],
+        );
+        let (gx, gy) = grown(&q, 1.5, (-1.0, -1.0));
+        let to = aim_at(&q, gx, gy);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Up, Some(to))]);
+        let big = quad_of(&r, 1);
+        // Just inside the bottom-right corner of the content is its last pixel.
+        let r = st.frame(
+            surfaces(),
+            vec![ev(
+                2,
+                PointerPhase::Down,
+                Some(aim_at(
+                    &big,
+                    big.width / 2.0 - 0.001,
+                    -big.height / 2.0 + 0.001,
+                )),
+            )],
+        );
+        let d = &r.deliveries[0];
+        assert_eq!(d.surface_id, 1);
+        assert!(
+            d.event.x > 255.0 && d.event.y > 255.0,
+            "{:?}",
+            (d.event.x, d.event.y)
+        );
+    }
+
+    #[test]
+    fn resizing_stops_at_the_smallest_and_largest_sizes() {
+        let mut st = State::default();
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (x, y) = corner_point(&q, (1.0, -1.0));
+        st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, x, y)))],
+        );
+        // Past the center to the other side: as small as allowed.
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Move, Some(aim_at(&q, -x, -y)))],
+        );
+        assert!((quad_of(&r, 1).width - MIN_PANEL_SIDE).abs() < 1e-4);
+        // Far out: as large as allowed.
+        let r = st.frame(
+            surfaces(),
+            vec![ev(
+                1,
+                PointerPhase::Move,
+                Some(aim_at(&q, 20.0 * x, 20.0 * y)),
+            )],
+        );
+        assert!((quad_of(&r, 1).width - MAX_PANEL_SIDE).abs() < 1e-4);
+        // A ray that runs along the panel's plane changes nothing.
+        let along = Ray {
+            origin: q.center,
+            direction: basis_of(&q.orientation).right,
+        };
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(along))]);
+        assert!((quad_of(&r, 1).width - MAX_PANEL_SIDE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_tall_panel_is_limited_by_its_height() {
+        let tall = vec![SurfaceInfo {
+            id: 1,
+            width: 128,
+            height: 512,
+        }];
+        let mut st = State::default();
+        let q = quad_of(&st.frame(tall.clone(), vec![]), 1);
+        let (x, y) = corner_point(&q, (1.0, 1.0));
+        st.frame(
+            tall.clone(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, x, y)))],
+        );
+        let r = st.frame(
+            tall,
+            vec![ev(
+                1,
+                PointerPhase::Move,
+                Some(aim_at(&q, 20.0 * x, 20.0 * y)),
+            )],
+        );
+        let big = quad_of(&r, 1);
+        assert!((big.height - MAX_PANEL_SIDE).abs() < 1e-4, "{}", big.height);
+        assert!((big.width - MAX_PANEL_SIDE / 4.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_cancel_while_resizing_keeps_the_size_reached() {
+        let mut st = State::default();
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (x, y) = corner_point(&q, (1.0, 1.0));
+        st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, x, y)))],
+        );
+        let (gx, gy) = grown(&q, 1.5, (1.0, 1.0));
+        st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Move, Some(aim_at(&q, gx, gy)))],
+        );
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Cancel, None)]);
+        assert!((quad_of(&r, 1).width - 1.5 * q.width).abs() < 1e-3);
+        assert!(r.deliveries.is_empty());
+    }
+
+    #[test]
+    fn a_resized_panel_keeps_its_size_when_dragged_and_stuck_to_a_wall() {
+        let mut st = State {
+            planes: vec![wall_ahead()],
+            ..State::default()
+        };
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (x, y) = corner_point(&q, (1.0, 1.0));
+        st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, x, y)))],
+        );
+        let (gx, gy) = grown(&q, 1.25, (1.0, 1.0));
+        let to = aim_at(&q, gx, gy);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        st.frame(surfaces(), vec![ev(1, PointerPhase::Up, Some(to))]);
+        let (_, r) = hold_panel_one_at(&mut st, v3(0.0, 0.0, -3.0));
+        let held = quad_of(&r, 1);
+        assert!((held.width - 1.25 * q.width).abs() < 1e-3);
+        // The snap guide is the frame of the panel at its new size.
+        let widest = guides(&r).iter().map(|d| d.width).fold(0.0, f32::max);
+        assert!((widest - (held.width + 2.0 * FRAME_WIDTH)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_corner_lights_up_while_a_free_pointer_rests_on_it_and_while_it_is_resized() {
+        let mut st = State::default();
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let lit = |r: &FrameResult| {
+            r.decorations
+                .iter()
+                .filter(|d| d.kind == DecorationKind::HandleActive)
+                .count()
+        };
+        let (x, y) = corner_point(&q, (1.0, 1.0));
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Move, Some(aim_at(&q, x, y)))],
+        );
+        assert_eq!(lit(&r), 2, "the two strips of the corner's L");
+        // They sit just in front of the frame, inside its corner.
+        let b = basis_of(&q.orientation);
+        for d in r
+            .decorations
+            .iter()
+            .filter(|d| d.kind == DecorationKind::HandleActive)
+        {
+            let rel = sub(d.center, q.center);
+            assert!((dot(rel, b.normal) - CORNER_LIFT).abs() < 1e-4);
+            assert!(dot(rel, b.right) > 0.0 && dot(rel, b.up) > 0.0);
+        }
+        // Resting on the middle of the top strip lights nothing.
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Move, Some(aim_at(&q, 0.0, y)))],
+        );
+        assert_eq!(lit(&r), 0);
+        // While resizing, the whole frame is active as in a drag, plus the corner.
+        st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Down, Some(aim_at(&q, x, y)))],
+        );
+        let r = st.frame(
+            surfaces(),
+            vec![ev(
+                1,
+                PointerPhase::Move,
+                Some(aim_at(&q, 3.0 * x, 3.0 * y)),
+            )],
+        );
+        assert_eq!(lit(&r), 4 + 2);
     }
 
     #[test]
@@ -3090,6 +3693,140 @@ mod volume_tests {
             near(placed(&r, 7).center, moved.center),
             "it stays where dropped"
         );
+    }
+
+    /// A ray from the origin to the middle of the rim at the front-right corner of the
+    /// plate of a cube of `side`, as it would be if the cube were `k` times as large.
+    fn to_plate_corner_grown(v: &VolumePlacement, side: f32, k: f32) -> Ray {
+        let (center, b, ..) = plate(v, v3(side, side, side));
+        let out = k * side / 2.0 + FRAME_WIDTH / 2.0;
+        // The plate's up axis points away from the front, so the front corners are at -up.
+        from_origin_to(add(center, add(scale(b.right, out), scale(b.up, -out))))
+    }
+
+    fn to_plate_corner(v: &VolumePlacement, side: f32) -> Ray {
+        to_plate_corner_grown(v, side, 1.0)
+    }
+
+    /// `ray` turned to meet the plane of `v`'s plate at `k` times its offset from the
+    /// plate's middle.
+    fn further_on_plate(v: &VolumePlacement, side: f32, ray: &Ray, k: f32) -> Ray {
+        let (center, b, ..) = plate(v, v3(side, side, side));
+        let hit = plane_point(center, b.normal, ray).unwrap();
+        from_origin_to(add(center, scale(sub(hit, center), k)))
+    }
+
+    #[test]
+    fn pulling_a_plate_corner_outward_scales_the_volume_up_from_its_plate() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        assert_eq!(v.scale, 1.0);
+        let grab = to_plate_corner(&v, CUBE);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        assert!(matches!(st.pointers[&1].grip, Grip::Resizing { id: 7, .. }));
+        assert!(
+            r.volume_deliveries.is_empty(),
+            "the plate is the compositor's"
+        );
+        assert_eq!(r.focus, Some(7));
+        let to = to_plate_corner_grown(&v, CUBE, 2.0);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        let big = placed(&r, 7);
+        assert!((big.scale - 2.0).abs() < 1e-3, "scale {}", big.scale);
+        // The plate's middle stays put, so the box grows up from where it stood.
+        let (before, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
+        let (after, ..) = plate(&big, scale(v3(CUBE, CUBE, CUBE), big.scale));
+        assert!(near(before, after), "{:?} {:?}", dbg3(before), dbg3(after));
+        assert!((big.center.y - (v.center.y + CUBE / 2.0)).abs() < 1e-3);
+        assert!(r.volume_deliveries.is_empty());
+        st.frame(panels(), vec![ev(1, PointerPhase::Up, Some(to))]);
+        let r = st.frame(panels(), vec![]);
+        assert!(
+            (placed(&r, 7).scale - big.scale).abs() < 1e-6,
+            "it keeps its size"
+        );
+    }
+
+    fn dbg3(a: Vec3) -> (f32, f32, f32) {
+        (a.x, a.y, a.z)
+    }
+
+    #[test]
+    fn a_scaled_volume_is_hit_where_it_is_drawn_and_its_app_sees_its_own_coordinates() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let grab = to_plate_corner(&v, CUBE);
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let to = to_plate_corner_grown(&v, CUBE, 2.0);
+        st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Up, Some(to))]);
+        let big = placed(&r, 7);
+        // Aim at the front face, at a spot above where the unscaled box ended.
+        let b = basis_of(&big.orientation);
+        let spot = add(
+            big.center,
+            add(scale(b.normal, big.scale * CUBE / 2.0), scale(b.up, 0.2)),
+        );
+        let r = st.frame(
+            panels(),
+            vec![ev(2, PointerPhase::Down, Some(from_origin_to(spot)))],
+        );
+        let d = &r.volume_deliveries[0];
+        assert_eq!(d.volume_id, 7);
+        let p = d.event.point.expect("on the collider");
+        // In the app's own coordinates the front face is still at CUBE / 2, and the spot is
+        // 0.2 m up in the room, which is 0.2 / scale in the box.
+        assert!((p.z - CUBE / 2.0).abs() < 1e-3, "{:?}", dbg3(p));
+        assert!((p.y - 0.2 / big.scale).abs() < 1e-3, "{:?}", dbg3(p));
+        // The delivered ray reaches the delivered point.
+        let local = d.event.ray;
+        let t = (p.z - local.origin.z) / local.direction.z;
+        assert!(near(add(local.origin, scale(local.direction, t)), p));
+    }
+
+    #[test]
+    fn a_volume_resting_on_a_table_stays_on_it_while_scaled() {
+        let (mut st, _) = resting_state();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let grab = to_plate_corner(&v, CUBE);
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let to = to_plate_corner_grown(&v, CUBE, 0.5);
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to))]);
+        let small = placed(&r, 7);
+        assert!((small.scale - 0.5).abs() < 1e-3, "scale {}", small.scale);
+        let bottom = underside(small.center, scale(v3(CUBE, CUBE, CUBE), small.scale));
+        assert!(
+            (bottom.y - (TABLE_Y + WALL_GAP)).abs() < 1e-3,
+            "{}",
+            bottom.y
+        );
+        assert!(st.stuck.contains_key(&7), "still resting");
+    }
+
+    #[test]
+    fn a_volume_scales_no_smaller_or_larger_than_allowed() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let grab = to_plate_corner(&v, CUBE);
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let r = st.frame(
+            panels(),
+            vec![ev(
+                1,
+                PointerPhase::Move,
+                Some(further_on_plate(&v, CUBE, &grab, 0.01)),
+            )],
+        );
+        assert!((placed(&r, 7).scale * CUBE - MIN_VOLUME_SIDE).abs() < 1e-4);
+        let r = st.frame(
+            panels(),
+            vec![ev(
+                1,
+                PointerPhase::Move,
+                Some(further_on_plate(&v, CUBE, &grab, 50.0)),
+            )],
+        );
+        assert!((placed(&r, 7).scale * CUBE - MAX_VOLUME_SIDE).abs() < 1e-4);
     }
 
     #[test]

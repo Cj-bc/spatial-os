@@ -39,9 +39,9 @@ export const FRAME_LIMITS = {
   maxPlanes: 64,
   /**
    * A four-strip frame around every surface the registry can hold, a four-strip snap guide
-   * per pointer, and a plate under every volume.
+   * and a two-strip resize corner per pointer, and a plate under every volume.
    */
-  maxDecorations: 4 * (SURFACE_LIMITS.maxSurfaces + MAX_POINTERS) + VOLUME_LIMITS.maxVolumes,
+  maxDecorations: 4 * SURFACE_LIMITS.maxSurfaces + (4 + 2) * MAX_POINTERS + VOLUME_LIMITS.maxVolumes,
 } as const;
 
 /** What the host passes to an app that opens files. */
@@ -207,6 +207,11 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     placed.add(placement.volumeId);
     if (!finiteVec(placement.center)) throw new FrameError("non-finite volume placement");
     if (!unitQuat(placement.orientation)) throw new FrameError("volume orientation is not a unit quaternion");
+    const { x, y, z } = volume.size;
+    const longest = Math.max(x, y, z) * placement.scale;
+    if (!(placement.scale > 0 && longest <= VOLUME_LIMITS.maxPlacedSize)) {
+      throw new FrameError("volume scale out of range");
+    }
     return { volume, placement };
   });
 

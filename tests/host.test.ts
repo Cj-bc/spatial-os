@@ -179,6 +179,43 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
   assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
 });
 
+Deno.test("pulling a panel's corner enlarges it, the app sees nothing, and clicks still land", async () => {
+  const { host, counter, first } = await boot();
+  const quadOf = (f: Frame) => f.quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
+  const before = quadOf(first);
+  const { right, up } = axes(before.orientation);
+  // The middle of the frame's top-right corner, which is 4 cm wide, now and at twice the size.
+  const corner = (k: number): Ray => {
+    const [dx, dy] = [k * before.width / 2 + 0.02, k * before.height / 2 + 0.02];
+    const c = before.center;
+    return {
+      origin: { x: 0, y: 0, z: 0 },
+      direction: {
+        x: c.x + right.x * dx + up.x * dy,
+        y: c.y + right.y * dx + up.y * dy,
+        z: c.z + right.z * dx + up.z * dy,
+      },
+    };
+  };
+  const version = surfaceOf(host, counter).version;
+
+  const hover = host.frame([ev(1, "move", corner(1))]);
+  const lit = (f: Frame) => f.decorations.filter((d) => d.kind === "handle-active").length;
+  assertEquals(lit(hover), 2, "the corner lights up under the pointer");
+  host.frame([ev(1, "down", corner(1))]);
+  const grown = host.frame([ev(1, "move", corner(2)), ev(1, "up", corner(2))]);
+
+  const after = quadOf(grown);
+  assert(Math.abs(after.width - 2 * before.width) < 1e-3, `${after.width} wide`);
+  assert(Math.abs(after.height - 2 * before.height) < 1e-3);
+  assertEquals(after.center, before.center, "it grew about its center");
+  assertEquals(surfaceOf(host, counter).version, version, "the app saw no input");
+
+  const ray = rayTo(grown, host, counter, ...PLUS);
+  host.frame([ev(2, "down", ray), ev(2, "up", ray)]);
+  assertEquals(digitCells(surfaceOf(host, counter).pixels), 8);
+});
+
 Deno.test("walls given to the host reach the compositor: a panel dropped near one sticks to it", async () => {
   const { host, counter, first } = await boot();
   const panel = first.quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
@@ -570,7 +607,7 @@ Deno.test("compositor output is validated before use", () => {
   const delivery = { surfaceId: id, event: { pointerId: 1, phase: "down" as const, x: 1, y: 1 } };
   const handle = { center: v3(), orientation: turn, width: 1, height: 0.1, kind: "handle" as const };
   const vol = r.createVolume(r.newOwner(), { x: 0.3, y: 0.3, z: 0.3 });
-  const placement = { volumeId: vol, center: v3(), orientation: turn };
+  const placement = { volumeId: vol, center: v3(), orientation: turn, scale: 1 };
   const ray = { origin: v3(), direction: v3(1) };
   const volumeDelivery = { volumeId: vol, event: { pointerId: 1, phase: "down" as const, ray, point: v3() } };
   const ok: FrameResult = {
@@ -586,9 +623,14 @@ Deno.test("compositor output is validated before use", () => {
   validateFrame(ok, r, input);
   assertEquals(validateFrame({ ...ok, focus: vol }, r, input).frame.focus?.id, vol, "a volume can have focus");
   // A frame of four strips around every panel the registry can hold, a four-strip snap
-  // guide for every pointer, and a plate under every volume is fine.
-  const most = 4 * (SURFACE_LIMITS.maxSurfaces + FRAME_LIMITS.maxPointers) + VOLUME_LIMITS.maxVolumes;
+  // guide and a two-strip resize corner for every pointer, and a plate under every volume
+  // is fine.
+  const most = 4 * SURFACE_LIMITS.maxSurfaces + 6 * FRAME_LIMITS.maxPointers + VOLUME_LIMITS.maxVolumes;
   validateFrame({ ...ok, decorations: Array(most).fill(handle) }, r, input);
+  // The 0.3 m cube may be drawn as large as the limit allows, and as small as wanted.
+  const largest = VOLUME_LIMITS.maxPlacedSize / 0.3;
+  validateFrame({ ...ok, volumes: [{ ...placement, scale: largest * 0.999 }] }, r, input);
+  validateFrame({ ...ok, volumes: [{ ...placement, scale: 0.01 }] }, r, input);
 
   const bad: [string, FrameResult, SpatialEvent[]?][] = [
     ["unknown surface", { ...ok, quads: [{ ...quad, surfaceId: 99 }] }],
@@ -618,6 +660,13 @@ Deno.test("compositor output is validated before use", () => {
     ["duplicate volume", { ...ok, volumes: [placement, placement] }],
     ["NaN volume center", { ...ok, volumes: [{ ...placement, center: v3(NaN) }] }],
     ["volume rotation that scales", { ...ok, volumes: [{ ...placement, orientation: { ...turn, w: 2 } }] }],
+    ["volume scale of zero", { ...ok, volumes: [{ ...placement, scale: 0 }] }],
+    ["negative volume scale", { ...ok, volumes: [{ ...placement, scale: -1 }] }],
+    ["NaN volume scale", { ...ok, volumes: [{ ...placement, scale: NaN }] }],
+    ["volume scaled past the limit", {
+      ...ok,
+      volumes: [{ ...placement, scale: (VOLUME_LIMITS.maxPlacedSize / 0.3) * 1.01 }],
+    }],
     ["volume delivery to unknown volume", { ...ok, volumeDeliveries: [{ ...volumeDelivery, volumeId: 99 }] }],
     ["volume delivery to a surface", { ...ok, volumeDeliveries: [{ ...volumeDelivery, volumeId: id }] }],
     ["volume delivery for absent pointer", {
@@ -818,6 +867,43 @@ Deno.test("an app launched to open files must export the opener", async () => {
   const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
   const cube = await mod<VolumeOpenerAppModule>("cube");
   await assertRejects(() => host.launch("cube", cube, "volume-opener-app"), TypeError, "spatial:system/opener");
+});
+
+Deno.test("a volume pulled larger by its plate's corner is drawn scaled and still takes clicks", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  await host.launch("cube", await mod<VolumeAppModule>("cube"), "volume-app");
+  const first = host.frame([]);
+  const [{ volume, placement }] = first.volumes;
+  assertEquals(placement.scale, 1);
+  const { x: side } = volume.size;
+  const { right, up } = axes(placement.orientation);
+  const front = { x: right.y * up.z - right.z * up.y, y: right.z * up.x - right.x * up.z, z: right.x * up.y - right.y * up.x };
+  // The middle of the plate's rim at its front-right corner, for the cube `k` times as large.
+  // The plate lies 1 cm under the box and stays put while the box grows up from it.
+  const corner = (k: number): Ray => {
+    const out = k * side / 2 + 0.02;
+    const c = placement.center;
+    const down = side / 2 + 0.01;
+    return {
+      origin: { x: 0, y: 0, z: 0 },
+      direction: {
+        x: c.x + (right.x + front.x) * out - up.x * down,
+        y: c.y + (right.y + front.y) * out - up.y * down,
+        z: c.z + (right.z + front.z) * out - up.z * down,
+      },
+    };
+  };
+  host.frame([ev(1, "down", corner(1))]);
+  const grown = host.frame([ev(1, "move", corner(2)), ev(1, "up", corner(2))]);
+  const after = grown.volumes[0].placement;
+  assert(Math.abs(after.scale - 2) < 1e-3, `scale ${after.scale}`);
+  assert(Math.abs(after.center.y - (placement.center.y + side / 2)) < 1e-3, "it grew up from its plate");
+  assertEquals(host.registry.getVolume(volume.id)!.version, 1, "the cube saw no input");
+
+  const at = { origin: { x: 0, y: 0, z: 0 }, direction: after.center };
+  host.frame([ev(2, "down", at)]);
+  host.frame([ev(2, "up", at)]);
+  assertEquals(host.registry.getVolume(volume.id)!.version, 2, "a click on the larger cube reaches it");
 });
 
 Deno.test("replacing the compositor cancels a press on a volume too", async () => {

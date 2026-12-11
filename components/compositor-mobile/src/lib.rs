@@ -1175,6 +1175,7 @@ impl State {
                         volume_id: id,
                         center,
                         orientation: mul(&screen.orientation, &tilt),
+                        scale: 1.0,
                     };
                     self.placements.insert(id, placement);
                     volumes.push(placement);
