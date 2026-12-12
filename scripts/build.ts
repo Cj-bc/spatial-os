@@ -2,32 +2,9 @@
 // and bundles the web page into dist/. Run inside the dev container: `deno task build`.
 import { transpile } from "@bytecodealliance/jco-transpile";
 
-type World = "app" | "timed-app" | "volume-app" | "compositor";
+import { ALLOWED_IMPORTS, COMPONENTS, type Spec, type World } from "./components.ts";
 
-/** Imports each world may have. Anything else fails the build. */
-export const ALLOWED_IMPORTS: Record<World, readonly string[]> = {
-  app: ["spatial:system/surfaces"],
-  "timed-app": ["spatial:system/surfaces", "spatial:system/clock"],
-  "volume-app": ["spatial:system/surfaces", "spatial:system/volumes"],
-  compositor: [],
-};
-
-interface Spec {
-  name: string;
-  crate: string;
-  world: World;
-  features?: string[];
-}
-
-export const COMPONENTS: Spec[] = [
-  { name: "counter", crate: "counter", world: "app" },
-  { name: "color", crate: "color", world: "app" },
-  { name: "clock", crate: "clock", world: "timed-app" },
-  { name: "cube", crate: "cube", world: "volume-app" },
-  { name: "compositor", crate: "compositor", world: "compositor" },
-  { name: "compositor-vertical", crate: "compositor", world: "compositor", features: ["vertical"] },
-  { name: "compositor-mobile", crate: "compositor-mobile", world: "compositor" },
-];
+export { ALLOWED_IMPORTS, COMPONENTS };
 
 /** Returns the imports outside the world's allowlist. */
 export function unexpectedImports(world: World, imports: readonly string[]): string[] {

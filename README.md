@@ -86,6 +86,7 @@ Apps are drawn at the size they asked for (256×256 for the apps here) and scale
 - A push to `main` runs `deno task deploy` in the `deploy` job, which deploys to production.
 - A pull request from this repository runs `deno task preview` in the `preview` job, which uploads a Worker version without deploying it, under the alias `pr-<number>`. The workflow posts the alias URL as a comment on the pull request and updates that comment on later pushes. The URL is the same for the life of the pull request.
 - A pull request from a fork, or from Dependabot, is built and tested but gets no preview, because GitHub does not give those runs the secrets.
+- `.github/workflows/wit-diagram.yml` redraws `docs/wit-interfaces.svg` on every push to `main` and pushes the change as `github-actions[bot]`, which needs `contents: write`. If `main` is protected against direct pushes, let GitHub Actions bypass that rule, or the job fails. On a pull request it only notes whether the merge will change the diagram.
 
 Only the `deploy` and `preview` jobs use the `deploy` environment, and they run nothing but wrangler on the built `dist/`. Set these as secrets of the `deploy` environment, not as repository secrets: `CLOUDFLARE_API_TOKEN`, with the "Workers Scripts: Edit" permission, and `CLOUDFLARE_ACCOUNT_ID`. The environment must let pull request branches deploy as well as `main`, or previews wait or fail. The Worker must exist before the first preview, because `wrangler versions upload` refuses to create it and tells you to run `deploy` first. Merging to `main` once, or running `deno task deploy` by hand, does that.
 
@@ -133,6 +134,14 @@ host/hardware ──events──▶ host/runtime ──frame(surfaces, events)�
    │                          ▼
    └── WebGL2 ◀── host/surfaces registry ◀── window.update(rgba) ── counter.wasm, color.wasm, clock.wasm
 ```
+
+### Interfaces and permissions
+
+![The worlds in wit/system.wit: the capabilities each one imports from the host, the entry points it exports, and the components built for it](docs/wit-interfaces.svg)
+
+A component can do only what its world imports: those are the capabilities the host grants it, and the build and the host refuse any other. Its exports are the entry points the host calls. The diagram is drawn from `wit/system.wit`, `scripts/components.ts` and the limits in `host/surfaces/registry.ts` by `scripts/wit-diagram.ts`; don't edit the SVG by hand. Run `deno task diagram` to redraw it. CI does that on every merge to `main` and commits the result if it changed (`.github/workflows/wit-diagram.yml`), so a pull request does not need to include it. A new import or export interface needs a line in `INTERFACE_NOTES` saying who serves it or when it is called; without one, `deno task test` fails.
+
+### Components
 
 - **`wit/system.wit`** is the contract. Apps get the `app` world: they import `surfaces` and export `application`. An app that needs the time is built for `timed-app`, which adds the `clock` import and the `ticker` export. Apps that show 3D content get `volume-app`, which adds the `volumes` import and the `volume-application` export. The compositor gets `compositor-component`: it imports nothing and exports `frame`.
 - **Compositor** (`components/compositor`) owns placement, hit testing, pointer capture, focus and draw order. Each frame it receives a surface snapshot and ordered input, plus a monotonic time for animation and, when the backend draws on a flat display, the screen: the rectangle the picture shows in reference space and its size in CSS pixels. It returns quads, per-surface deliveries, cursors, focus and decorations, and can ask the host to close apps. Nothing calls back into it during a frame, so there is no reentrancy. `components/compositor-mobile` is a second compositor for phones, laid out in the screen's pixels.
