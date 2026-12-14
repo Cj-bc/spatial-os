@@ -165,10 +165,9 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
   assertEquals(quadOf(moved, color).center, colorBefore.center, "the other panel stayed put");
   assertEquals([surfaceOf(host, counter).version, surfaceOf(host, color).version], versions, "no app saw input");
 
-  // The panel turned to face the origin from its new place.
-  const { right, up } = axes(now.orientation);
-  const normal = { x: right.y * up.z - right.z * up.y, y: right.z * up.x - right.x * up.z, z: right.x * up.y - right.y * up.x };
-  assert(near(normal, unit({ x: -now.center.x, y: -now.center.y, z: -now.center.z })), "faces the origin");
+  // The panel kept its turn rather than turning to face the origin from its new place.
+  const [was, is] = [axes(counterBefore.orientation), axes(now.orientation)];
+  assert(near(is.right, was.right) && near(is.up, was.up), "not turned");
 
   // A click aimed at the moved panel's button still reaches it.
   const ray = rayTo(moved, host, counter, ...PLUS);

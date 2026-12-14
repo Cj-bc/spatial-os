@@ -998,6 +998,10 @@ struct State {
     /// Where each live panel's center is. A panel gets its slot from `layout` when it
     /// first appears and keeps it, or wherever the user dragged it, until it goes away.
     placements: BTreeMap<u32, Vec3>,
+    /// How each live panel and volume is turned. It faces the origin from where it first
+    /// appears and keeps that turn when moved: only sticking to a wall, or sliding along
+    /// one, turns a panel, to lie flat against it. Volumes stay upright.
+    turns: BTreeMap<u32, Quat>,
     /// How much each panel or volume the user resized is enlarged. Missing means 1: a
     /// panel PANEL_WIDTH wide, or a volume at the size its app asked for.
     scales: BTreeMap<u32, f32>,
@@ -1032,6 +1036,9 @@ impl State {
         self.stuck.retain(|id, _| {
             surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
         });
+        self.turns.retain(|id, _| {
+            surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
+        });
         self.scales.retain(|id, _| {
             surfaces.iter().any(|s| s.id == *id) || volumes.iter().any(|v| v.id == *id)
         });
@@ -1044,6 +1051,8 @@ impl State {
                     .collect();
                 let spot = free_spot(slot.center, &taken, PITCH, layout_axes());
                 self.placements.insert(slot.surface_id, spot);
+                self.turns
+                    .insert(slot.surface_id, quat_from(facing_origin(spot)));
             }
         }
         slots
@@ -1054,7 +1063,7 @@ impl State {
                 let (width, height) = panel_size(s, self.scale_of(s.id));
                 Quad {
                     center,
-                    orientation: quat_from(self.facing(slot.surface_id, center)),
+                    orientation: self.turn_of(slot.surface_id, center),
                     width,
                     height,
                     ..slot
@@ -1063,7 +1072,7 @@ impl State {
             .collect()
     }
 
-    /// Volumes in ID order at their current positions, facing the origin.
+    /// Volumes in ID order at their current positions and turns.
     fn place_volumes(&mut self) -> Vec<VolumePlacement> {
         let slots = volume_layout(&self.volumes);
         for (slot, v) in slots.iter().zip(&self.volumes) {
@@ -1076,6 +1085,8 @@ impl State {
                 let pitch = v.size.x + VOLUME_GAP;
                 let spot = free_spot(slot.center, &taken, pitch, volume_layout_axes());
                 self.placements.insert(slot.volume_id, spot);
+                self.turns
+                    .insert(slot.volume_id, quat_from(level_facing_origin(spot)));
             }
         }
         slots
@@ -1084,7 +1095,7 @@ impl State {
                 let center = self.placements[&slot.volume_id];
                 VolumePlacement {
                     center,
-                    orientation: quat_from(level_facing_origin(center)),
+                    orientation: self.turn_of(slot.volume_id, center),
                     scale: self.scale_of(slot.volume_id),
                     ..slot
                 }
@@ -1273,7 +1284,6 @@ impl State {
             }
             v.center = center;
             v.scale = s;
-            v.orientation = quat_from(level_facing_origin(center));
             self.placements.insert(id, center);
             self.scales.insert(id, s);
         }
@@ -1393,7 +1403,6 @@ impl State {
                 }
             };
             v.center = center;
-            v.orientation = quat_from(level_facing_origin(center));
             self.placements.insert(held, center);
         } else if let Some(q) = quads.iter_mut().find(|q| q.surface_id == held) {
             let slid = self.stuck.get(&held).and_then(|wall| {
@@ -1401,16 +1410,20 @@ impl State {
                     .then(|| spot_on(wall, center))
                     .flatten()
             });
-            let (center, basis) = match slid {
-                Some(spot) => spot,
+            let center = match slid {
+                Some((on, flat)) => {
+                    q.orientation = quat_from(flat);
+                    self.turns.insert(held, q.orientation);
+                    on
+                }
+                // Taken off its wall, it keeps the turn it had there.
                 None => {
                     self.stuck.remove(&held);
                     snap = snap_wall(&self.planes, center);
-                    (center, facing_origin(center))
+                    center
                 }
             };
             q.center = center;
-            q.orientation = quat_from(basis);
             self.placements.insert(held, center);
         }
         snap
@@ -1432,24 +1445,29 @@ impl State {
             q.center = on;
             q.orientation = quat_from(flat);
             self.placements.insert(held, on);
+            self.turns.insert(held, q.orientation);
             self.stuck.insert(held, plane);
         } else if let Some(size) = self.volume_size(held)
             && let Some(v) = vols.iter_mut().find(|v| v.volume_id == held)
             && let Some(on) = rest_on(&plane, v.center, size)
         {
             v.center = on;
-            v.orientation = quat_from(level_facing_origin(on));
             self.placements.insert(held, on);
             self.stuck.insert(held, plane);
         }
     }
 
-    /// How a panel at `center` is turned: flat on its wall if stuck, else toward the origin.
-    fn facing(&self, id: u32, center: Vec3) -> Basis {
-        self.stuck
-            .get(&id)
-            .and_then(room_side)
-            .unwrap_or_else(|| facing_origin(center))
+    /// How panel or volume `id` at `center` is turned: as it was last turned, or toward the
+    /// origin if it never was (a test that places it by hand, say).
+    fn turn_of(&self, id: u32, center: Vec3) -> Quat {
+        let is_volume = self.volumes.iter().any(|v| v.id == id);
+        self.turns.get(&id).copied().unwrap_or_else(|| {
+            quat_from(if is_volume {
+                level_facing_origin(center)
+            } else {
+                facing_origin(center)
+            })
+        })
     }
 
     fn frame(&mut self, mut surfaces: Vec<SurfaceInfo>, events: Vec<SpatialEvent>) -> FrameResult {
@@ -1958,11 +1976,7 @@ impl State {
                 let v = vols.iter().find(|v| v.volume_id == id)?;
                 let size = self.volume_size(id)?;
                 let on = rest_on(&surface, v.center, size)?;
-                let resting = VolumePlacement {
-                    center: on,
-                    orientation: quat_from(level_facing_origin(on)),
-                    ..*v
-                };
+                let resting = VolumePlacement { center: on, ..*v };
                 let (center, basis, width, height) = plate(&resting, size);
                 Some(Decoration {
                     center,
@@ -3101,16 +3115,22 @@ mod tests {
     }
 
     #[test]
-    fn a_dragged_panel_turns_to_face_the_origin_from_its_new_place() {
+    fn a_dragged_panel_keeps_its_turn_instead_of_turning_to_the_origin() {
         let d = a_drag();
         let q = quad_of(&d.after, 1);
         assert!(
             !near(q.center, d.before.center),
             "the panel should have moved"
         );
-        let b = basis_of(&q.orientation);
-        assert!(near(b.normal, normalize(scale(q.center, -1.0)).unwrap()));
-        assert!(b.right.y.abs() < 1e-4 && b.up.y > 0.0, "upright");
+        let (b, was) = (basis_of(&q.orientation), basis_of(&d.before.orientation));
+        assert!(
+            near(b.normal, was.normal) && near(b.up, was.up),
+            "not turned"
+        );
+        assert!(
+            !near(b.normal, normalize(scale(q.center, -1.0)).unwrap()),
+            "it no longer faces the origin from its new place"
+        );
         // Its frame follows, still drawn with the panel's orientation. The dragged panel
         // is drawn last, and its frame's top strip comes first of its four.
         let (hc, _, _) = handle_rect(&q);
@@ -3720,11 +3740,8 @@ mod tests {
             dbg3(q.center)
         );
         assert!(
-            near(
-                basis_of(&q.orientation).normal,
-                normalize(scale(q.center, -1.0)).unwrap()
-            ),
-            "faces the origin while free"
+            near(basis_of(&q.orientation).normal, v3(0.0, 0.0, 1.0)),
+            "keeps lying as it did on the wall while free"
         );
         assert_eq!(guides(&r).len(), 4, "the guide shows again");
         st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
@@ -3743,16 +3760,16 @@ mod tests {
         assert!(q.center.z > -2.7, "came off the wall: {:?}", dbg3(q.center));
         let b = basis_of(&q.orientation);
         assert!(
-            near(b.normal, normalize(scale(q.center, -1.0)).unwrap()),
-            "faces the origin again"
+            near(b.normal, v3(0.0, 0.0, 1.0)) && near(b.up, v3(0.0, 1.0, 0.0)),
+            "keeps the turn it had on the wall"
         );
         st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
         let q = quad_of(&st.frame(surfaces(), vec![]), 1);
         assert!(q.center.z > -2.7, "and stays off it after release");
         let b = basis_of(&q.orientation);
         assert!(
-            near(b.normal, normalize(scale(q.center, -1.0)).unwrap()),
-            "still facing the origin"
+            near(b.normal, v3(0.0, 0.0, 1.0)),
+            "still turned as on the wall"
         );
     }
 
@@ -4724,9 +4741,9 @@ mod volume_tests {
         assert!(
             near(
                 basis_of(&moved.orientation).normal,
-                facing_origin(moved.center).normal
+                basis_of(&q.orientation).normal
             ),
-            "it still turns to face the origin"
+            "it is held as it was grabbed, not turned to the origin"
         );
         assert!(r.deliveries.is_empty());
         let r = st.frame(
@@ -4802,9 +4819,10 @@ mod volume_tests {
             "{:?}",
             dbg3(moved.center)
         );
+        let (b, was) = (basis_of(&moved.orientation), basis_of(&v.orientation));
         assert!(
-            near(basis_of(&moved.orientation).up, v3(0.0, 1.0, 0.0)),
-            "it stays upright"
+            near(b.normal, was.normal) && near(b.up, v3(0.0, 1.0, 0.0)),
+            "held as it was grabbed, upright, not turned to the origin"
         );
         assert!(r.volume_deliveries.is_empty());
     }
