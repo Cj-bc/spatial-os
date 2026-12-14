@@ -8,10 +8,11 @@
   "tasks": {
     "build": "deno run --allow-read --allow-write --allow-run --allow-env --allow-ffi scripts/build.ts",
     "test": "deno test --allow-read tests/",
-    "check": "deno check web/main.ts tests/host.test.ts tests/math.test.ts scripts/build.ts scripts/serve.ts",
+    "check": "deno check web/main.ts tests/host.test.ts tests/math.test.ts scripts/build.ts scripts/serve.ts scripts/wit-diagram.ts tests/wit-diagram.test.ts",
     "serve": "deno run --allow-read --allow-net --allow-env scripts/serve.ts",
     "deploy": "deno run --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys wrangler deploy",
-    "preview": "deno run --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys wrangler versions upload"
+    "preview": "deno run --allow-read --allow-write --allow-env --allow-net --allow-run --allow-sys wrangler versions upload",
+    "diagram": "deno run --no-config --allow-read=wit,docs --allow-write=docs scripts/wit-diagram.ts"
   },
   "fmt": {
     "lineWidth": 120
