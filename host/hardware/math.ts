@@ -102,14 +102,14 @@ export function pixelRay(x: number, y: number, width: number, height: number): R
 }
 
 /**
- * The ray that keeps `ray`'s origin but points at `target` (a hand's index fingertip). A target
- * too close to the origin to give a direction leaves the ray as it was.
+ * The ray that leaves `tip` (a hand's index fingertip) along the line from `ray`'s origin through
+ * it. A tip too close to the origin to give a direction leaves the ray as it was.
  */
-export function rayToward(ray: Ray, target: Vec3): Ray {
-  const dx = target.x - ray.origin.x, dy = target.y - ray.origin.y, dz = target.z - ray.origin.z;
+export function rayThrough(ray: Ray, tip: Vec3): Ray {
+  const dx = tip.x - ray.origin.x, dy = tip.y - ray.origin.y, dz = tip.z - ray.origin.z;
   const length = Math.hypot(dx, dy, dz);
   if (length < 1e-4) return ray;
-  return { origin: ray.origin, direction: { x: dx / length, y: dy / length, z: dz / length } };
+  return { origin: tip, direction: { x: dx / length, y: dy / length, z: dz / length } };
 }
 
 /**

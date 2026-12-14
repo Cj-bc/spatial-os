@@ -1,10 +1,10 @@
 // WebXR backend: immersive-ar (passthrough) or immersive-vr session, local reference space, per-eye views, and target
-// rays from each input source (a hand's ray aims at its index fingertip). Controllers and hand pinch both arrive as select events.
+// rays from each input source (a hand's ray leaves its index fingertip). Controllers and hand pinch both arrive as select events.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
 import type { Plane, Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
-import { planeFromXR, rayToward } from "./math.ts";
+import { planeFromXR, rayThrough } from "./math.ts";
 import type { Renderer, SensedDepth } from "./renderer.ts";
 
 // Minimal WebXR typing: only what this backend touches.
@@ -100,8 +100,8 @@ export function poseRay(pose: XRPose): Ray {
 }
 
 /**
- * The ray an input source points with. A controller uses its target ray. A hand keeps the
- * target ray's origin but aims at its index fingertip, so the ray leaves where the finger points.
+ * The ray an input source points with. A controller uses its target ray. A hand's ray leaves its
+ * index fingertip, along the line from the target ray's origin through it.
  */
 export function sourceRay(frame: XRFrame, source: XRInputSource, space: unknown): Ray | undefined {
   const pose = frame.getPose(source.targetRaySpace, space);
@@ -111,7 +111,7 @@ export function sourceRay(frame: XRFrame, source: XRInputSource, space: unknown)
   const tipPose = tip ? frame.getJointPose?.(tip, space) : undefined;
   if (!tipPose) return ray;
   const m = tipPose.transform.matrix;
-  return rayToward(ray, { x: m[12], y: m[13], z: m[14] });
+  return rayThrough(ray, { x: m[12], y: m[13], z: m[14] });
 }
 
 /** Starts an immersive session. Must be called from a user gesture. Resolves when it ends. */
