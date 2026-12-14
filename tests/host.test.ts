@@ -870,6 +870,40 @@ Deno.test("two hands on the cube's plate scale it by how far apart they move", a
   assertEquals(host.frame([]).volumes[0].placement.scale, after.scale, "it keeps its size");
 });
 
+Deno.test("a hand grabs the cube and a panel's frame and carries them, and no app sees it", async () => {
+  const { host, counter, first } = await boot();
+  await host.launch("cube", await mod<VolumeAppModule>("cube"), "volume-app");
+  const [{ volume, placement }] = host.frame([]).volumes;
+  const add = (a: Vec3, b: Vec3): Vec3 => ({ x: a.x + b.x, y: a.y + b.y, z: a.z + b.z });
+  const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const quadOf = (f: Frame) => f.quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
+  const by = { x: 0.1, y: 0.2, z: 0.1 };
+  // The ray points at the cube's collider, but the hand is inside the cube: it grabs.
+  const at = { origin: { x: 0, y: 0, z: 0 }, direction: placement.center };
+  const grab = (hand: Vec3, phase: SpatialEvent["phase"]): SpatialEvent => ({ ...ev(1, phase, at), hand });
+  host.frame([grab(placement.center, "down")]);
+  const moved = host.frame([grab(add(placement.center, by), "move")]).volumes[0].placement;
+  host.frame([grab(add(placement.center, by), "up")]);
+  assert(dist(moved.center, add(placement.center, by)) < 1e-4, `cube at ${JSON.stringify(moved.center)}`);
+  assertEquals(host.registry.getVolume(volume.id)!.version, 1, "the cube saw no input");
+
+  // The top of the counter's frame, halfway through its 4 cm.
+  const panel = quadOf(first);
+  const { up } = axes(panel.orientation);
+  const rise = panel.height / 2 + 0.02;
+  const top = add(panel.center, { x: up.x * rise, y: up.y * rise, z: up.z * rise });
+  const pixels = surfaceOf(host, counter).pixels;
+  // The ray points at the counter's "+", but the hand is on the frame.
+  const plus = rayTo(first, host, counter, ...PLUS);
+  const hand = (h: Vec3, phase: SpatialEvent["phase"]): SpatialEvent => ({ ...ev(2, phase, plus), hand: h });
+  host.frame([hand(top, "down")]);
+  const after = host.frame([hand(add(top, by), "move")]);
+  host.frame([hand(add(top, by), "up")]);
+  const carried = quadOf(after);
+  assert(dist(carried.center, add(panel.center, by)) < 1e-4, `panel at ${JSON.stringify(carried.center)}`);
+  assertEquals(surfaceOf(host, counter).pixels, pixels, "the counter was not pressed");
+});
+
 Deno.test("replacing the compositor cancels a press on a volume too", async () => {
   const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
   const real = await mod<VolumeAppModule>("cube");

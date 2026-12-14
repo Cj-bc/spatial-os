@@ -19,6 +19,8 @@ export interface SpatialEvent {
   pointerId: number;
   phase: PointerPhase;
   targetRay?: Ray;
+  /** Where the hand holding the pointer grabs: between thumb and index tips, or a controller's grip. */
+  hand?: Vec3;
 }
 export interface SurfaceInfo {
   id: number;

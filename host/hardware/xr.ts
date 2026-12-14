@@ -1,8 +1,10 @@
 // WebXR backend: immersive-ar (passthrough) or immersive-vr session, local reference space, per-eye views, and target
-// rays from each input source. Controllers and hand pinch both arrive as select events.
+// rays from each input source. Controllers and hand pinch both arrive as select events. Each
+// pointer also carries where its hand grabs, so a press within reach of a panel or volume
+// can take hold of it directly.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
-import type { Plane, Ray } from "../runtime/types.ts";
+import type { Plane, Ray, Vec3 } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
 import { planeFromXR } from "./math.ts";
 import type { Renderer, SensedDepth } from "./renderer.ts";
@@ -19,9 +21,15 @@ interface XRView {
   projectionMatrix: Float32Array;
   transform: XRRigidTransform;
 }
+/** A tracked hand's joints, by WebXR joint name. */
+interface XRHand {
+  get(joint: string): unknown;
+}
 interface XRInputSource {
   handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
+  gripSpace?: unknown;
+  hand?: XRHand;
 }
 /**
  * WebXR depth sensing, GPU form: window-space depth in a texture array layer per view. On
@@ -50,6 +58,7 @@ interface XRFrame {
   session: XRSession;
   detectedPlanes?: Iterable<XRPlane>;
   getPose(space: unknown, base: unknown): XRPose | undefined;
+  getJointPose?(joint: unknown, base: unknown): XRPose | undefined;
   getViewerPose(base: unknown): { views: XRView[] } | undefined;
 }
 interface XRInputSourceEvent extends Event {
@@ -146,6 +155,23 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     const pose = e.frame.getPose(e.inputSource.targetRaySpace, space);
     return pose && poseRay(pose);
   };
+  const position = (pose: XRPose | undefined): Vec3 | undefined => {
+    const m = pose?.transform.matrix;
+    return m && { x: m[12], y: m[13], z: m[14] };
+  };
+  /**
+   * Where a source's hand grabs: midway between the thumb and index fingertips of a tracked
+   * hand, which meet in a pinch, or a controller's grip. Undefined while it is not tracked.
+   */
+  const handOf = (frame: XRFrame, s: XRInputSource): Vec3 | undefined => {
+    if (s.hand) {
+      const [a, b] = ["thumb-tip", "index-finger-tip"].map((j) =>
+        position(frame.getJointPose?.(s.hand!.get(j), space))
+      );
+      return a && b && { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+    }
+    return s.gripSpace ? position(frame.getPose(s.gripSpace, space)) : undefined;
+  };
 
   // Session-local plane IDs, one per XRPlane object for as long as the browser tracks it.
   const planeIds = new WeakMap<XRPlane, number>();
@@ -163,8 +189,11 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
   };
 
   const on = (type: string, h: (e: never) => void) => session.addEventListener(type, h as EventListener);
-  on("selectstart", (e: XRInputSourceEvent) => input.down(idOf(e.inputSource), edgeRay(e)));
-  on("selectend", (e: XRInputSourceEvent) => input.up(idOf(e.inputSource), edgeRay(e)));
+  on(
+    "selectstart",
+    (e: XRInputSourceEvent) => input.down(idOf(e.inputSource), edgeRay(e), handOf(e.frame, e.inputSource)),
+  );
+  on("selectend", (e: XRInputSourceEvent) => input.up(idOf(e.inputSource), edgeRay(e), handOf(e.frame, e.inputSource)));
   on("inputsourceschange", (e: Event & { removed: XRInputSource[] }) => {
     for (const s of e.removed) input.lose(idOf(s), performance.now());
   });
@@ -184,7 +213,7 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     for (const source of session.inputSources) {
       const pose = frame.getPose(source.targetRaySpace, space);
       // Tracking loss holds a press for a grace period; a later sample resumes it.
-      if (pose) input.sample(idOf(source), poseRay(pose));
+      if (pose) input.sample(idOf(source), poseRay(pose), handOf(frame, source));
       else input.lose(idOf(source), t);
     }
     const viewer = frame.getViewerPose(space);
