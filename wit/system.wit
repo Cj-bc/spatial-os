@@ -13,11 +13,15 @@ interface types {
         y: f32,
     }
 
-    /// Reference-space input from the hardware backend, in arrival order.
+    /// Reference-space input from the hardware backend, in arrival order. `hand` is where
+    /// the hand that holds the pointer grabs, if the backend tracks one: the point between
+    /// the thumb and index fingertips of a tracked hand, or a controller's grip. A press
+    /// with the hand within reach of something can grab it directly instead of pointing.
     record spatial-event {
         pointer-id: u32,
         phase: pointer-phase,
         target-ray: option<ray>,
+        hand: option<vec3>,
     }
 
     /// Surfaces and volumes share one ID space, and no ID is ever reused.

@@ -47,6 +47,7 @@ fn ev(pointer_id: u32, phase: PointerPhase, at: Option<(f32, f32)>) -> SpatialEv
         pointer_id,
         phase,
         target_ray: at.map(|(x, y)| ray(x, y)),
+        hand: None,
     }
 }
 
