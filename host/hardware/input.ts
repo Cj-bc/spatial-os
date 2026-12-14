@@ -2,9 +2,12 @@
 // come before the frame's pose samples, so a press and release between frames survive.
 import type { Ray, SpatialEvent, Vec3 } from "../runtime/types.ts";
 
-/** A pointer's pose: its ray, and where its hand grabs if the backend tracks a hand. */
+/**
+ * A pointer's pose: its ray, and where its hand grabs if the backend tracks a hand. A pointer
+ * for grabbing with the whole hand has a hand and no ray.
+ */
 export interface PointerPose {
-  ray: Ray;
+  ray?: Ray;
   hand?: Vec3;
 }
 
@@ -34,7 +37,7 @@ export class InputQueue {
   }
 
   /** The pointer's pose this frame. Only the latest sample per pointer is kept. */
-  sample(pointerId: number, ray: Ray, hand?: Vec3) {
+  sample(pointerId: number, ray: Ray | undefined, hand?: Vec3) {
     this.#known.add(pointerId);
     this.#lost.delete(pointerId);
     this.#samples.set(pointerId, { ray, hand });

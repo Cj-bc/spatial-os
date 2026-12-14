@@ -118,3 +118,38 @@ export function canvasScreen(width: number, height: number): Screen {
     eye: { x: 0, y: 0, z: 0 },
   };
 }
+
+/** The tracked-hand joints `fist` reads, by WebXR joint name. */
+export const FIST_JOINTS = [
+  "wrist",
+  "middle-finger-phalanx-proximal",
+  "ring-finger-phalanx-proximal",
+  "pinky-finger-phalanx-proximal",
+  "middle-finger-tip",
+  "ring-finger-tip",
+  "pinky-finger-tip",
+] as const;
+export type FistJoints = Record<(typeof FIST_JOINTS)[number], Vec3>;
+
+const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+
+/**
+ * Whether a tracked hand is closed in a fist, for grabbing with the whole hand. Looks at the
+ * middle, ring and little fingers only, so a pinch, which bends the index finger, is not a
+ * fist. Each fingertip's distance from the wrist is compared with its knuckle's, which keeps
+ * the test the same for small and large hands: an open finger reaches about twice as far as
+ * its knuckle, a curled one about as far or less. A hand that `was` closed opens only past a
+ * higher ratio than it closes at, so it does not flicker at the edge.
+ */
+export function fist(j: FistJoints, was: boolean): boolean {
+  const ratio = (["middle", "ring", "pinky"] as const)
+    .map((f) => dist(j[`${f}-finger-tip`], j.wrist) / dist(j[`${f}-finger-phalanx-proximal`], j.wrist))
+    .reduce((a, b) => a + b) / 3;
+  return ratio < (was ? 1.45 : 1.25);
+}
+
+/** Where a fist holds: the middle of the palm, between the wrist and the middle knuckle. */
+export function palm(j: FistJoints): Vec3 {
+  const a = j.wrist, b = j["middle-finger-phalanx-proximal"];
+  return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2, z: (a.z + b.z) / 2 };
+}

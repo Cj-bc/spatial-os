@@ -3,7 +3,10 @@ import {
   axes,
   canvasScreen,
   corners,
+  fist,
+  type FistJoints,
   LOOP,
+  palm,
   pixelRay,
   planeFromXR,
   quatFromAxes,
@@ -141,4 +144,34 @@ Deno.test("the canvas screen is the rectangle the camera's pixel rays cross one 
     assertAlmostEquals(at.y, s.center.y + (0.5 - y / h) * s.height, 1e-9);
   }
   assertEquals([s.pixelWidth, s.pixelHeight], [w, h]);
+});
+
+/** A right hand at the origin, fingers along -Z: each finger's knuckle 9 cm out, its tip at `reach`. */
+function hand(reach: number): FistJoints {
+  const v = (x: number, z: number): Vec3 => ({ x, y: 0, z });
+  return {
+    "wrist": v(0, 0),
+    "middle-finger-phalanx-proximal": v(0, -0.09),
+    "ring-finger-phalanx-proximal": v(0.02, -0.085),
+    "pinky-finger-phalanx-proximal": v(0.04, -0.075),
+    "middle-finger-tip": v(0, -reach),
+    "ring-finger-tip": v(0.02, -reach * 0.95),
+    "pinky-finger-tip": v(0.04, -reach * 0.85),
+  };
+}
+
+Deno.test("an open hand is not a fist and a closed one is", () => {
+  assertEquals(fist(hand(0.18), false), false, "open");
+  assertEquals(fist(hand(0.07), false), true, "curled");
+});
+
+Deno.test("a fist opens only past a wider ratio than it closes at, so it does not flicker", () => {
+  // About 1.35 times the knuckle's reach: between the two thresholds.
+  const between = hand(0.122);
+  assertEquals(fist(between, false), false, "not closed yet");
+  assertEquals(fist(between, true), true, "not open yet");
+});
+
+Deno.test("a fist holds at the middle of the palm", () => {
+  assertNear(palm(hand(0.07)), { x: 0, y: 0, z: -0.045 });
 });

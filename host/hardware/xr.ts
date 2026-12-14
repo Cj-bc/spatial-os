@@ -1,12 +1,13 @@
 // WebXR backend: immersive-ar (passthrough) or immersive-vr session, local reference space, per-eye views, and target
 // rays from each input source. Controllers and hand pinch both arrive as select events. Each
 // pointer also carries where its hand grabs, so a press within reach of a panel or volume
-// can take hold of it directly.
+// can take hold of it directly. A tracked hand closed in a fist, or a controller's squeeze,
+// is a second pointer of that hand with no ray, which only grabs.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
 import type { Plane, Ray, Vec3 } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
-import { planeFromXR } from "./math.ts";
+import { fist, FIST_JOINTS, type FistJoints, palm, planeFromXR } from "./math.ts";
 import type { Renderer, SensedDepth } from "./renderer.ts";
 
 // Minimal WebXR typing: only what this backend touches.
@@ -163,6 +164,16 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
    * Where a source's hand grabs: midway between the thumb and index fingertips of a tracked
    * hand, which meet in a pinch, or a controller's grip. Undefined while it is not tracked.
    */
+  /** The joints `fist` reads, or undefined if any of them is not tracked. */
+  const fistJoints = (frame: XRFrame, s: XRInputSource): FistJoints | undefined => {
+    const out: Partial<FistJoints> = {};
+    for (const j of FIST_JOINTS) {
+      const p = position(frame.getJointPose?.(s.hand!.get(j), space));
+      if (!p) return undefined;
+      out[j] = p;
+    }
+    return out as FistJoints;
+  };
   const handOf = (frame: XRFrame, s: XRInputSource): Vec3 | undefined => {
     if (s.hand) {
       const [a, b] = ["thumb-tip", "index-finger-tip"].map((j) =>
@@ -194,8 +205,31 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     (e: XRInputSourceEvent) => input.down(idOf(e.inputSource), edgeRay(e), handOf(e.frame, e.inputSource)),
   );
   on("selectend", (e: XRInputSourceEvent) => input.up(idOf(e.inputSource), edgeRay(e), handOf(e.frame, e.inputSource)));
+  // Grabbing with the whole hand: a pointer of its own, apart from the hand's pinch. It is
+  // pressed while the hand is closed or the controller squeezed, and forgotten when let go,
+  // so it does not linger as a hand that could grab.
+  const grabIdOf = (s: XRInputSource) => 1000 + idOf(s);
+  const grabbing = new Set<number>();
+  const letGo = (id: number, hand?: Vec3) => {
+    grabbing.delete(id);
+    input.up(id, undefined, hand);
+    input.remove(id);
+  };
+  on("squeezestart", (e: XRInputSourceEvent) => {
+    if (e.inputSource.hand) return; // Hands grab by closing; see onFrame.
+    const id = grabIdOf(e.inputSource);
+    grabbing.add(id);
+    input.down(id, undefined, handOf(e.frame, e.inputSource));
+  });
+  on("squeezeend", (e: XRInputSourceEvent) => {
+    if (e.inputSource.hand) return;
+    letGo(grabIdOf(e.inputSource), handOf(e.frame, e.inputSource));
+  });
   on("inputsourceschange", (e: Event & { removed: XRInputSource[] }) => {
-    for (const s of e.removed) input.lose(idOf(s), performance.now());
+    for (const s of e.removed) {
+      input.lose(idOf(s), performance.now());
+      input.lose(grabIdOf(s), performance.now());
+    }
   });
   on("visibilitychange", () => session.visibilityState === "visible" || input.removeAll());
 
@@ -215,6 +249,27 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
       // Tracking loss holds a press for a grace period; a later sample resumes it.
       if (pose) input.sample(idOf(source), poseRay(pose), handOf(frame, source));
       else input.lose(idOf(source), t);
+      const grab = grabIdOf(source);
+      if (source.hand) {
+        const joints = fistJoints(frame, source);
+        if (!joints) {
+          if (grabbing.has(grab)) input.lose(grab, t);
+          continue;
+        }
+        const closed = fist(joints, grabbing.has(grab));
+        if (closed && !grabbing.has(grab)) {
+          grabbing.add(grab);
+          input.down(grab, undefined, palm(joints));
+        } else if (!closed && grabbing.has(grab)) {
+          letGo(grab, palm(joints));
+        } else if (closed) {
+          input.sample(grab, undefined, palm(joints));
+        }
+      } else if (grabbing.has(grab)) {
+        const hand = handOf(frame, source);
+        if (hand) input.sample(grab, undefined, hand);
+        else input.lose(grab, t);
+      }
     }
     const viewer = frame.getViewerPose(space);
     const out = host.frame(input.drain(), planesOf(frame));
