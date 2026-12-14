@@ -1,10 +1,10 @@
 // WebXR backend: immersive-ar (passthrough) or immersive-vr session, local reference space, per-eye views, and target
-// rays from each input source. Controllers and hand pinch both arrive as select events.
+// rays from each input source (a hand's ray aims at its index fingertip). Controllers and hand pinch both arrive as select events.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
 import type { Plane, Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
-import { planeFromXR } from "./math.ts";
+import { planeFromXR, rayToward } from "./math.ts";
 import type { Renderer, SensedDepth } from "./renderer.ts";
 
 // Minimal WebXR typing: only what this backend touches.
@@ -22,6 +22,8 @@ interface XRView {
 interface XRInputSource {
   handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
+  /** Present for a tracked hand: its joint spaces by name, such as "index-finger-tip". */
+  hand?: { get(joint: string): unknown };
 }
 /**
  * WebXR depth sensing, GPU form: window-space depth in a texture array layer per view. On
@@ -50,6 +52,7 @@ interface XRFrame {
   session: XRSession;
   detectedPlanes?: Iterable<XRPlane>;
   getPose(space: unknown, base: unknown): XRPose | undefined;
+  getJointPose?(joint: unknown, base: unknown): XRPose | undefined;
   getViewerPose(base: unknown): { views: XRView[] } | undefined;
 }
 interface XRInputSourceEvent extends Event {
@@ -94,6 +97,21 @@ export async function xrSupported() {
 export function poseRay(pose: XRPose): Ray {
   const m = pose.transform.matrix;
   return { origin: { x: m[12], y: m[13], z: m[14] }, direction: { x: -m[8], y: -m[9], z: -m[10] } };
+}
+
+/**
+ * The ray an input source points with. A controller uses its target ray. A hand keeps the
+ * target ray's origin but aims at its index fingertip, so the ray leaves where the finger points.
+ */
+export function sourceRay(frame: XRFrame, source: XRInputSource, space: unknown): Ray | undefined {
+  const pose = frame.getPose(source.targetRaySpace, space);
+  if (!pose) return undefined;
+  const ray = poseRay(pose);
+  const tip = source.hand?.get("index-finger-tip");
+  const tipPose = tip ? frame.getJointPose?.(tip, space) : undefined;
+  if (!tipPose) return ray;
+  const m = tipPose.transform.matrix;
+  return rayToward(ray, { x: m[12], y: m[13], z: m[14] });
 }
 
 /** Starts an immersive session. Must be called from a user gesture. Resolves when it ends. */
@@ -142,10 +160,7 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
   let nextId = 3;
   const idOf = (s: XRInputSource) =>
     s.handedness !== "none" ? HANDS[s.handedness] : ids.get(s) ?? (ids.set(s, nextId++), nextId - 1);
-  const edgeRay = (e: XRInputSourceEvent) => {
-    const pose = e.frame.getPose(e.inputSource.targetRaySpace, space);
-    return pose && poseRay(pose);
-  };
+  const edgeRay = (e: XRInputSourceEvent) => sourceRay(e.frame, e.inputSource, space);
 
   // Session-local plane IDs, one per XRPlane object for as long as the browser tracks it.
   const planeIds = new WeakMap<XRPlane, number>();
@@ -182,9 +197,9 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     session.requestAnimationFrame(onFrame);
     input.expire(t);
     for (const source of session.inputSources) {
-      const pose = frame.getPose(source.targetRaySpace, space);
+      const ray = sourceRay(frame, source, space);
       // Tracking loss holds a press for a grace period; a later sample resumes it.
-      if (pose) input.sample(idOf(source), poseRay(pose));
+      if (ray) input.sample(idOf(source), ray);
       else input.lose(idOf(source), t);
     }
     const viewer = frame.getViewerPose(space);

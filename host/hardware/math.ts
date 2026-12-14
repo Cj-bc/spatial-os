@@ -36,7 +36,6 @@ export function corners(center: Vec3, q: Quat, w: number, h: number, order: read
   });
 }
 
-
 /** The rotation whose matrix has these unit axes as its columns, dividing by the largest diagonal term. */
 export function quatFromAxes(r: Vec3, u: Vec3, n: Vec3): Quat {
   const trace = r.x + u.y + n.z;
@@ -100,6 +99,17 @@ export function pixelRay(x: number, y: number, width: number, height: number): R
   const nx = (2 * x) / width - 1;
   const ny = 1 - (2 * y) / height;
   return { origin: { x: 0, y: 0, z: 0 }, direction: { x: nx * t * (width / height), y: ny * t, z: -1 } };
+}
+
+/**
+ * The ray that keeps `ray`'s origin but points at `target` (a hand's index fingertip). A target
+ * too close to the origin to give a direction leaves the ray as it was.
+ */
+export function rayToward(ray: Ray, target: Vec3): Ray {
+  const dx = target.x - ray.origin.x, dy = target.y - ray.origin.y, dz = target.z - ray.origin.z;
+  const length = Math.hypot(dx, dy, dz);
+  if (length < 1e-4) return ray;
+  return { origin: ray.origin, direction: { x: dx / length, y: dy / length, z: dz / length } };
 }
 
 /**
