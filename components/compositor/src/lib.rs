@@ -865,6 +865,12 @@ enum Grip {
         /// The scale when the corner was grabbed.
         from: f32,
     },
+    /// One of two pointers holding the same volume's plate, which scales and moves it
+    /// together; see `Pinch`. Each hand's point rides `range` along its own ray.
+    Pinching {
+        id: u32,
+        range: f32,
+    },
 }
 
 impl Grip {
@@ -874,9 +880,34 @@ impl Grip {
             Grip::Free => None,
             Grip::Captured { surface_id, .. } => Some(surface_id),
             Grip::Holding { volume_id, .. } => Some(volume_id),
-            Grip::Dragging { id, .. } | Grip::Resizing { id, .. } => Some(id),
+            Grip::Dragging { id, .. } | Grip::Resizing { id, .. } | Grip::Pinching { id, .. } => {
+                Some(id)
+            }
         }
     }
+
+    /// Where a pointer holding a handle with this grip holds it, given its ray now.
+    fn handle_point(self, ray: &Ray) -> Option<Vec3> {
+        match self {
+            Grip::Dragging { grab, range, .. } => drag_point(&grab, range, ray),
+            Grip::Resizing { pivot, normal, .. } => plane_point(pivot, normal, ray),
+            Grip::Pinching { range, .. } => Some(at(ray, range)),
+            _ => None,
+        }
+    }
+}
+
+/// A volume held by its plate with two pointers, as with two hands. The distance between
+/// the two held points scales it, and the point halfway between them carries it: the box
+/// keeps its offset from that point, scaled with it, so each hand stays on the spot of the
+/// plate it took.
+#[derive(Clone, Copy)]
+struct Pinch {
+    /// The scale, and the distance between the two points, when the second hand took hold.
+    from: f32,
+    apart: f32,
+    /// From the point halfway between the hands to the volume's center, at `from`.
+    offset: Vec3,
 }
 
 struct Pointer {
@@ -898,6 +929,8 @@ struct State {
     /// was when they snapped. A stuck panel lies flat against its wall instead of facing
     /// the origin; a resting volume stays upright and turns as before.
     stuck: BTreeMap<u32, Plane>,
+    /// Volumes held with two pointers, by volume ID.
+    pinches: BTreeMap<u32, Pinch>,
     /// The room's surfaces as the backend last reported them.
     planes: Vec<Plane>,
     /// The volumes as the host last reported them, in ID order.
@@ -1034,6 +1067,126 @@ impl State {
             content: dot(content_corner, toward),
             from: self.scale_of(id),
         })
+    }
+
+    /// Starts holding volume `id` with two pointers, if pointer `second`, pressing its plate
+    /// at `point` along `ray`, joins another pointer that drags or resizes it. Returns
+    /// whether it did. Each hand's point then rides along its own ray at the distance it
+    /// holds at now, without a drag's amplification, so the two stay comparable.
+    fn start_pinch(
+        &mut self,
+        vols: &[VolumePlacement],
+        second: u32,
+        ray: &Ray,
+        id: u32,
+        point: Vec3,
+    ) -> bool {
+        let Some(v) = vols.iter().find(|v| v.volume_id == id) else {
+            return false;
+        };
+        let first = self.pointers.iter().find_map(|(&pid, p)| {
+            let held = matches!(p.grip, Grip::Dragging { .. } | Grip::Resizing { .. });
+            if pid == second || !held || p.grip.id() != Some(id) {
+                return None;
+            }
+            let r = p.ray?;
+            let range = len(sub(p.grip.handle_point(&r)?, r.origin));
+            Some((pid, range, at(&r, range)))
+        });
+        let Some((first, first_range, a)) = first else {
+            return false;
+        };
+        let apart = len(sub(point, a));
+        if apart.is_nan() || apart <= 1e-3 {
+            return false;
+        }
+        let middle = scale(add(a, point), 0.5);
+        self.pinches.insert(
+            id,
+            Pinch {
+                from: self.scale_of(id),
+                apart,
+                offset: sub(v.center, middle),
+            },
+        );
+        let pinching = |range: f32| Grip::Pinching { id, range };
+        self.pointers.get_mut(&first).expect("found above").grip = pinching(first_range);
+        self.pointers
+            .get_mut(&second)
+            .expect("pressed this frame")
+            .grip = pinching(len(sub(point, ray.origin)));
+        true
+    }
+
+    /// Scales and carries each volume held with two pointers, from where they point now.
+    /// Once only one of them still holds it, that one drags it on from where it holds it.
+    /// A volume resting on a surface stays on it, sliding along it, while it is over it.
+    fn update_pinches(&mut self, vols: &mut [VolumePlacement]) {
+        let ids: Vec<u32> = self.pinches.keys().copied().collect();
+        for id in ids {
+            let pinch = self.pinches[&id];
+            let hands: Vec<(u32, Ray, Vec3)> = self
+                .pointers
+                .iter()
+                .filter_map(|(&pid, p)| match p.grip {
+                    Grip::Pinching { id: held, range } if held == id => {
+                        let ray = p.ray?;
+                        Some((pid, ray, at(&ray, range)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            let Some(v) = vols.iter_mut().find(|v| v.volume_id == id) else {
+                self.pinches.remove(&id);
+                continue;
+            };
+            let [(_, _, a), (_, _, b)] = hands[..] else {
+                self.pinches.remove(&id);
+                for (pid, ray, point) in hands {
+                    self.pointers.get_mut(&pid).expect("listed above").grip = Grip::Dragging {
+                        id,
+                        offset: sub(point, v.center),
+                        grab: ray,
+                        range: len(sub(point, ray.origin)),
+                        last: ray,
+                        snap: None,
+                    };
+                }
+                continue;
+            };
+            let Some(size) = self.volume_info(id).map(|i| i.size) else {
+                continue;
+            };
+            let wanted = pinch.from * len(sub(a, b)) / pinch.apart;
+            let s = clamp_scale(
+                wanted,
+                size.x.max(size.y).max(size.z),
+                MIN_VOLUME_SIDE,
+                MAX_VOLUME_SIDE,
+            );
+            let middle = scale(add(a, b), 0.5);
+            let mut center = clamp_reach(add(middle, scale(pinch.offset, s / pinch.from)));
+            if let Some(surface) = self.stuck.get(&id) {
+                match rest_on(surface, center, scale(size, s)) {
+                    Some(on) => center = on,
+                    None => {
+                        self.stuck.remove(&id);
+                    }
+                }
+            }
+            if !(s.is_finite()
+                && center.x.is_finite()
+                && center.y.is_finite()
+                && center.z.is_finite())
+            {
+                continue;
+            }
+            v.center = center;
+            v.scale = s;
+            v.orientation = quat_from(level_facing_origin(center));
+            self.placements.insert(id, center);
+            self.scales.insert(id, s);
+        }
     }
 
     /// Sets the scale of panel or volume `id`, within its limits, and applies it to this
@@ -1212,6 +1365,21 @@ impl State {
                         })) => self.start_resize(&quads, &vols, *held, *point, *corner),
                         _ => None,
                     };
+                    // A press on the plate of a volume another pointer already drags or
+                    // resizes takes hold of it with both.
+                    if let Some(AnyTarget::Panel(
+                        Target::Handle {
+                            id: held, point, ..
+                        }
+                        | Target::Corner {
+                            id: held, point, ..
+                        },
+                    )) = &target
+                        && self.start_pinch(&vols, id, ray, *held, *point)
+                    {
+                        self.focus = Some(*held);
+                        continue;
+                    }
                     let pointer = self.pointers.get_mut(&id).expect("inserted above");
                     match target {
                         Some(AnyTarget::Panel(Target::Content(h))) => {
@@ -1450,10 +1618,13 @@ impl State {
                     };
                     deliver_volume(volume_id, id, ev.phase, ray, point);
                 }
+                // The other hand carries on alone; see `update_pinches`.
+                (PointerPhase::Up, Grip::Pinching { .. }) => pointer.grip = Grip::Free,
                 // Hover moves and ups with no matching down are not delivered.
                 _ => {}
             }
         }
+        self.update_pinches(&mut vols);
 
         let cursors = self
             .pointers
@@ -1465,8 +1636,9 @@ impl State {
                 // a volume ends on its collider or at the distance it pressed, and a drag
                 // rides at the distance it grabbed.
                 let end = match p.grip {
-                    Grip::Dragging { grab, range, .. } => drag_point(&grab, range, &ray),
-                    Grip::Resizing { pivot, normal, .. } => plane_point(pivot, normal, &ray),
+                    Grip::Dragging { .. } | Grip::Resizing { .. } | Grip::Pinching { .. } => {
+                        p.grip.handle_point(&ray)
+                    }
                     Grip::Captured { surface_id, .. } => find(&quads, &surfaces, surface_id)
                         .and_then(|(q, s)| intersect(q, s, &ray, false))
                         .map(|h| h.point),
@@ -1522,7 +1694,9 @@ impl State {
             .pointers
             .values()
             .filter_map(|p| match p.grip {
-                Grip::Dragging { id, .. } | Grip::Resizing { id, .. } => Some(id),
+                Grip::Dragging { id, .. }
+                | Grip::Resizing { id, .. }
+                | Grip::Pinching { id, .. } => Some(id),
                 _ => None,
             })
             .collect();
@@ -3827,6 +4001,231 @@ mod volume_tests {
             )],
         );
         assert!((placed(&r, 7).scale * CUBE - MAX_VOLUME_SIDE).abs() < 1e-4);
+    }
+
+    // ---- Holding a volume's plate with two hands. ----
+
+    /// A hand at `hand`, pointing at `p`.
+    fn hand_toward(hand: Vec3, p: Vec3) -> Ray {
+        Ray {
+            origin: hand,
+            direction: sub(p, hand),
+        }
+    }
+
+    /// `ray` with its origin moved by `by`, as when the hand moves without turning.
+    fn moved(ray: &Ray, by: Vec3) -> Ray {
+        Ray {
+            origin: add(ray.origin, by),
+            ..*ray
+        }
+    }
+
+    /// Two hands, one on the middle of the plate's front edge and one on its left front
+    /// corner, after both have pressed. Returns the state, the placement, the two rays and
+    /// the points they hold.
+    fn pinched(mut st: State) -> (State, VolumePlacement, [Ray; 2], [Vec3; 2]) {
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let (center, b, ..) = plate(&v, scale(v3(CUBE, CUBE, CUBE), v.scale));
+        let out = v.scale * CUBE / 2.0 + FRAME_WIDTH / 2.0;
+        let front = scale(b.up, -out);
+        let points = [
+            add(center, front),
+            add(center, add(front, scale(b.right, -out))),
+        ];
+        let rays = [
+            hand_toward(v3(0.2, -0.3, -0.4), points[0]),
+            hand_toward(v3(-0.2, -0.3, -0.4), points[1]),
+        ];
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(rays[0]))]);
+        assert!(matches!(st.pointers[&1].grip, Grip::Dragging { id: 7, .. }));
+        let r = st.frame(panels(), vec![ev(2, PointerPhase::Down, Some(rays[1]))]);
+        assert!(
+            r.volume_deliveries.is_empty(),
+            "the plate is the compositor's"
+        );
+        assert!(
+            near(placed(&r, 7).center, v.center),
+            "taking hold moves nothing"
+        );
+        (st, v, rays, points)
+    }
+
+    /// The two rays with both hands moved apart, or together, so the points they hold end
+    /// up `k` times as far apart about the same middle.
+    fn spread(rays: &[Ray; 2], points: &[Vec3; 2], k: f32) -> [Ray; 2] {
+        let middle = scale(add(points[0], points[1]), 0.5);
+        [0, 1].map(|i| moved(&rays[i], scale(sub(points[i], middle), k - 1.0)))
+    }
+
+    #[test]
+    fn a_second_hand_on_the_plate_holds_the_volume_with_both() {
+        let (st, ..) = pinched(with_cube());
+        for id in [1, 2] {
+            assert!(
+                matches!(st.pointers[&id].grip, Grip::Pinching { id: 7, .. }),
+                "pointer {id}"
+            );
+        }
+    }
+
+    #[test]
+    fn moving_two_hands_apart_scales_the_volume_and_keeps_each_hand_on_its_spot() {
+        let (mut st, v, rays, points) = pinched(with_cube());
+        let to = spread(&rays, &points, 2.0);
+        let r = st.frame(
+            panels(),
+            vec![
+                ev(1, PointerPhase::Move, Some(to[0])),
+                ev(2, PointerPhase::Move, Some(to[1])),
+            ],
+        );
+        let big = placed(&r, 7);
+        assert!((big.scale - 2.0).abs() < 1e-3, "scale {}", big.scale);
+        assert!(r.volume_deliveries.is_empty());
+        // Both hands are still on the plate where they took it: its middle and its corner
+        // have spread with the hands.
+        let middle = scale(add(points[0], points[1]), 0.5);
+        let expected = add(middle, scale(sub(v.center, middle), 2.0));
+        assert!(
+            near(big.center, expected),
+            "{:?} {:?}",
+            dbg3(big.center),
+            dbg3(expected)
+        );
+        // Moving them back together shrinks it again.
+        let r = st.frame(
+            panels(),
+            vec![
+                ev(1, PointerPhase::Move, Some(rays[0])),
+                ev(2, PointerPhase::Move, Some(rays[1])),
+            ],
+        );
+        let back = placed(&r, 7);
+        assert!((back.scale - 1.0).abs() < 1e-3, "scale {}", back.scale);
+        assert!(near(back.center, v.center));
+    }
+
+    #[test]
+    fn moving_two_hands_together_carries_the_volume() {
+        let (mut st, v, rays, _) = pinched(with_cube());
+        let by = v3(0.3, 0.1, 0.0);
+        let r = st.frame(
+            panels(),
+            vec![
+                ev(1, PointerPhase::Move, Some(moved(&rays[0], by))),
+                ev(2, PointerPhase::Move, Some(moved(&rays[1], by))),
+            ],
+        );
+        let now = placed(&r, 7);
+        assert!((now.scale - 1.0).abs() < 1e-4);
+        assert!(near(now.center, add(v.center, by)));
+        // Still level and facing the origin from its new place.
+        assert!(basis_of(&now.orientation).normal.y.abs() < 1e-5);
+    }
+
+    #[test]
+    fn letting_go_with_one_hand_leaves_the_other_dragging_at_the_new_size() {
+        let (mut st, _, rays, points) = pinched(with_cube());
+        let to = spread(&rays, &points, 1.5);
+        st.frame(
+            panels(),
+            vec![
+                ev(1, PointerPhase::Move, Some(to[0])),
+                ev(2, PointerPhase::Move, Some(to[1])),
+            ],
+        );
+        let r = st.frame(panels(), vec![ev(2, PointerPhase::Up, Some(to[1]))]);
+        let at_release = placed(&r, 7);
+        assert!(matches!(st.pointers[&1].grip, Grip::Dragging { id: 7, .. }));
+        assert!(st.pinches.is_empty());
+        // The volume does not jump when the other hand takes over, and then follows it.
+        let r = st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to[0]))]);
+        assert!(near(placed(&r, 7).center, at_release.center));
+        let r = st.frame(
+            panels(),
+            vec![ev(
+                1,
+                PointerPhase::Move,
+                Some(moved(&to[0], v3(0.2, 0.0, 0.0))),
+            )],
+        );
+        let dragged = placed(&r, 7);
+        assert!(dragged.center.x > at_release.center.x + 0.1);
+        assert!((dragged.scale - 1.5).abs() < 1e-3, "keeps its size");
+    }
+
+    #[test]
+    fn a_cancelled_hand_ends_the_pinch_too() {
+        let (mut st, ..) = pinched(with_cube());
+        st.frame(panels(), vec![ev(1, PointerPhase::Cancel, None)]);
+        assert!(st.pinches.is_empty());
+        assert!(matches!(st.pointers[&2].grip, Grip::Dragging { id: 7, .. }));
+    }
+
+    #[test]
+    fn two_hands_scale_a_volume_no_further_than_allowed() {
+        let (mut st, _, rays, points) = pinched(with_cube());
+        let to = spread(&rays, &points, 100.0);
+        let r = st.frame(
+            panels(),
+            vec![
+                ev(1, PointerPhase::Move, Some(to[0])),
+                ev(2, PointerPhase::Move, Some(to[1])),
+            ],
+        );
+        assert!((placed(&r, 7).scale * CUBE - MAX_VOLUME_SIDE).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_volume_resting_on_a_table_stays_on_it_while_two_hands_scale_it() {
+        let (st, _) = resting_state();
+        let (mut st, _, rays, points) = pinched(st);
+        let to = spread(&rays, &points, 1.5);
+        let r = st.frame(
+            panels(),
+            vec![
+                ev(1, PointerPhase::Move, Some(to[0])),
+                ev(2, PointerPhase::Move, Some(to[1])),
+            ],
+        );
+        let v = placed(&r, 7);
+        assert!((v.scale - 1.5).abs() < 1e-3, "scale {}", v.scale);
+        let bottom = underside(v.center, scale(v3(CUBE, CUBE, CUBE), v.scale));
+        assert!(
+            (bottom.y - (TABLE_Y + WALL_GAP)).abs() < 1e-3,
+            "{}",
+            bottom.y
+        );
+        assert!(st.stuck.contains_key(&7));
+    }
+
+    #[test]
+    fn a_second_pointer_on_a_panels_frame_drags_it_on_its_own() {
+        let mut st = with_cube();
+        let r = st.frame(panels(), vec![]);
+        let q = *r.quads.iter().find(|q| q.surface_id == 1).unwrap();
+        let top = add(
+            q.center,
+            scale(
+                basis_of(&q.orientation).up,
+                q.height / 2.0 + FRAME_WIDTH / 2.0,
+            ),
+        );
+        st.frame(
+            panels(),
+            vec![ev(1, PointerPhase::Down, Some(from_origin_to(top)))],
+        );
+        let beside = add(top, scale(basis_of(&q.orientation).right, 0.1));
+        st.frame(
+            panels(),
+            vec![ev(2, PointerPhase::Down, Some(from_origin_to(beside)))],
+        );
+        assert!(
+            st.pinches.is_empty(),
+            "only volumes are held with two hands"
+        );
+        assert!(matches!(st.pointers[&2].grip, Grip::Dragging { id: 1, .. }));
     }
 
     #[test]
