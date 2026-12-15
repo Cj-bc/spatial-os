@@ -6,7 +6,8 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use exports::spatial::system::compositor::{
-    Cursor, Decoration, DecorationKind, Delivery, FrameResult, Guest, VolumeDelivery,
+    Cursor, Decoration, DecorationKind, DecorationStyle, Delivery, FrameResult, Guest,
+    VolumeDelivery,
 };
 use spatial::system::types::{
     FrameContext, Plane, PlaneKind, PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent,
@@ -470,7 +471,9 @@ fn intersect(quad: &Quad, surface: &SurfaceInfo, ray: &Ray, bounded: bool) -> Op
 
 /// Center, width and height of the four strips of a panel's frame: top, bottom, left and
 /// right. They share the panel's orientation and plane. Top and bottom run the full outer
-/// width, corners included; left and right fill the height between them.
+/// width, corners included; left and right fill the height between them. This is the area
+/// a press grabs; what is drawn is only an outline along its outer edge.
+#[cfg(test)]
 fn frame_strips(quad: &Quad) -> [(Vec3, f32, f32); 4] {
     let b = basis_of(&quad.orientation);
     let (w, h, f) = (quad.width, quad.height, FRAME_WIDTH);
@@ -526,27 +529,198 @@ fn corner_of(hit: &PlaneHit, w: f32, h: f32) -> Option<Corner> {
     on_l.then(|| (x.signum(), y.signum()))
 }
 
-/// The two strips of the L at `corner` of a `w` by `h` handle centered at `center` in the
-/// plane of `b`: one along the top or bottom edge, and one down the side that stops where
-/// the first begins, so the two do not overlap.
-fn corner_strips(
-    center: Vec3,
-    b: &Basis,
-    w: f32,
-    h: f32,
-    (sx, sy): Corner,
-) -> [(Vec3, f32, f32); 2] {
-    let (arm, f) = (corner_arm(w, h), FRAME_WIDTH);
-    let at = |dx: f32, dy: f32| add(center, add(scale(b.right, dx), scale(b.up, dy)));
-    [
-        (at(sx * (w - arm) / 2.0, sy * (h - f) / 2.0), arm, f),
-        (
-            at(sx * (w - f) / 2.0, sy * (h / 2.0 - f - (arm - f) / 2.0)),
-            f,
-            arm - f,
+/// The square that marks `corner` of a `w` by `h` handle centered at `center` in the plane
+/// of `b` when it lights up: as wide as the L there reaches, in the handle's corner, and
+/// turned about the normal so that its own top-right corner is the handle's. Drawn with the
+/// `corner` style, its L then lies along the handle's outer edge.
+fn corner_mark(center: Vec3, b: &Basis, w: f32, h: f32, (sx, sy): Corner) -> (Vec3, Basis, f32) {
+    let arm = corner_arm(w, h);
+    let at = add(
+        center,
+        add(
+            scale(b.right, sx * (w - arm) / 2.0),
+            scale(b.up, sy * (h - arm) / 2.0),
         ),
-    ]
+    );
+    // A quarter turn at a time, counterclockwise seen from the front, carries the top-right
+    // corner to the top-left, the bottom-left and then the bottom-right.
+    let (cos, sin) = match (sx > 0.0, sy > 0.0) {
+        (true, true) => (1.0, 0.0),
+        (false, true) => (0.0, 1.0),
+        (false, false) => (-1.0, 0.0),
+        (true, false) => (0.0, -1.0),
+    };
+    let turned = Basis {
+        right: add(scale(b.right, cos), scale(b.up, sin)),
+        up: add(scale(b.right, -sin), scale(b.up, cos)),
+        normal: b.normal,
+    };
+    (at, turned, arm)
 }
+
+// ---- Revealing frames: a frame or plate is drawn only while a pointer is near it. ----
+
+/// A ray that passes within the first distance of a frame or plate shows it fully, and one
+/// further than the second shows nothing; in between it fades. Measured in metres, in the
+/// room, from the ray to the nearest point of the frame.
+const REVEAL_BY_RAY: (f32, f32) = (0.05, 0.15);
+
+/// The same for the hand itself, the start of its ray: a hand or controller reaching
+/// toward a frame shows it before it points at it.
+const REVEAL_BY_HAND: (f32, f32) = (0.10, 0.30);
+
+/// 1 at or below `near`, 0 at or beyond `far`, and a smooth step between.
+fn fade((near, far): (f32, f32), d: f32) -> f32 {
+    let x = ((far - d) / (far - near)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// A flat rectangular band: the `outer` rectangle minus the `inner` one, if any, both
+/// centered at `center` in the plane of `b`. Sizes are full widths and heights.
+struct Band {
+    center: Vec3,
+    b: Basis,
+    outer: (f32, f32),
+    inner: Option<(f32, f32)>,
+}
+
+impl Band {
+    /// The band a panel's frame covers.
+    fn frame(quad: &Quad) -> Band {
+        Band {
+            center: quad.center,
+            b: basis_of(&quad.orientation),
+            outer: outer_size(quad),
+            inner: Some((quad.width, quad.height)),
+        }
+    }
+
+    /// The plate under a volume, with no hole.
+    fn plate(v: &VolumePlacement, size: Vec3) -> Band {
+        let (center, b, w, d) = plate(v, size);
+        Band {
+            center,
+            b,
+            outer: (w, d),
+            inner: None,
+        }
+    }
+
+    /// In-plane coordinates of `p` along the band's right and up axes.
+    fn local(&self, p: Vec3) -> (f32, f32) {
+        let rel = sub(p, self.center);
+        (dot(rel, self.b.right), dot(rel, self.b.up))
+    }
+
+    /// How far a point of the band's plane at `(x, y)` is from the band; 0 on it.
+    fn in_plane(&self, (x, y): (f32, f32)) -> f32 {
+        let (ow, oh) = self.outer;
+        let (dx, dy) = ((x.abs() - ow / 2.0).max(0.0), (y.abs() - oh / 2.0).max(0.0));
+        if dx > 0.0 || dy > 0.0 {
+            return (dx * dx + dy * dy).sqrt();
+        }
+        match self.inner {
+            Some((iw, ih)) => (iw / 2.0 - x.abs()).min(ih / 2.0 - y.abs()).max(0.0),
+            None => 0.0,
+        }
+    }
+
+    /// How far `p`, anywhere in the room, is from the band.
+    fn distance_to_point(&self, p: Vec3) -> f32 {
+        let off = dot(sub(p, self.center), self.b.normal);
+        let d = self.in_plane(self.local(p));
+        (d * d + off * off).sqrt()
+    }
+
+    /// The corners of the outer rectangle, and of the inner one if there is one, each in
+    /// order around it.
+    fn edges(&self) -> Vec<(Vec3, Vec3)> {
+        let rect = |(w, h): (f32, f32)| {
+            let at = |sx: f32, sy: f32| {
+                add(
+                    self.center,
+                    add(
+                        scale(self.b.right, sx * w / 2.0),
+                        scale(self.b.up, sy * h / 2.0),
+                    ),
+                )
+            };
+            let c = [at(-1.0, -1.0), at(1.0, -1.0), at(1.0, 1.0), at(-1.0, 1.0)];
+            (0..4).map(move |i| (c[i], c[(i + 1) % 4]))
+        };
+        rect(self.outer)
+            .chain(self.inner.into_iter().flat_map(rect))
+            .collect()
+    }
+
+    /// How far the segment from `a` to `b` comes to the band. 0 if it passes through it.
+    fn distance_to_segment(&self, a: Vec3, b: Vec3) -> f32 {
+        let n = self.b.normal;
+        let (da, db) = (dot(sub(a, self.center), n), dot(sub(b, self.center), n));
+        // Crossing the plane: through the band, or past it, in which case the nearest
+        // point of the band is on one of its edges.
+        if da * db <= 0.0 && da != db {
+            let cross = add(a, scale(sub(b, a), da / (da - db)));
+            if self.in_plane(self.local(cross)) == 0.0 {
+                return 0.0;
+            }
+        }
+        // Distance to a convex function's minimum over the band is reached on an edge, or,
+        // when the segment stays on one side of the plane, straight across from an end.
+        self.edges()
+            .into_iter()
+            .map(|(p, q)| segment_distance(a, b, p, q))
+            .chain([self.distance_to_point(a), self.distance_to_point(b)])
+            .fold(f32::INFINITY, f32::min)
+    }
+
+    /// How much a pointer whose ray runs from `origin` to `end` shows the band, from 0 to 1.
+    fn revealed_by(&self, origin: Vec3, end: Vec3) -> f32 {
+        let by_ray = fade(REVEAL_BY_RAY, self.distance_to_segment(origin, end));
+        let by_hand = fade(REVEAL_BY_HAND, self.distance_to_point(origin));
+        by_ray.max(by_hand)
+    }
+}
+
+/// The shortest distance between the segments `p1`-`q1` and `p2`-`q2`. After Ericson,
+/// Real-Time Collision Detection, 5.1.9.
+fn segment_distance(p1: Vec3, q1: Vec3, p2: Vec3, q2: Vec3) -> f32 {
+    let (d1, d2, r) = (sub(q1, p1), sub(q2, p2), sub(p1, p2));
+    let (a, e, f) = (dot(d1, d1), dot(d2, d2), dot(d2, r));
+    const EPS: f32 = 1e-12;
+    let (s, t) = if a <= EPS && e <= EPS {
+        (0.0, 0.0)
+    } else if a <= EPS {
+        (0.0, (f / e).clamp(0.0, 1.0))
+    } else {
+        let c = dot(d1, r);
+        if e <= EPS {
+            ((-c / a).clamp(0.0, 1.0), 0.0)
+        } else {
+            let b = dot(d1, d2);
+            let denom = a * e - b * b;
+            let mut s = if denom > EPS {
+                ((b * f - c * e) / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let mut t = (b * s + f) / e;
+            if t < 0.0 {
+                t = 0.0;
+                s = (-c / a).clamp(0.0, 1.0);
+            } else if t > 1.0 {
+                t = 1.0;
+                s = ((b - c) / a).clamp(0.0, 1.0);
+            }
+            (s, t)
+        }
+    };
+    len(sub(add(p1, scale(d1, s)), add(p2, scale(d2, t))))
+}
+
+/// How far along a ray that hits nothing its reach is measured when revealing frames:
+/// further than anything can be placed.
+const REVEAL_REACH: f32 = 4.0 * MAX_DISTANCE;
 
 /// What a ray points at first: a panel's content, the corners of its frame, which resize
 /// it, or the rest of the frame, which is the drag handle.
@@ -1626,7 +1800,7 @@ impl State {
         }
         self.update_pinches(&mut vols);
 
-        let cursors = self
+        let cursors: Vec<Cursor> = self
             .pointers
             .iter()
             .filter_map(|(&pointer_id, p)| {
@@ -1707,6 +1881,56 @@ impl State {
                 DecorationKind::Handle
             }
         };
+        // Each pointer's ray as far as it reaches: to what it points at, or well past
+        // anything when it points at nothing, so it does not reveal what is behind a panel.
+        let reaches: Vec<(Vec3, Vec3)> = cursors
+            .iter()
+            .map(|c| {
+                let end = if c.hit {
+                    c.end
+                } else {
+                    at(&c.ray, REVEAL_REACH)
+                };
+                (c.ray.origin, end)
+            })
+            .collect();
+        // How much of a frame or plate shows: all of it while held, otherwise as much as the
+        // nearest pointer reveals. One that shows nothing is left out.
+        let opacity_of = |id: u32, band: &Band| {
+            if dragged.contains(&id) {
+                return 1.0;
+            }
+            reaches
+                .iter()
+                .map(|&(origin, end)| band.revealed_by(origin, end))
+                .fold(0.0, f32::max)
+        };
+        let decoration = |center: Vec3, basis: Basis, (width, height): (f32, f32)| {
+            move |kind: DecorationKind, style: DecorationStyle, opacity: f32| Decoration {
+                center,
+                orientation: quat_from(basis),
+                width,
+                height,
+                kind,
+                style,
+                opacity,
+            }
+        };
+        let frames: Vec<Decoration> = quads
+            .iter()
+            .filter_map(|q| {
+                let opacity = opacity_of(q.surface_id, &Band::frame(q));
+                (opacity > 0.0).then(|| Decoration {
+                    center: q.center,
+                    orientation: q.orientation,
+                    width: outer_size(q).0,
+                    height: outer_size(q).1,
+                    kind: kind_of(q.surface_id),
+                    style: DecorationStyle::Outline,
+                    opacity,
+                })
+            })
+            .collect();
         let guides: Vec<Decoration> = self
             .pointers
             .values()
@@ -1721,20 +1945,11 @@ impl State {
             .filter_map(|(id, wall)| {
                 let q = quads.iter().find(|q| q.surface_id == id)?;
                 let (center, basis) = spot_on(&wall, q.center)?;
-                Some(Quad {
-                    center,
-                    orientation: quat_from(basis),
-                    ..*q
-                })
-            })
-            .flat_map(|q| {
-                frame_strips(&q).map(|(center, width, height)| Decoration {
-                    center,
-                    orientation: q.orientation,
-                    width,
-                    height,
-                    kind: DecorationKind::SnapGuide,
-                })
+                Some(decoration(center, basis, outer_size(q))(
+                    DecorationKind::SnapGuide,
+                    DecorationStyle::Outline,
+                    1.0,
+                ))
             })
             .collect();
         // A volume's guide is its plate where it would rest.
@@ -1759,66 +1974,52 @@ impl State {
                     ..*v
                 };
                 let (center, basis, width, height) = plate(&resting, size);
-                Some(Decoration {
-                    center,
-                    orientation: quat_from(basis),
-                    width,
-                    height,
-                    kind: DecorationKind::SnapGuide,
-                })
+                Some(decoration(center, basis, (width, height))(
+                    DecorationKind::SnapGuide,
+                    DecorationStyle::Mottled,
+                    1.0,
+                ))
             })
             .collect();
         let plates: Vec<Decoration> = vols
             .iter()
             .filter_map(|v| {
-                let (center, basis, width, height) = plate(v, self.volume_size(v.volume_id)?);
-                Some(Decoration {
-                    center,
-                    orientation: quat_from(basis),
-                    width,
-                    height,
-                    kind: kind_of(v.volume_id),
+                let size = self.volume_size(v.volume_id)?;
+                let opacity = opacity_of(v.volume_id, &Band::plate(v, size));
+                let (center, basis, width, height) = plate(v, size);
+                (opacity > 0.0).then(|| {
+                    decoration(center, basis, (width, height))(
+                        kind_of(v.volume_id),
+                        DecorationStyle::Mottled,
+                        opacity,
+                    )
                 })
             })
             .collect();
-        let corners: Vec<Decoration> =
-            hot.iter()
-                .filter_map(|&(id, corner)| {
-                    let (center, basis, w, h) = match quads.iter().find(|q| q.surface_id == id) {
-                        Some(q) => {
-                            let (w, h) = outer_size(q);
-                            (q.center, basis_of(&q.orientation), w, h)
-                        }
-                        None => {
-                            let v = vols.iter().find(|v| v.volume_id == id)?;
-                            plate(v, self.volume_size(id)?)
-                        }
-                    };
-                    let lifted = add(center, scale(basis.normal, CORNER_LIFT));
-                    Some(corner_strips(lifted, &basis, w, h, corner).map(
-                        |(center, width, height)| Decoration {
-                            center,
-                            orientation: quat_from(basis),
-                            width,
-                            height,
-                            kind: DecorationKind::HandleActive,
-                        },
-                    ))
-                })
-                .flatten()
-                .collect();
-        let decorations = quads
+        let corners: Vec<Decoration> = hot
             .iter()
-            .flat_map(|q| {
-                let kind = kind_of(q.surface_id);
-                frame_strips(q).map(|(center, width, height)| Decoration {
-                    center,
-                    orientation: q.orientation,
-                    width,
-                    height,
-                    kind,
-                })
+            .filter_map(|&(id, corner)| {
+                let (center, basis, w, h) = match quads.iter().find(|q| q.surface_id == id) {
+                    Some(q) => {
+                        let (w, h) = outer_size(q);
+                        (q.center, basis_of(&q.orientation), w, h)
+                    }
+                    None => {
+                        let v = vols.iter().find(|v| v.volume_id == id)?;
+                        plate(v, self.volume_size(id)?)
+                    }
+                };
+                let lifted = add(center, scale(basis.normal, CORNER_LIFT));
+                let (at, turned, arm) = corner_mark(lifted, &basis, w, h, corner);
+                Some(decoration(at, turned, (arm, arm))(
+                    DecorationKind::HandleActive,
+                    DecorationStyle::Corner,
+                    1.0,
+                ))
             })
+            .collect();
+        let decorations = frames
+            .into_iter()
             .chain(plates)
             .chain(guides)
             .chain(volume_guides)
@@ -2092,14 +2293,21 @@ mod tests {
 
     #[test]
     fn each_frame_is_drawn_with_its_panels_orientation() {
-        let (_, _, mut st) = turned_panel();
-        let r = st.frame(surfaces(), vec![]);
-        for (strips, q) in r.decorations.chunks(4).zip(&r.quads) {
-            for d in strips {
-                let (a, b) = (basis_of(&d.orientation), basis_of(&q.orientation));
-                assert!(near(a.right, b.right) && near(a.up, b.up) && near(a.normal, b.normal));
-            }
-        }
+        let (q, _, mut st) = turned_panel();
+        let (c, _, _) = handle_rect(&q);
+        let hover = ev(
+            1,
+            PointerPhase::Move,
+            Some(Ray {
+                origin: v3(0.0, 0.0, 0.0),
+                direction: c,
+            }),
+        );
+        let r = st.frame(vec![surfaces()[0]], vec![hover]);
+        assert_eq!(r.decorations.len(), 1);
+        let d = &r.decorations[0];
+        let (a, b) = (basis_of(&d.orientation), basis_of(&q.orientation));
+        assert!(near(a.right, b.right) && near(a.up, b.up) && near(a.normal, b.normal));
     }
 
     #[test]
@@ -2274,34 +2482,176 @@ mod tests {
     }
 
     #[test]
-    fn the_frame_is_four_strips_that_surround_the_panel_without_covering_it() {
-        let r = State::default().frame(surfaces(), vec![]);
-        assert_eq!(r.decorations.len(), 4 * r.quads.len());
-        for (q, strips) in r.quads.iter().zip(r.decorations.chunks(4)) {
-            let b = basis_of(&q.orientation);
-            let mut area = 0.0;
-            for d in strips {
-                let rel = sub(d.center, q.center);
-                let (x, y) = (dot(rel, b.right), dot(rel, b.up));
-                assert!(dot(rel, b.normal).abs() < 1e-5, "in the panel's plane");
-                let (hw, hh) = (d.width / 2.0, d.height / 2.0);
-                // Inside the outer edge of the frame...
-                assert!(x.abs() + hw <= q.width / 2.0 + FRAME_WIDTH + 1e-5);
-                assert!(y.abs() + hh <= q.height / 2.0 + FRAME_WIDTH + 1e-5);
-                // ...and clear of the content on at least one axis.
-                assert!(
-                    x.abs() - hw >= q.width / 2.0 - 1e-5 || y.abs() - hh >= q.height / 2.0 - 1e-5,
-                    "a strip does not cover the content"
-                );
-                area += d.width * d.height;
-            }
-            let ring =
-                (q.width + 2.0 * FRAME_WIDTH) * (q.height + 2.0 * FRAME_WIDTH) - q.width * q.height;
+    fn the_frame_strips_surround_the_panel_without_covering_it() {
+        let q = layout(&surfaces())[0].clone();
+        let b = basis_of(&q.orientation);
+        let mut area = 0.0;
+        for (c, w, h) in frame_strips(&q) {
+            let rel = sub(c, q.center);
+            let (x, y) = (dot(rel, b.right), dot(rel, b.up));
+            assert!(dot(rel, b.normal).abs() < 1e-5, "in the panel's plane");
+            let (hw, hh) = (w / 2.0, h / 2.0);
+            // Inside the outer edge of the frame...
+            assert!(x.abs() + hw <= q.width / 2.0 + FRAME_WIDTH + 1e-5);
+            assert!(y.abs() + hh <= q.height / 2.0 + FRAME_WIDTH + 1e-5);
+            // ...and clear of the content on at least one axis.
             assert!(
-                (area - ring).abs() < 1e-5,
-                "the strips fill the ring without overlap"
+                x.abs() - hw >= q.width / 2.0 - 1e-5 || y.abs() - hh >= q.height / 2.0 - 1e-5,
+                "a strip does not cover the content"
             );
+            area += w * h;
         }
+        let ring =
+            (q.width + 2.0 * FRAME_WIDTH) * (q.height + 2.0 * FRAME_WIDTH) - q.width * q.height;
+        assert!(
+            (area - ring).abs() < 1e-5,
+            "the strips fill the ring without overlap"
+        );
+    }
+
+    /// The frame drawn for panel `id`, if it shows.
+    fn frame_of(r: &FrameResult, id: u32) -> Option<&Decoration> {
+        let q = quad_of(r, id);
+        r.decorations
+            .iter()
+            .find(|d| d.style == DecorationStyle::Outline && near(d.center, q.center))
+    }
+
+    /// A pointer hovering with `ray`, and what it reveals of panel 1.
+    fn hover_frame(ray: Ray) -> Option<f32> {
+        let mut st = State::default();
+        st.frame(surfaces(), vec![]);
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(ray))]);
+        frame_of(&r, 1).map(|d| d.opacity)
+    }
+
+    #[test]
+    fn no_frame_is_drawn_while_no_pointer_is_near() {
+        let r = State::default().frame(surfaces(), vec![]);
+        assert!(!r.quads.is_empty());
+        assert!(r.decorations.is_empty());
+    }
+
+    #[test]
+    fn a_ray_on_or_beside_a_frame_shows_it_as_one_outline_round_its_outer_edge() {
+        let mut st = State::default();
+        let q = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (ow, oh) = outer_size(&q);
+        // On the top of the frame, and 2 cm above it, clear of the panels beside it.
+        for dy in [q.height / 2.0 + FRAME_WIDTH / 2.0, oh / 2.0 + 0.02] {
+            let r = st.frame(
+                surfaces(),
+                vec![ev(1, PointerPhase::Move, Some(aim_at(&q, 0.0, dy)))],
+            );
+            let shown: Vec<_> = r
+                .decorations
+                .iter()
+                .filter(|d| d.style == DecorationStyle::Outline)
+                .collect();
+            assert_eq!(shown.len(), 1, "only the frame near the ray, at {dy}");
+            let d = shown[0];
+            assert!(near(d.center, q.center));
+            assert!((d.width - ow).abs() < 1e-5 && (d.height - oh).abs() < 1e-5);
+            assert_eq!(d.kind, DecorationKind::Handle);
+            assert!((d.opacity - 1.0).abs() < 1e-6, "fully shown at {dy}");
+            let (a, b) = (basis_of(&d.orientation), basis_of(&q.orientation));
+            assert!(near(a.right, b.right) && near(a.up, b.up) && near(a.normal, b.normal));
+        }
+    }
+
+    #[test]
+    fn a_frame_fades_in_as_a_ray_comes_near_it() {
+        let q = layout(&surfaces())[0].clone();
+        let edge = outer_size(&q).1 / 2.0;
+        // Above the panel, further and further in. The panel is 2 m away, so a point
+        // `d` above its edge is about `d` from the ray.
+        let at = |d: f32| hover_frame(aim_at(&q, 0.0, edge + d));
+        assert_eq!(at(0.3), None, "far off, nothing");
+        let (a, b) = (at(0.12).unwrap(), at(0.09).unwrap());
+        assert!(0.0 < a && a < b && b < 1.0, "{a} then {b}");
+        assert_eq!(at(0.02), Some(1.0));
+    }
+
+    #[test]
+    fn a_ray_on_the_middle_of_a_panel_does_not_show_its_frame() {
+        let q = layout(&surfaces())[0].clone();
+        assert_eq!(hover_frame(aim_at(&q, 0.0, 0.0)), None);
+        // Inside the content, near its edge, it does.
+        let inside = q.width / 2.0 - 0.02;
+        assert_eq!(hover_frame(aim_at(&q, inside, 0.0)), Some(1.0));
+    }
+
+    #[test]
+    fn a_hand_near_a_frame_shows_it_wherever_it_points() {
+        let q = layout(&surfaces())[0].clone();
+        let b = basis_of(&q.orientation);
+        let edge = add(q.center, scale(b.right, outer_size(&q).0 / 2.0));
+        // 5 cm in front of the frame's edge, pointing back at the viewer.
+        let hand = Ray {
+            origin: add(edge, scale(b.normal, 0.05)),
+            direction: b.normal,
+        };
+        assert_eq!(hover_frame(hand), Some(1.0));
+        // A metre in front of it, it does not.
+        let far = Ray {
+            origin: add(edge, b.normal),
+            ..hand
+        };
+        assert_eq!(hover_frame(far), None);
+    }
+
+    #[test]
+    fn a_ray_does_not_show_a_frame_behind_what_it_points_at() {
+        let mut st = State::default();
+        st.frame(surfaces(), vec![]);
+        // Panel 2 straight behind the edge of panel 1, further out.
+        let q1 = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let b = basis_of(&q1.orientation);
+        let behind = add(q1.center, scale(b.normal, -1.0));
+        st.placements.insert(2, behind);
+        let r = st.frame(surfaces(), vec![]);
+        let q2 = quad_of(&r, 2);
+        // Aim from in front of panel 1 at its content, toward panel 2's frame.
+        let target = add(
+            q2.center,
+            scale(basis_of(&q2.orientation).right, outer_size(&q2).0 / 2.0),
+        );
+        let origin = add(q1.center, scale(b.normal, 0.5));
+        let ray = Ray {
+            origin,
+            direction: sub(target, origin),
+        };
+        let r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(ray))]);
+        assert!(
+            r.cursors[0].hit && near(quad_of(&r, 1).center, q1.center),
+            "the ray stops on panel 1"
+        );
+        assert!(frame_of(&r, 2).is_none(), "panel 2's frame stays hidden");
+    }
+
+    #[test]
+    fn a_dragged_frame_shows_fully_wherever_the_pointer_is() {
+        let d = a_drag();
+        let f = frame_of(&d.after, 1).expect("shown");
+        assert_eq!(f.kind, DecorationKind::HandleActive);
+        assert_eq!(f.opacity, 1.0);
+    }
+
+    #[test]
+    fn segment_distance_handles_crossing_parallel_and_end_cases() {
+        let x = |a: f32| v3(a, 0.0, 0.0);
+        // Crossing at right angles, one above the other.
+        let d = segment_distance(x(-1.0), x(1.0), v3(0.0, 0.5, -1.0), v3(0.0, 0.5, 1.0));
+        assert!((d - 0.5).abs() < 1e-6);
+        // Parallel, overlapping.
+        let d = segment_distance(x(0.0), x(2.0), v3(1.0, 0.3, 0.0), v3(3.0, 0.3, 0.0));
+        assert!((d - 0.3).abs() < 1e-6);
+        // Collinear, apart: end to end.
+        let d = segment_distance(x(0.0), x(1.0), x(3.0), x(4.0));
+        assert!((d - 2.0).abs() < 1e-6);
+        // A point against a segment.
+        let d = segment_distance(v3(0.5, 1.0, 0.0), v3(0.5, 1.0, 0.0), x(0.0), x(1.0));
+        assert!((d - 1.0).abs() < 1e-6);
     }
 
     #[test]
@@ -2577,18 +2927,38 @@ mod tests {
             surfaces(),
             vec![ev(1, PointerPhase::Move, Some(aim_at(&q, x, y)))],
         );
-        assert_eq!(lit(&r), 2, "the two strips of the corner's L");
-        // They sit just in front of the frame, inside its corner.
+        assert_eq!(lit(&r), 1, "the corner's mark");
+        // It sits just in front of the frame, in its corner, as wide as the L there reaches
+        // and turned so that its own top-right corner is the frame's.
         let b = basis_of(&q.orientation);
-        for d in r
+        let (w, h) = outer_size(&q);
+        let arm = corner_arm(w, h);
+        let mark = r
             .decorations
             .iter()
-            .filter(|d| d.kind == DecorationKind::HandleActive)
-        {
-            let rel = sub(d.center, q.center);
-            assert!((dot(rel, b.normal) - CORNER_LIFT).abs() < 1e-4);
-            assert!(dot(rel, b.right) > 0.0 && dot(rel, b.up) > 0.0);
-        }
+            .find(|d| d.kind == DecorationKind::HandleActive)
+            .unwrap();
+        assert_eq!(mark.style, DecorationStyle::Corner);
+        let rel = sub(mark.center, q.center);
+        assert!((dot(rel, b.normal) - CORNER_LIFT).abs() < 1e-4);
+        assert!((dot(rel, b.right) - (w - arm) / 2.0).abs() < 1e-4);
+        assert!((dot(rel, b.up) - (h - arm) / 2.0).abs() < 1e-4);
+        assert!((mark.width - arm).abs() < 1e-6 && (mark.height - arm).abs() < 1e-6);
+        let m = basis_of(&mark.orientation);
+        assert!(near(m.right, b.right) && near(m.up, b.up));
+        // The opposite corner's mark is turned half way round.
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Move, Some(aim_at(&q, -x, -y)))],
+        );
+        let mark = r
+            .decorations
+            .iter()
+            .find(|d| d.kind == DecorationKind::HandleActive)
+            .unwrap();
+        let m = basis_of(&mark.orientation);
+        assert!(near(m.right, scale(b.right, -1.0)) && near(m.up, scale(b.up, -1.0)));
+        assert!(near(m.normal, b.normal), "still facing the same way");
         // Resting on the middle of the top strip lights nothing.
         let r = st.frame(
             surfaces(),
@@ -2608,7 +2978,7 @@ mod tests {
                 Some(aim_at(&q, 3.0 * x, 3.0 * y)),
             )],
         );
-        assert_eq!(lit(&r), 4 + 2);
+        assert_eq!(lit(&r), 1 + 1, "the frame's outline and the corner's mark");
     }
 
     #[test]
@@ -2905,11 +3275,16 @@ mod tests {
         let b = basis_of(&q.orientation);
         assert!(near(b.normal, normalize(scale(q.center, -1.0)).unwrap()));
         assert!(b.right.y.abs() < 1e-4 && b.up.y > 0.0, "upright");
-        // Its frame follows, still drawn with the panel's orientation. The dragged panel
-        // is drawn last, and its frame's top strip comes first of its four.
-        let (hc, _, _) = handle_rect(&q);
-        let handle = &d.after.decorations[d.after.decorations.len() - 4];
-        assert!(near(handle.center, hc));
+        // Its frame follows, still drawn with the panel's orientation.
+        let frame = d
+            .after
+            .decorations
+            .iter()
+            .find(|f| f.kind == DecorationKind::HandleActive)
+            .unwrap();
+        assert!(near(frame.center, q.center));
+        let f = basis_of(&frame.orientation);
+        assert!(near(f.right, b.right) && near(f.up, b.up));
     }
 
     #[test]
@@ -3367,15 +3742,15 @@ mod tests {
             orientation: NO_ROTATION,
             ..q
         };
-        let want = frame_strips(&on_wall);
+        let (w, h) = outer_size(&on_wall);
         let got = guides(&r);
-        assert_eq!(got.len(), 4);
-        for (d, (c, w, h)) in got.iter().zip(want) {
-            assert!(near(d.center, c), "{:?} vs {:?}", dbg3(d.center), dbg3(c));
-            assert!((d.width - w).abs() < 1e-5 && (d.height - h).abs() < 1e-5);
-            let b = basis_of(&d.orientation);
-            assert!(near(b.normal, v3(0.0, 0.0, 1.0)) && near(b.up, v3(0.0, 1.0, 0.0)));
-        }
+        assert_eq!(got.len(), 1);
+        let d = got[0];
+        assert_eq!(d.style, DecorationStyle::Outline);
+        assert!(near(d.center, on_wall.center), "{:?}", dbg3(d.center));
+        assert!((d.width - w).abs() < 1e-5 && (d.height - h).abs() < 1e-5);
+        let b = basis_of(&d.orientation);
+        assert!(near(b.normal, v3(0.0, 0.0, 1.0)) && near(b.up, v3(0.0, 1.0, 0.0)));
     }
 
     #[test]
@@ -3520,7 +3895,7 @@ mod tests {
             ),
             "faces the origin while free"
         );
-        assert_eq!(guides(&r).len(), 4, "the guide shows again");
+        assert_eq!(guides(&r).len(), 1, "the guide shows again");
         st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
         let q = quad_of(&st.frame(surfaces(), vec![]), 1);
         assert!(
@@ -4456,9 +4831,39 @@ mod volume_tests {
     }
 
     #[test]
-    fn panels_and_volumes_each_get_a_handle() {
-        let r = with_cube().frame(panels(), vec![]);
-        // Four frame strips for the panel and one plate for the volume.
-        assert_eq!(r.decorations.len(), 5);
+    fn a_plate_shows_only_while_a_pointer_is_near_it_and_is_mottled() {
+        let mut st = with_cube();
+        let r = st.frame(panels(), vec![]);
+        assert!(r.decorations.is_empty(), "nothing near, nothing drawn");
+        let v = placed(&r, 7);
+        let size = v3(CUBE, CUBE, CUBE);
+        let (center, basis, w, d) = plate(&v, size);
+        // Pointing at the plate's front edge, where the cube does not hide it.
+        let front = sub(center, scale(basis.up, d / 2.0 - 0.01));
+        let r = st.frame(
+            panels(),
+            vec![ev(1, PointerPhase::Move, Some(from_origin_to(front)))],
+        );
+        let plates: Vec<_> = r
+            .decorations
+            .iter()
+            .filter(|d| d.style == DecorationStyle::Mottled)
+            .collect();
+        assert_eq!(plates.len(), 1);
+        let p = plates[0];
+        assert!(near(p.center, center));
+        assert!((p.width - w).abs() < 1e-5 && (p.height - d).abs() < 1e-5);
+        assert!(near(basis_of(&p.orientation).normal, basis.normal));
+        assert_eq!(p.opacity, 1.0);
+        // Pointing well above the cube, it fades away again.
+        let r = st.frame(
+            panels(),
+            vec![ev(
+                1,
+                PointerPhase::Move,
+                Some(from_origin_to(add(v.center, v3(0.0, 1.0, 0.0)))),
+            )],
+        );
+        assert!(r.decorations.is_empty());
     }
 }

@@ -195,6 +195,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     if (!(d.width > 0 && d.height > 0 && d.width <= max && d.height <= max)) {
       throw new FrameError("decoration size out of range");
     }
+    if (!(d.opacity >= 0 && d.opacity <= 1)) throw new FrameError("decoration opacity out of range");
   }
 
   for (const c of result.cursors) {
@@ -338,7 +339,11 @@ export class Host {
   launch(name: string, module: AppModule, world?: "app"): Promise<OwnerId>;
   launch(name: string, module: TimedAppModule, world: "timed-app"): Promise<OwnerId>;
   launch(name: string, module: VolumeAppModule, world: "volume-app"): Promise<OwnerId>;
-  async launch(name: string, module: AppModule | TimedAppModule | VolumeAppModule, world: AppWorld = "app"): Promise<OwnerId> {
+  async launch(
+    name: string,
+    module: AppModule | TimedAppModule | VolumeAppModule,
+    world: AppWorld = "app",
+  ): Promise<OwnerId> {
     const owner = this.registry.newOwner();
     const loader = (p: string) => this.#loadCore(name, p);
     const surfaces = bindSurfaces(this.registry, owner);
