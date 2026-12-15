@@ -12,21 +12,23 @@ import {
   type Volume,
   VOLUME_LIMITS,
 } from "../surfaces/registry.ts";
-import type {
-  Cursor,
-  Decoration,
-  FrameContext,
-  FrameResult,
-  Plane,
-  PointerEvent,
-  Quad,
-  Quat,
-  Screen,
-  SpatialEvent,
-  SurfaceInfo,
-  VolumeInfo,
-  VolumePlacement,
-  VolumePointerEvent,
+import {
+  type Cursor,
+  type Decoration,
+  type FrameContext,
+  type FrameResult,
+  type Plane,
+  type PointerEvent,
+  type Quad,
+  type Quat,
+  type Screen,
+  type SpatialEvent,
+  type SurfaceInfo,
+  VOLUME_SUPPORTS,
+  type VolumeInfo,
+  type VolumePlacement,
+  type VolumePointerEvent,
+  type VolumeSupport,
 } from "./types.ts";
 
 const MAX_POINTERS = 32;
@@ -54,10 +56,15 @@ export interface ComponentModule<Imports, Exports> {
   ): Promise<Exports & { _util: { stop(): void } }>;
 }
 
+/** The `volume-application` export of apps that show volumes. */
+export interface VolumeApplication {
+  onVolumePointer(event: VolumePointerEvent): void;
+  onVolumeSupport(support: VolumeSupport): void;
+}
 export interface AppExports {
   application: { init(): void; onPointer(event: PointerEvent): void };
-  /** Only apps of the `volume-app` world have it. */
-  volumeApplication?: { onVolumePointer(event: VolumePointerEvent): void };
+  /** Only apps of the `volume-app` and `timed-volume-app` worlds have it. */
+  volumeApplication?: VolumeApplication;
 }
 export interface CompositorExports {
   compositor: {
@@ -75,8 +82,9 @@ export interface TimedAppExports extends AppExports {
   ticker: { tick(): void };
 }
 export interface VolumeAppExports extends AppExports {
-  volumeApplication: { onVolumePointer(event: VolumePointerEvent): void };
+  volumeApplication: VolumeApplication;
 }
+export type TimedVolumeAppExports = TimedAppExports & VolumeAppExports;
 type CompositorInstance = { name: string; exports: CompositorExports & { _util: { stop(): void } } };
 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
@@ -87,17 +95,21 @@ export type AppModule = ComponentModule<SurfacesImport, AppExports>;
 export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
 /** A `volume-app` component: an app that also shows 3D volumes. */
 export type VolumeAppModule = ComponentModule<VolumeAppImports, VolumeAppExports>;
+/** A `timed-volume-app` component: a volume app that also gets the wall clock and ticks. */
+export type TimedVolumeAppModule = ComponentModule<TimedAppImports & VolumeAppImports, TimedVolumeAppExports>;
 // The compositor world imports nothing, so it gets an empty import object.
 export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
 
 /** The worlds an app can be built for. Each has its own import allowlist in scripts/build.ts. */
-export type AppWorld = "app" | "timed-app" | "volume-app";
+export type AppWorld = "app" | "timed-app" | "volume-app" | "timed-volume-app";
+const TIMED: readonly AppWorld[] = ["timed-app", "timed-volume-app"];
+const WITH_VOLUMES: readonly AppWorld[] = ["volume-app", "timed-volume-app"];
 
 export interface App {
   readonly name: string;
   readonly owner: OwnerId;
   readonly exports: AppExports & { _util: { stop(): void } };
-  /** Present only for `timed-app` components. */
+  /** Present only for `timed-app` and `timed-volume-app` components. */
   readonly ticker?: TimedAppExports["ticker"];
 }
 
@@ -167,6 +179,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     placed.add(placement.volumeId);
     if (!finiteVec(placement.center)) throw new FrameError("non-finite volume placement");
     if (!unitQuat(placement.orientation)) throw new FrameError("volume orientation is not a unit quaternion");
+    if (!VOLUME_SUPPORTS.includes(placement.support)) throw new FrameError("unknown volume support");
     const { x, y, z } = volume.size;
     const longest = Math.max(x, y, z) * placement.scale;
     if (!(placement.scale > 0 && longest <= VOLUME_LIMITS.maxPlacedSize)) {
@@ -283,6 +296,8 @@ export class Host {
   #clock: HostClock;
   /** The wall-clock second of the last tick. Timed apps are ticked when it changes. */
   #lastSecond: number;
+  /** What each volume's app was last told holds it up. A volume missing here is floating. */
+  readonly #supports = new Map<Volume["id"], VolumeSupport>();
 
   private constructor(compositor: CompositorInstance, loadCore: CoreLoader, events: HostEvents, clock: HostClock) {
     this.#compositor = compositor;
@@ -331,43 +346,44 @@ export class Host {
 
   /**
    * Instantiates an app now; it is initialized at the start of the next frame.
-   * Only a `timed-app` launch grants `spatial:system/clock`. A component that imports it
-   * but is launched as a plain `app` fails to instantiate. Likewise only a `volume-app`
-   * launch grants `spatial:system/volumes`.
+   * Only a `timed-app` or `timed-volume-app` launch grants `spatial:system/clock`. A
+   * component that imports it but is launched as a plain `app` fails to instantiate.
+   * Likewise only a `volume-app` or `timed-volume-app` launch grants
+   * `spatial:system/volumes`.
    */
   launch(name: string, module: AppModule, world?: "app"): Promise<OwnerId>;
   launch(name: string, module: TimedAppModule, world: "timed-app"): Promise<OwnerId>;
   launch(name: string, module: VolumeAppModule, world: "volume-app"): Promise<OwnerId>;
-  async launch(name: string, module: AppModule | TimedAppModule | VolumeAppModule, world: AppWorld = "app"): Promise<OwnerId> {
+  launch(name: string, module: TimedVolumeAppModule, world: "timed-volume-app"): Promise<OwnerId>;
+  async launch(
+    name: string,
+    module: AppModule | TimedAppModule | VolumeAppModule | TimedVolumeAppModule,
+    world: AppWorld = "app",
+  ): Promise<OwnerId> {
     const owner = this.registry.newOwner();
     const loader = (p: string) => this.#loadCore(name, p);
-    const surfaces = bindSurfaces(this.registry, owner);
-    let exports: App["exports"];
-    let ticker: App["ticker"];
-    if (world === "timed-app") {
-      const timed = await (module as TimedAppModule).instantiate(loader, {
-        "spatial:system/surfaces": surfaces,
-        "spatial:system/clock": bindClock(this.#clock),
-      });
-      if (typeof timed.ticker?.tick !== "function") {
-        timed._util.stop();
-        throw new TypeError(`${name} does not export spatial:system/ticker`);
-      }
-      exports = timed;
-      ticker = timed.ticker;
-    } else if (world === "volume-app") {
-      const volume = await (module as VolumeAppModule).instantiate(loader, {
-        "spatial:system/surfaces": surfaces,
-        "spatial:system/volumes": bindVolumes(this.registry, owner),
-      });
-      if (typeof volume.volumeApplication?.onVolumePointer !== "function") {
-        volume._util.stop();
-        throw new TypeError(`${name} does not export spatial:system/volume-application`);
-      }
-      exports = volume;
-    } else {
-      exports = await (module as AppModule).instantiate(loader, { "spatial:system/surfaces": surfaces });
+    const timed = TIMED.includes(world);
+    const withVolumes = WITH_VOLUMES.includes(world);
+    // Each capability goes in only if the world grants it, so a component that imports
+    // one its launch did not grant fails to instantiate.
+    const imports = {
+      "spatial:system/surfaces": bindSurfaces(this.registry, owner),
+      ...(timed ? { "spatial:system/clock": bindClock(this.#clock) } : {}),
+      ...(withVolumes ? { "spatial:system/volumes": bindVolumes(this.registry, owner) } : {}),
+    };
+    const exports = await (module as ComponentModule<typeof imports, AppExports & Partial<TimedAppExports>>)
+      .instantiate(loader, imports);
+    const missing = timed && typeof exports.ticker?.tick !== "function"
+      ? "spatial:system/ticker"
+      : withVolumes && (typeof exports.volumeApplication?.onVolumePointer !== "function" ||
+          typeof exports.volumeApplication?.onVolumeSupport !== "function")
+      ? "spatial:system/volume-application"
+      : undefined;
+    if (missing) {
+      exports._util.stop();
+      throw new TypeError(`${name} does not export ${missing}`);
     }
+    const ticker = timed ? exports.ticker : undefined;
     this.#lifecycle.push(() => {
       const app: App = { name, owner, exports, ticker };
       this.#apps.set(owner, app);
@@ -441,8 +457,26 @@ export class Host {
       const handler = app?.exports.volumeApplication;
       if (app && handler) this.#guard(app, () => handler.onVolumePointer(event));
     }
+    this.#tellSupports(checked.frame.volumes);
     for (const owner of checked.dismissed) this.terminate(owner);
     return checked.frame;
+  }
+
+  /**
+   * Tells each volume's app when what holds its volume up has changed since it was last
+   * told. A volume starts floating, so one that is never set down is never told.
+   */
+  #tellSupports(placed: Frame["volumes"]) {
+    for (const id of this.#supports.keys()) {
+      if (!this.registry.hasVolume(id)) this.#supports.delete(id);
+    }
+    for (const { volume, placement } of placed) {
+      if ((this.#supports.get(volume.id) ?? "floating") === placement.support) continue;
+      this.#supports.set(volume.id, placement.support);
+      const app = this.#apps.get(volume.owner);
+      const handler = app?.exports.volumeApplication;
+      if (app && handler) this.#guard(app, () => handler.onVolumeSupport(placement.support));
+    }
   }
 
   /** Ticks every timed app once if the wall-clock second has changed since the last tick. */

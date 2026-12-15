@@ -6,7 +6,9 @@ use std::cell::RefCell;
 
 use exports::spatial::system::application::Guest as Application;
 use exports::spatial::system::volume_application::Guest as VolumeApplication;
-use spatial::system::types::{Collider, PointerEvent, PointerPhase, Vec3, VolumePointerEvent};
+use spatial::system::types::{
+    Collider, PointerEvent, PointerPhase, Vec3, VolumePointerEvent, VolumeSupport,
+};
 use spatial::system::volumes::{Mesh, Volume};
 
 wit_bindgen::generate!({ world: "volume-app", path: "../../../wit" });
@@ -158,6 +160,8 @@ impl VolumeApplication for Component {
             }
         });
     }
+    /// The cube looks the same in the air, on a table or on a wall.
+    fn on_volume_support(_: VolumeSupport) {}
 }
 
 export!(Component);

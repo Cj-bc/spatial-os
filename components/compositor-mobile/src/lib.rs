@@ -29,7 +29,7 @@ use exports::spatial::system::compositor::{
 };
 use spatial::system::types::{
     FrameContext, Plane, PointerEvent, PointerPhase, Quad, Ray, SpatialEvent, SurfaceInfo, Vec3,
-    VolumeInfo, VolumePlacement, VolumePointerEvent,
+    VolumeInfo, VolumePlacement, VolumePointerEvent, VolumeSupport,
 };
 
 use geom::{Rect, Screen, about, collider_hit, len, mul, to_local, v3};
@@ -1176,6 +1176,8 @@ impl State {
                         center,
                         orientation: mul(&screen.orientation, &tilt),
                         scale: 1.0,
+                        // A card is held up by nothing in the room.
+                        support: VolumeSupport::Floating,
                     };
                     self.placements.insert(id, placement);
                     volumes.push(placement);

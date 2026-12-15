@@ -18,7 +18,7 @@ import {
   type AppModule,
   type CompositorModule,
   Host,
-  type TimedAppModule,
+  type TimedVolumeAppModule,
   type VolumeAppModule,
 } from "../host/runtime/host.ts";
 import { cachedCoreLoader } from "./cores.ts";
@@ -33,7 +33,7 @@ const COMPOSITORS: Record<string, CompositorModule> = {
 const APPS: Record<string, CatalogApp> = {
   "counter": { world: "app", module: counter as unknown as AppModule },
   "color": { world: "app", module: color as unknown as AppModule },
-  "clock": { world: "timed-app", module: clock as unknown as TimedAppModule },
+  "clock": { world: "timed-volume-app", module: clock as unknown as TimedVolumeAppModule },
   "cube": { world: "volume-app", module: cube as unknown as VolumeAppModule },
 };
 

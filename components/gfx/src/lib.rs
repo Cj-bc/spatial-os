@@ -52,20 +52,24 @@ impl Canvas {
 
     /// Draws text with the 3x5 font, each font pixel `scale` canvas pixels wide.
     pub fn text(&mut self, x: u32, y: u32, scale: u32, s: &str, color: Rgba) {
-        let mut cx = x;
-        for ch in s.chars() {
-            let rows = glyph(ch);
-            for (row, bits) in rows.iter().enumerate() {
-                for col in 0..3 {
-                    if bits & (0b100 >> col) != 0 {
-                        let r = Rect::new(cx + col * scale, y + row as u32 * scale, scale, scale);
-                        self.fill(r, color);
-                    }
-                }
-            }
-            cx += 4 * scale;
+        for (col, row) in text_dots(s) {
+            let r = Rect::new(x + col * scale, y + row * scale, scale, scale);
+            self.fill(r, color);
         }
     }
+}
+
+/// The lit font pixels of `s` in the 3x5 font, as (column, row) from its top-left
+/// corner. Each character is 3 columns wide and the next starts 4 columns on.
+pub fn text_dots(s: &str) -> impl Iterator<Item = (u32, u32)> + '_ {
+    s.chars().enumerate().flat_map(|(i, ch)| {
+        let rows = glyph(ch);
+        (0..5u32).flat_map(move |row| {
+            (0..3u32)
+                .filter(move |col| rows[row as usize] & (0b100 >> col) != 0)
+                .map(move |col| (i as u32 * 4 + col, row))
+        })
+    })
 }
 
 /// Width in canvas pixels of `s` drawn at `scale`.

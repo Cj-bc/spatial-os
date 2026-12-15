@@ -36,7 +36,6 @@ export function corners(center: Vec3, q: Quat, w: number, h: number, order: read
   });
 }
 
-
 /** The rotation whose matrix has these unit axes as its columns, dividing by the largest diagonal term. */
 export function quatFromAxes(r: Vec3, u: Vec3, n: Vec3): Quat {
   const trace = r.x + u.y + n.z;
@@ -117,4 +116,30 @@ export function canvasScreen(width: number, height: number): Screen {
     pixelHeight: height,
     eye: { x: 0, y: 0, z: 0 },
   };
+}
+
+/**
+ * A mesh's triangles reordered so the opaque ones come first, keeping their order otherwise.
+ * A triangle is see-through if any of its vertices has an alpha under 255. `opaque` is how
+ * many indices the opaque triangles take.
+ */
+export function opaqueFirst(indices: Uint32Array, colors: Uint8Array): { sorted: Uint32Array; opaque: number } {
+  const sorted = new Uint32Array(indices.length);
+  const clear = (i: number) => colors[indices[i] * 4 + 3] < 255;
+  let front = 0;
+  let back = indices.length;
+  // See-through triangles fill from the end backwards, then are put back in order.
+  for (let t = 0; t < indices.length; t += 3) {
+    if (clear(t) || clear(t + 1) || clear(t + 2)) {
+      back -= 3;
+      sorted.set(indices.subarray(t, t + 3), back);
+    } else {
+      sorted.set(indices.subarray(t, t + 3), front);
+      front += 3;
+    }
+  }
+  const tail = sorted.subarray(front);
+  const triangles = Array.from({ length: tail.length / 3 }, (_, i) => tail.slice(i * 3, i * 3 + 3)).reverse();
+  triangles.forEach((tri, i) => tail.set(tri, i * 3));
+  return { sorted, opaque: front };
 }

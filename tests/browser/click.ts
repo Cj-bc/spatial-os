@@ -31,13 +31,20 @@ const click = async (x: number, y: number) => {
 await sleep(1500);
 const vp =
   (await send("Runtime.evaluate", { expression: "[innerWidth, innerHeight]", returnByValue: true })).result.value;
-// Project a point on the z=-2 plane through the desktop camera (60 degree vertical FOV).
+// Project a point through the desktop camera (60 degree vertical FOV) at the origin.
 const t = Math.tan(Math.PI / 6);
-const at = (X: number, Y: number) => [vp[0] / 2 * (1 + X / 2 / (t * vp[0] / vp[1])), vp[1] / 2 * (1 - Y / 2 / t)];
-// Three 0.8 m panels 1 m apart: counter at x=-1, color at 0, clock at +1. The "+" sits on
-// the counter's center column, so the counter's turn toward the origin does not move it.
-const plus = at(-1, -0.2);
-const blue = at((157 / 256 - 0.5) * 0.8, (0.5 - 212 / 256) * 0.8);
+const at = (X: number, Y: number, Z = -2) => [
+  vp[0] / 2 * (1 + X / -Z / (t * vp[0] / vp[1])),
+  vp[1] / 2 * (1 - Y / -Z / t),
+];
+// Two 0.8 m panels 1 m apart: counter at x=-0.5 and color at +0.5, on z=-2; the clock is a
+// volume. The "+" sits on the counter's center column, so the counter's turn toward the
+// origin does not move it. Color's swatch is off its center, so follow its turned right axis.
+const plus = at(-0.5, -0.2);
+const [cx, cz] = [0.5, -2];
+const [rx, rz] = [-cz / Math.hypot(cx, cz), cx / Math.hypot(cx, cz)];
+const dx = (157 / 256 - 0.5) * 0.8;
+const blue = at(cx + rx * dx, (0.5 - 212 / 256) * 0.8, cz + rz * dx);
 console.log("viewport", vp, "plus", plus, "blue", blue);
 await click(plus[0], plus[1]);
 await click(plus[0], plus[1]);
