@@ -59,12 +59,16 @@ export interface Cursor {
   hit: boolean;
 }
 export type DecorationKind = "handle" | "handle-active" | "snap-guide" | "backdrop" | "indicator" | "indicator-dim";
+export type DecorationStyle = "solid" | "outline" | "mottled" | "corner";
 export interface Decoration {
   center: Vec3;
   orientation: Quat;
   width: number;
   height: number;
   kind: DecorationKind;
+  style: DecorationStyle;
+  /** 0, unseen, to 1. */
+  opacity: number;
 }
 /**
  * A flat display the reference space is shown on, such as a phone. Seen from `eye`, the

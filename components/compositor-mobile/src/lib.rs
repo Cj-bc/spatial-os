@@ -25,7 +25,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 
 use exports::spatial::system::compositor::{
-    Decoration, DecorationKind, Delivery, FrameResult, Guest, VolumeDelivery,
+    Decoration, DecorationKind, DecorationStyle, Delivery, FrameResult, Guest, VolumeDelivery,
 };
 use spatial::system::types::{
     FrameContext, Plane, PointerEvent, PointerPhase, Quad, Ray, SpatialEvent, SurfaceInfo, Vec3,
@@ -1101,6 +1101,8 @@ impl State {
                 width,
                 height,
                 kind,
+                style: DecorationStyle::Solid,
+                opacity: 1.0,
             });
         };
 

@@ -3,7 +3,7 @@
 import type { Frame } from "../runtime/host.ts";
 import type { SurfaceId, VolumeId } from "../surfaces/registry.ts";
 import type { Decoration } from "../runtime/types.ts";
-import { axes, corners, LOOP, opaqueFirst } from "./math.ts";
+import { axes, opaqueFirst } from "./math.ts";
 
 export type Mat4 = Float32Array;
 
@@ -72,6 +72,11 @@ export const IDENTITY: Mat4 = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
 // Every content shader compares its own depth with the sensed depth and fades by `visibility()`.
 // Passthrough is composited by the framebuffer's premultiplied alpha, so scaling colour and alpha
 // together lets the real world show through.
+/** Corner radius of outlined decorations, the width of their line and of a corner's L, in metres. */
+const DECORATION_RADIUS = 0.025;
+const DECORATION_STROKE = 0.005;
+const DECORATION_CORNER_STROKE = 0.012;
+
 const OCCLUSION = `
 precision highp sampler2DArray;
 uniform sampler2DArray sensedDepth;
@@ -192,11 +197,93 @@ uniform vec4 tint;
 out vec4 color;
 void main() { color = occlude(tint); }`;
 
+// A decoration: a rectangle the compositor asks for, drawn by its style. Sizes are in metres
+// so lines keep their width on any panel. Colours leave premultiplied, as the blend expects.
+// The design follows the window frames of Meta Horizon OS: a thin outline with rounded
+// corners that shows only while a hand or ray comes near, and a heavier L at a corner that
+// resizes. A volume's plate is filled with a faint mottle so the eye reads it as a surface.
+const DECORATION_VS = `#version 300 es
+in vec2 corner;
+uniform mat4 viewProj;
+uniform vec3 center;
+uniform vec3 right;
+uniform vec3 up;
+uniform vec2 size;
+out vec2 local;
+void main() {
+  local = corner * size;
+  gl_Position = viewProj * vec4(center + right * local.x + up * local.y, 1.0);
+}`;
+
+const DECORATION_FS = `#version 300 es
+precision highp float;
+${OCCLUSION}
+in vec2 local;
+uniform vec2 size;
+uniform vec3 tint;
+uniform float opacity;
+// 0 solid, 1 outline, 2 mottled, 3 corner, as STYLE_CODES below.
+uniform int style;
+out vec4 color;
+const float RADIUS = ${DECORATION_RADIUS.toFixed(4)};
+const float STROKE = ${DECORATION_STROKE.toFixed(4)};
+const float CORNER_STROKE = ${DECORATION_CORNER_STROKE.toFixed(4)};
+// Signed distance to a box of half size b with corners rounded by r: negative inside.
+float box(vec2 p, vec2 b, float r) {
+  vec2 q = abs(p) - b + r;
+  return length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - r;
+}
+// 1 within w inside the edge d = 0, smoothed over a pixel on both sides.
+float band(float d, float w) {
+  float aa = max(fwidth(d), 1e-5);
+  return smoothstep(-w - aa, -w, d) * (1.0 - smoothstep(-aa, 0.0, d));
+}
+float hash(vec2 p) {
+  return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453);
+}
+float noise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  return mix(mix(hash(i), hash(i + vec2(1.0, 0.0)), u.x), mix(hash(i + vec2(0.0, 1.0)), hash(i + vec2(1.0)), u.x), u.y);
+}
+// Blotches a few centimetres across, in the plate's own metres so they stay put as it moves.
+float mottle(vec2 p) {
+  p *= 18.0;
+  return 0.55 * noise(p) + 0.3 * noise(p * 2.1 + 3.7) + 0.15 * noise(p * 4.3 + 9.1);
+}
+void main() {
+  vec2 half_ = size * 0.5;
+  float r = min(RADIUS, min(half_.x, half_.y));
+  float a = 1.0;
+  if (style == 1 || style == 2) {
+    float d = box(local, half_, r);
+    a = band(d, STROKE);
+    if (style == 2) {
+      float aa = max(fwidth(d), 1e-5);
+      float inside = 1.0 - smoothstep(-aa, 0.0, d);
+      float fill = inside * mix(0.06, 0.32, smoothstep(0.3, 0.75, mottle(local)));
+      a = max(a, fill);
+    }
+  } else if (style == 3) {
+    // The top-right corner of a box twice as large, with this square in its corner, so
+    // the L meets the outline it marks.
+    float d = box(local + half_, size, r);
+    a = band(d, CORNER_STROKE);
+  }
+  a *= opacity;
+  if (a < 0.004) discard;
+  color = occlude(vec4(tint * a, a));
+}`;
+
 /** The texture unit the sensed depth is bound to, apart from unit 0 where panels' surfaces go. */
 const SENSED_DEPTH_UNIT = 1;
 
+const STYLE_CODES: Record<Decoration["style"], number> = { "solid": 0, "outline": 1, "mottled": 2, "corner": 3 };
+
 const DECORATION_TINTS: Record<Decoration["kind"], readonly [number, number, number]> = {
-  "handle": [0.25, 0.28, 0.36],
+  // Light, so a thin line reads against a dark room and against passthrough alike.
+  "handle": [0.86, 0.88, 0.93],
   "handle-active": [1.0, 0.85, 0.2],
   "snap-guide": [0.3, 0.8, 1.0],
   "backdrop": [0.13, 0.14, 0.18],
@@ -223,9 +310,11 @@ export class Renderer {
   #quad: WebGLProgram;
   #line: WebGLProgram;
   #quadVao: WebGLVertexArrayObject;
+  #decorationVao: WebGLVertexArrayObject;
   #lineVao: WebGLVertexArrayObject;
   #lineBuffer: WebGLBuffer;
   #mesh: WebGLProgram;
+  #decoration: WebGLProgram;
   #textures = new Map<SurfaceId, { texture: WebGLTexture; version: number }>();
   /**
    * Each volume's buffers. Its indices hold the opaque triangles first, `opaque` indices of
@@ -241,14 +330,23 @@ export class Renderer {
     this.#quad = program(gl, QUAD_VS, QUAD_FS);
     this.#line = program(gl, LINE_VS, LINE_FS);
     this.#mesh = program(gl, MESH_VS, MESH_FS);
+    this.#decoration = program(gl, DECORATION_VS, DECORATION_FS);
 
-    this.#quadVao = gl.createVertexArray()!;
-    gl.bindVertexArray(this.#quadVao);
-    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    // Panels and decorations are both a unit square's corners, scaled in the vertex shader.
+    const square = gl.createBuffer()!;
+    gl.bindBuffer(gl.ARRAY_BUFFER, square);
     gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-0.5, -0.5, 0.5, -0.5, -0.5, 0.5, 0.5, 0.5]), gl.STATIC_DRAW);
-    const corner = gl.getAttribLocation(this.#quad, "corner");
-    gl.enableVertexAttribArray(corner);
-    gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+    const squareVao = (p: WebGLProgram) => {
+      const vao = gl.createVertexArray()!;
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER, square);
+      const corner = gl.getAttribLocation(p, "corner");
+      gl.enableVertexAttribArray(corner);
+      gl.vertexAttribPointer(corner, 2, gl.FLOAT, false, 0, 0);
+      return vao;
+    };
+    this.#quadVao = squareVao(this.#quad);
+    this.#decorationVao = squareVao(this.#decoration);
 
     this.#lineVao = gl.createVertexArray()!;
     gl.bindVertexArray(this.#lineVao);
@@ -258,7 +356,7 @@ export class Renderer {
     gl.enableVertexAttribArray(position);
     gl.vertexAttribPointer(position, 3, gl.FLOAT, false, 0, 0);
 
-    for (const p of [this.#quad, this.#mesh, this.#line]) {
+    for (const p of [this.#quad, this.#mesh, this.#line, this.#decoration]) {
       gl.useProgram(p);
       gl.uniform1i(gl.getUniformLocation(p, "sensedDepth"), SENSED_DEPTH_UNIT);
     }
@@ -404,24 +502,14 @@ export class Renderer {
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
 
-    // Rays from origin to end, then a dot at each end; the focused panel gets an outline.
+    // Rays from origin to end, then a dot at each end.
     const lines: number[] = [];
     for (const c of frame.cursors) {
       lines.push(c.ray.origin.x, c.ray.origin.y, c.ray.origin.z, c.end.x, c.end.y, c.end.z);
     }
     const points = frame.cursors.map((c) => [c.end.x, c.end.y, c.end.z + 0.002]).flat();
-    const outline: number[] = [];
-    const focused = frame.quads.find((q) => q.surface === frame.focus)?.quad;
-    if (focused) {
-      const { center, orientation, width, height } = focused;
-      // Outside the compositor's 4 cm frame, so the line does not fight it for depth.
-      outline.push(...corners(center, orientation, width, height, LOOP, 0.055));
-    }
-    // Decorations are solid strips of four vertices each, after everything else in the buffer.
-    const decorations = frame.decorations.flatMap((d) => corners(d.center, d.orientation, d.width, d.height));
-    const decorationBase = (lines.length + points.length + outline.length) / 3;
     gl.bindBuffer(gl.ARRAY_BUFFER, this.#lineBuffer);
-    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...lines, ...points, ...outline, ...decorations]), gl.STREAM_DRAW);
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([...lines, ...points]), gl.STREAM_DRAW);
 
     for (const v of views) {
       gl.viewport(v.viewport.x, v.viewport.y, v.viewport.width, v.viewport.height);
@@ -447,16 +535,36 @@ export class Renderer {
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
       }
 
+      // Decorations may be see-through: blended over what is behind them, in order, and
+      // not hiding later ones from the depth test.
+      gl.useProgram(this.#decoration);
+      this.#occlusion(this.#decoration, v);
+      gl.uniformMatrix4fv(gl.getUniformLocation(this.#decoration, "viewProj"), false, viewProj);
+      gl.bindVertexArray(this.#decorationVao);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      const u = (name: string) => gl.getUniformLocation(this.#decoration, name);
+      for (const d of frame.decorations) {
+        const { right, up } = axes(d.orientation);
+        const [r, g, b] = DECORATION_TINTS[d.kind];
+        gl.uniform3f(u("center"), d.center.x, d.center.y, d.center.z);
+        gl.uniform3f(u("right"), right.x, right.y, right.z);
+        gl.uniform3f(u("up"), up.x, up.y, up.z);
+        gl.uniform2f(u("size"), d.width, d.height);
+        gl.uniform3f(u("tint"), r, g, b);
+        gl.uniform1f(u("opacity"), d.opacity);
+        gl.uniform1i(u("style"), STYLE_CODES[d.style]);
+        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      }
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
+
       gl.useProgram(this.#line);
       this.#occlusion(this.#line, v);
       gl.bindVertexArray(this.#lineVao);
       gl.uniformMatrix4fv(gl.getUniformLocation(this.#line, "viewProj"), false, viewProj);
       const tint = gl.getUniformLocation(this.#line, "tint");
-      frame.decorations.forEach((d, i) => {
-        const [r, g, b] = DECORATION_TINTS[d.kind];
-        gl.uniform4f(tint, r, g, b, 1);
-        gl.drawArrays(gl.TRIANGLE_STRIP, decorationBase + i * 4, 4);
-      });
       gl.uniform4f(tint, 0.9, 0.9, 1.0, 1);
       gl.drawArrays(gl.LINES, 0, lines.length / 3);
       frame.cursors.forEach((c, i) => {
@@ -464,11 +572,6 @@ export class Renderer {
         else gl.uniform4f(tint, 0.5, 0.5, 0.6, 1);
         gl.drawArrays(gl.POINTS, lines.length / 3 + i, 1);
       });
-      if (outline.length) {
-        gl.uniform4f(tint, 1.0, 0.85, 0.2, 1);
-        gl.drawArrays(gl.LINE_LOOP, (lines.length + points.length) / 3, 4);
-      }
-
       // See-through parts of volumes last, over everything they are in front of. They
       // write no depth, so they hide nothing drawn after them or behind them.
       gl.enable(gl.BLEND);

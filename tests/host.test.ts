@@ -16,7 +16,7 @@ import {
   validateFrame,
   type VolumeAppModule,
 } from "../host/runtime/host.ts";
-import type { FrameResult, Plane, Ray, SpatialEvent, Vec3, VolumeSupport } from "../host/runtime/types.ts";
+import type { FrameResult, Plane, Quad, Ray, SpatialEvent, Vec3, VolumeSupport } from "../host/runtime/types.ts";
 import {
   bindSurfaces,
   bindVolumes,
@@ -125,6 +125,13 @@ Deno.test("removal cancels capture and the later stale up is suppressed", async 
   assertEquals(surfaceOf(host, counter).pixels, before, "no click, button released");
 });
 
+/** The middle of the top strip of a panel's 4 cm frame. */
+function frameTop(q: Quad): Vec3 {
+  const { up } = axes(q.orientation);
+  const d = q.height / 2 + 0.02;
+  return { x: q.center.x + up.x * d, y: q.center.y + up.y * d, z: q.center.z + up.z * d };
+}
+
 Deno.test("dragging a handle moves one panel along the ray and the apps see nothing", async () => {
   const { host, counter, color, first } = await boot();
   const quadOf = (f: Frame, owner: OwnerId) => f.quads.find((q) => q.surface.id === surfaceOf(host, owner).id)!.quad;
@@ -137,11 +144,9 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
 
   const counterBefore = quadOf(first, counter);
   const colorBefore = quadOf(first, color);
-  // The counter's handle is the decoration closest to its panel.
-  const handle =
-    [...first.decorations].sort((a, b) =>
-      dist(a.center, counterBefore.center) - dist(b.center, counterBefore.center)
-    )[0];
+  // The middle of the top of the counter's frame. Frames are drawn only once a pointer is
+  // near, so none is drawn yet, but a press there grabs it all the same.
+  const handle = { center: frameTop(counterBefore) };
   const origin = { x: 0, y: 0, z: 0 };
   const grab: Ray = { origin, direction: handle.center };
   const to: Ray = { origin, direction: { x: handle.center.x + 0.4, y: handle.center.y + 0.3, z: handle.center.z } };
@@ -211,7 +216,10 @@ Deno.test("pulling a panel's corner enlarges it, the app sees nothing, and click
 
   const hover = host.frame([ev(1, "move", corner(1))]);
   const lit = (f: Frame) => f.decorations.filter((d) => d.kind === "handle-active").length;
-  assertEquals(lit(hover), 2, "the corner lights up under the pointer");
+  assertEquals(lit(hover), 1, "the corner lights up under the pointer");
+  const frame = hover.decorations.find((d) => d.style === "outline");
+  assertEquals(frame?.kind, "handle", "and the frame shows, as the pointer is on it");
+  assertEquals(frame?.opacity, 1);
   host.frame([ev(1, "down", corner(1))]);
   const grown = host.frame([ev(1, "move", corner(2)), ev(1, "up", corner(2))]);
 
@@ -238,13 +246,11 @@ Deno.test("walls given to the host reach the compositor: a panel dropped near on
     width: 4,
     height: 3,
   };
-  const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
-  const handle = [...first.decorations].sort((a, b) => dist(a.center, panel.center) - dist(b.center, panel.center))[0];
-  const grab: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: handle.center };
+  const grab: Ray = { origin: { x: 0, y: 0, z: 0 }, direction: frameTop(panel) };
 
   host.frame([ev(1, "down", grab)], [wall]);
   const held = host.frame([ev(1, "move", grab)], [wall]);
-  assertEquals(held.decorations.filter((d) => d.kind === "snap-guide").length, 4, "a guide shows on the wall");
+  assertEquals(held.decorations.filter((d) => d.kind === "snap-guide").length, 1, "a guide shows on the wall");
 
   host.frame([ev(1, "up", grab)], [wall]);
   const after = host.frame([], [wall]).quads.find((q) => q.surface.id === surfaceOf(host, counter).id)!.quad;
@@ -681,7 +687,15 @@ Deno.test("compositor output is validated before use", () => {
   const turn = { x: 0, y: 0, z: 0, w: 1 };
   const quad = { surfaceId: id, center: v3(), orientation: turn, width: 1, height: 1 };
   const delivery = { surfaceId: id, event: { pointerId: 1, phase: "down" as const, x: 1, y: 1 } };
-  const handle = { center: v3(), orientation: turn, width: 1, height: 0.1, kind: "handle" as const };
+  const handle = {
+    center: v3(),
+    orientation: turn,
+    width: 1,
+    height: 0.1,
+    kind: "handle" as const,
+    style: "outline" as const,
+    opacity: 1,
+  };
   const vol = r.createVolume(r.newOwner(), { x: 0.3, y: 0.3, z: 0.3 });
   const placement = { volumeId: vol, center: v3(), orientation: turn, scale: 1, support: "floating" as const };
   const ray = { origin: v3(), direction: v3(1) };
@@ -731,6 +745,9 @@ Deno.test("compositor output is validated before use", () => {
       decorations: [{ ...handle, orientation: { ...turn, y: Infinity } }],
     }],
     ["NaN decoration", { ...ok, decorations: [{ ...handle, center: v3(NaN) }] }],
+    ["NaN decoration opacity", { ...ok, decorations: [{ ...handle, opacity: NaN }] }],
+    ["decoration opacity above 1", { ...ok, decorations: [{ ...handle, opacity: 1.5 }] }],
+    ["negative decoration opacity", { ...ok, decorations: [{ ...handle, opacity: -0.1 }] }],
     ["zero-size decoration", { ...ok, decorations: [{ ...handle, height: 0 }] }],
     ["huge decoration", { ...ok, decorations: [{ ...handle, width: 1e6 }] }],
     ["too many decorations", { ...ok, decorations: Array(FRAME_LIMITS.maxDecorations + 1).fill(handle) }],

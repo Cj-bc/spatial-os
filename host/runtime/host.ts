@@ -208,6 +208,7 @@ export function validateFrame(result: FrameResult, registry: SurfaceRegistry, ev
     if (!(d.width > 0 && d.height > 0 && d.width <= max && d.height <= max)) {
       throw new FrameError("decoration size out of range");
     }
+    if (!(d.opacity >= 0 && d.opacity <= 1)) throw new FrameError("decoration opacity out of range");
   }
 
   for (const c of result.cursors) {

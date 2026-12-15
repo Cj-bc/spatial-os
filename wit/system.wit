@@ -217,14 +217,26 @@ interface compositor {
     /// phone's home bar and the dots that show which page is shown.
     enum decoration-kind { handle, handle-active, snap-guide, backdrop, indicator, indicator-dim }
 
-    /// A solid panel the compositor asks the backend to draw, such as a drag
-    /// handle. It has no surface and never receives pixels from an app.
+    /// How a decoration's rectangle is drawn. `kind` picks its colour, `style` its shape.
+    /// - `solid` fills the rectangle.
+    /// - `outline` draws only a thin line just inside its edge, with rounded corners.
+    /// - `mottled` is an outline whose inside is filled with a faint, see-through mottle.
+    /// - `corner` draws a thick L along the rectangle's top and right edges, rounded where
+    ///   they meet as an `outline` is, so it marks the corner of a larger outline. Turn the
+    ///   rectangle about its normal to mark a different corner.
+    enum decoration-style { solid, outline, mottled, corner }
+
+    /// A panel the compositor asks the backend to draw, such as a drag handle. It has no
+    /// surface and never receives pixels from an app. `opacity` runs from 0, unseen, to 1,
+    /// so a decoration can fade in and out.
     record decoration {
         center: vec3,
         orientation: quat,
         width: f32,
         height: f32,
         kind: decoration-kind,
+        style: decoration-style,
+        opacity: f32,
     }
 
     record frame-result {
