@@ -7,6 +7,7 @@ import {
   pixelRay,
   planeFromXR,
   quatFromAxes,
+  rayThrough,
   STRIP,
 } from "../host/hardware/math.ts";
 import type { Quat, Vec3 } from "../host/runtime/types.ts";
@@ -141,4 +142,18 @@ Deno.test("the canvas screen is the rectangle the camera's pixel rays cross one 
     assertAlmostEquals(at.y, s.center.y + (0.5 - y / h) * s.height, 1e-9);
   }
   assertEquals([s.pixelWidth, s.pixelHeight], [w, h]);
+});
+
+Deno.test("rayThrough leaves the tip along the line from the origin through it", () => {
+  const ray = rayThrough({ origin: { x: 1, y: 1, z: 1 }, direction: { x: 0, y: 0, z: -1 } }, { x: 1, y: 1, z: -2 });
+  assertNear(ray.origin, { x: 1, y: 1, z: -2 });
+  assertNear(ray.direction, { x: 0, y: 0, z: -1 });
+  const diagonal = rayThrough({ origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } }, { x: 3, y: 0, z: 4 });
+  assertNear(diagonal.origin, { x: 3, y: 0, z: 4 });
+  assertNear(diagonal.direction, { x: 0.6, y: 0, z: 0.8 });
+});
+
+Deno.test("rayThrough leaves the ray alone when the tip is on its origin", () => {
+  const ray = { origin: { x: 0, y: 0, z: 0 }, direction: { x: 0, y: 0, z: -1 } };
+  assertEquals(rayThrough(ray, { x: 0, y: 0, z: 0 }), ray);
 });
