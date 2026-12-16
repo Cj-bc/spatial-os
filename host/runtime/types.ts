@@ -19,6 +19,7 @@ export interface SpatialEvent {
   pointerId: number;
   phase: PointerPhase;
   targetRay?: Ray;
+  grip?: Pose;
 }
 export interface SurfaceInfo {
   id: number;
@@ -30,6 +31,10 @@ export interface Quat {
   y: number;
   z: number;
   w: number;
+}
+export interface Pose {
+  position: Vec3;
+  orientation: Quat;
 }
 export interface Quad {
   surfaceId: number;

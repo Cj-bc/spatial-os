@@ -131,7 +131,7 @@ function frameTop(q: Quad): Vec3 {
   return { x: q.center.x + up.x * d, y: q.center.y + up.y * d, z: q.center.z + up.z * d };
 }
 
-Deno.test("dragging a handle moves one panel along the ray and the apps see nothing", async () => {
+Deno.test("dragging a handle moves one panel with the ray, one to one, and the apps see nothing", async () => {
   const { host, counter, color, first } = await boot();
   const quadOf = (f: Frame, owner: OwnerId) => f.quads.find((q) => q.surface.id === surfaceOf(host, owner).id)!.quad;
   const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -149,11 +149,9 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
   const origin = { x: 0, y: 0, z: 0 };
   const grab: Ray = { origin, direction: handle.center };
   const to: Ray = { origin, direction: { x: handle.center.x + 0.4, y: handle.center.y + 0.3, z: handle.center.z } };
-  const offset = {
-    x: handle.center.x - counterBefore.center.x,
-    y: handle.center.y - counterBefore.center.y,
-    z: handle.center.z - counterBefore.center.z,
-  };
+  // The grabbed point is on the frame's top, this far up the panel's own up axis. The panel
+  // turns as it is carried, so the point is found along its up axis as it is afterwards.
+  const above = counterBefore.height / 2 + 0.02;
   const range = Math.hypot(handle.center.x, handle.center.y, handle.center.z);
   const versions = [surfaceOf(host, counter).version, surfaceOf(host, color).version];
 
@@ -161,24 +159,19 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
   const moved = host.frame([ev(1, "move", to), ev(1, "up", to)]);
 
   const now = quadOf(moved, counter);
-  const grabbed = { x: now.center.x + offset.x, y: now.center.y + offset.y, z: now.center.z + offset.z };
-  // The compositor amplifies the turn: the grabbed point swings past the ray, in the same
-  // direction, and with a still hand stays at the distance it was grabbed.
-  const angle = (a: Vec3, b: Vec3) => {
-    const [ua, ub] = [unit(a), unit(b)];
-    return Math.acos(Math.min(1, ua.x * ub.x + ua.y * ub.y + ua.z * ub.z));
+  const upNow = axes(now.orientation).up;
+  const grabbed = {
+    x: now.center.x + upNow.x * above,
+    y: now.center.y + upNow.y * above,
+    z: now.center.z + upNow.z * above,
   };
-  assert(angle(grab.direction, grabbed) > angle(grab.direction, to.direction) + 0.01, "swung past the ray");
-  assert(
-    Math.abs(angle(grab.direction, grabbed) - angle(grab.direction, to.direction) - angle(to.direction, grabbed)) <
-      1e-3,
-    "in the same direction as the ray turned",
-  );
-  assert(Math.abs(Math.hypot(grabbed.x, grabbed.y, grabbed.z) - range) < 1e-3, "at the distance it was grabbed");
+  // One to one: the grabbed point is on the new ray, at the distance it was grabbed.
+  const onRay = unit(to.direction);
+  assert(near(grabbed, { x: onRay.x * range, y: onRay.y * range, z: onRay.z * range }), "on the ray");
   assertEquals(quadOf(moved, color).center, colorBefore.center, "the other panel stayed put");
   assertEquals([surfaceOf(host, counter).version, surfaceOf(host, color).version], versions, "no app saw input");
 
-  // The panel turned to face the origin from its new place.
+  // Held from the origin, it turned as the ray did, so it still faces the origin.
   const { right, up } = axes(now.orientation);
   const normal = {
     x: right.y * up.z - right.z * up.y,

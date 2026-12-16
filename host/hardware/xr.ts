@@ -2,7 +2,7 @@
 // rays from each input source. Controllers and hand pinch both arrive as select events.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
-import type { Plane, Ray } from "../runtime/types.ts";
+import type { Plane, Pose, Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
 import { planeFromXR } from "./math.ts";
 import type { Renderer, SensedDepth } from "./renderer.ts";
@@ -11,6 +11,8 @@ import type { Renderer, SensedDepth } from "./renderer.ts";
 interface XRRigidTransform {
   matrix: Float32Array;
   inverse: XRRigidTransform;
+  position: { x: number; y: number; z: number };
+  orientation: { x: number; y: number; z: number; w: number };
 }
 interface XRPose {
   transform: XRRigidTransform;
@@ -22,6 +24,8 @@ interface XRView {
 interface XRInputSource {
   handedness: "none" | "left" | "right";
   targetRaySpace: unknown;
+  /** Where a hand or controller holds things; absent for a transient input such as gaze. */
+  gripSpace?: unknown;
 }
 /**
  * WebXR depth sensing, GPU form: window-space depth in a texture array layer per view. On
@@ -96,6 +100,12 @@ export function poseRay(pose: XRPose): Ray {
   return { origin: { x: m[12], y: m[13], z: m[14] }, direction: { x: -m[8], y: -m[9], z: -m[10] } };
 }
 
+/** A pose as the compositor takes it: where it is and how it is turned. */
+export function posePose(pose: XRPose): Pose {
+  const { position: p, orientation: q } = pose.transform;
+  return { position: { x: p.x, y: p.y, z: p.z }, orientation: { x: q.x, y: q.y, z: q.z, w: q.w } };
+}
+
 /** Starts an immersive session. Must be called from a user gesture. Resolves when it ends. */
 export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Renderer, input: InputQueue) {
   // Real things hide panels only where the user sees the real world.
@@ -146,6 +156,11 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     const pose = e.frame.getPose(e.inputSource.targetRaySpace, space);
     return pose && poseRay(pose);
   };
+  /** The grip of a source in `frame`, if it has one and it is tracked. */
+  const gripOf = (frame: XRFrame, source: XRInputSource) => {
+    const pose = source.gripSpace ? frame.getPose(source.gripSpace, space) : undefined;
+    return pose ? posePose(pose) : undefined;
+  };
 
   // Session-local plane IDs, one per XRPlane object for as long as the browser tracks it.
   const planeIds = new WeakMap<XRPlane, number>();
@@ -163,8 +178,14 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
   };
 
   const on = (type: string, h: (e: never) => void) => session.addEventListener(type, h as EventListener);
-  on("selectstart", (e: XRInputSourceEvent) => input.down(idOf(e.inputSource), edgeRay(e)));
-  on("selectend", (e: XRInputSourceEvent) => input.up(idOf(e.inputSource), edgeRay(e)));
+  on(
+    "selectstart",
+    (e: XRInputSourceEvent) => input.down(idOf(e.inputSource), edgeRay(e), gripOf(e.frame, e.inputSource)),
+  );
+  on(
+    "selectend",
+    (e: XRInputSourceEvent) => input.up(idOf(e.inputSource), edgeRay(e), gripOf(e.frame, e.inputSource)),
+  );
   on("inputsourceschange", (e: Event & { removed: XRInputSource[] }) => {
     for (const s of e.removed) input.lose(idOf(s), performance.now());
   });
@@ -184,7 +205,7 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     for (const source of session.inputSources) {
       const pose = frame.getPose(source.targetRaySpace, space);
       // Tracking loss holds a press for a grace period; a later sample resumes it.
-      if (pose) input.sample(idOf(source), poseRay(pose));
+      if (pose) input.sample(idOf(source), poseRay(pose), gripOf(frame, source));
       else input.lose(idOf(source), t);
     }
     const viewer = frame.getViewerPose(space);

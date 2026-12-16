@@ -10,8 +10,8 @@ use exports::spatial::system::compositor::{
     VolumeDelivery,
 };
 use spatial::system::types::{
-    FrameContext, Plane, PlaneKind, PointerEvent, PointerPhase, Quad, Quat, Ray, SpatialEvent,
-    SurfaceInfo, Vec3, VolumeInfo, VolumePlacement, VolumePointerEvent,
+    FrameContext, Plane, PlaneKind, PointerEvent, PointerPhase, Pose, Quad, Quat, Ray,
+    SpatialEvent, SurfaceInfo, Vec3, VolumeInfo, VolumePlacement, VolumePointerEvent,
 };
 
 wit_bindgen::generate!({ world: "compositor-component", path: "../../wit" });
@@ -118,6 +118,96 @@ fn quat_from(b: Basis) -> Quat {
     Quat { x, y, z, w }
 }
 
+const NO_TURN: Quat = Quat {
+    x: 0.0,
+    y: 0.0,
+    z: 0.0,
+    w: 1.0,
+};
+
+/// The rotation `b` followed by `a`.
+fn mul(a: &Quat, b: &Quat) -> Quat {
+    Quat {
+        w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+        x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+    }
+}
+
+/// `q` brought back to unit length, so rotations composed frame after frame do not drift.
+fn unit(q: Quat) -> Quat {
+    let l = (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w).sqrt();
+    if l > 1e-6 && l.is_finite() {
+        Quat {
+            x: q.x / l,
+            y: q.y / l,
+            z: q.z / l,
+            w: q.w / l,
+        }
+    } else {
+        NO_TURN
+    }
+}
+
+/// The turn about the vertical that takes the horizontal direction `from` to `to`.
+fn yaw_between(from: Vec3, to: Vec3) -> Quat {
+    let angle = cross(from, to).y.atan2(dot(from, to));
+    let (s, c) = (angle / 2.0).sin_cos();
+    Quat {
+        x: 0.0,
+        y: s,
+        z: 0.0,
+        w: c,
+    }
+}
+
+/// Something held, as its pose relative to the grip that holds it. Taken when the grip
+/// closes and kept while it moves, so the thing follows the grip rigidly, the way an
+/// object moves with the hand holding it: it turns with the grip as well as moving with
+/// it, and the spot that was taken stays under the grip.
+///
+/// The grip is any pose: a hand's or controller's own, or the point a ray holds and the
+/// ray's turn (see `grip_pose`).
+#[derive(Clone, Copy)]
+struct Hold {
+    /// From the grip to the held thing's center, in the grip's own axes.
+    offset: Vec3,
+    /// The held thing's rotation relative to the grip's.
+    turn: Quat,
+}
+
+impl Hold {
+    fn take(grip: &Pose, held: &Pose) -> Hold {
+        let inv = conjugate(&grip.orientation);
+        Hold {
+            offset: rotate(&inv, sub(held.position, grip.position)),
+            turn: mul(&inv, &held.orientation),
+        }
+    }
+
+    /// Where the held thing is when the grip is at `grip`.
+    fn carry(&self, grip: &Pose) -> Pose {
+        Pose {
+            position: add(grip.position, rotate(&grip.orientation, self.offset)),
+            orientation: unit(mul(&grip.orientation, &self.turn)),
+        }
+    }
+}
+
+/// How a grip pointing along `direction` is turned: facing back along it, upright, with
+/// no roll, since a ray says nothing of how the hand is rolled. A `level` grip turns only
+/// about the vertical, for things that must stay upright; it has no turn when `direction`
+/// is straight up or down.
+fn aim(direction: Vec3, level: bool) -> Option<Quat> {
+    let d = if level {
+        v3(direction.x, 0.0, direction.z)
+    } else {
+        direction
+    };
+    Some(quat_from(upright(scale(normalize(d)?, -1.0))))
+}
+
 /// Length of a ray drawn when it hits nothing.
 const MISS_LENGTH: f32 = 3.0;
 
@@ -144,12 +234,6 @@ const CORNER_LIFT: f32 = 0.002;
 /// that a stray ray throws it out of reach, not so near that it ends up on the viewer.
 const MAX_DISTANCE: f32 = 6.0;
 const MIN_DISTANCE: f32 = 0.5;
-
-/// A drag is amplified so a small movement of the hand goes a long way. Turning the ray
-/// swings the grabbed point by ANGLE_GAIN times the angle; moving the hand along the ray
-/// changes the grabbed point's distance by DEPTH_GAIN times that movement.
-const ANGLE_GAIN: f32 = 1.5;
-const DEPTH_GAIN: f32 = 4.0;
 
 /// A panel stuck to a wall sits this far in front of it, so the two do not fight for depth.
 const WALL_GAP: f32 = 0.01;
@@ -252,47 +336,62 @@ fn snap_surface(planes: &[Plane], c: Vec3, size: Vec3) -> Option<Plane> {
         .copied()
 }
 
-/// `d0` turned toward `d1` by ANGLE_GAIN times the angle between them, in the plane of the
-/// two, and no further than straight back. Directions are unit vectors.
-fn swing(d0: Vec3, d1: Vec3) -> Vec3 {
-    let angle = dot(d0, d1).clamp(-1.0, 1.0).acos();
-    // The part of d1 that is perpendicular to d0 says which way to turn.
-    let Some(side) = normalize(sub(d1, scale(d0, dot(d0, d1)))) else {
-        return d1;
-    };
-    let a = (angle * ANGLE_GAIN).min(std::f32::consts::PI);
-    add(scale(d0, a.cos()), scale(side, a.sin()))
+/// How a grip is turned when only `q` is known but what it holds must stay upright: the
+/// turn about the vertical that faces where `q` points, or, when that is straight up or
+/// down, where its up axis points, as a hand tipped forward points its up axis ahead.
+fn level_turn(q: &Quat) -> Option<Quat> {
+    aim(rotate(q, v3(0.0, 0.0, -1.0)), true).or_else(|| aim(rotate(q, v3(0.0, 1.0, 0.0)), true))
 }
 
-/// The grabbed point's distance from the hand after the hand moves from `last` to `ray`.
-/// Only movement along the ray counts, taken frame by frame along the direction halfway
-/// between the two rays. A hand ray points from the shoulder through the hand, so an arm
-/// swinging about the shoulder moves the hand across the ray, and that does not push or
-/// pull. The distance stays within reach, so a push past the limit does not wind up.
-fn pushed(range: f32, last: &Ray, ray: &Ray) -> f32 {
-    let Some(mid) = normalize(last.direction)
-        .zip(normalize(ray.direction))
-        .and_then(|(a, b)| normalize(add(a, b)))
-    else {
-        return range;
-    };
-    let push = dot(sub(ray.origin, last.origin), mid);
-    (range + DEPTH_GAIN * push).clamp(0.0, MAX_DISTANCE)
+/// The pose a pointer holds things by this frame. A hand or controller that reports its
+/// grip holds by it, as it is: what it holds moves and turns with it one to one, roll
+/// included. A pointer that has only a ray, such as a mouse, holds by the point `range`
+/// along it, turned as the ray points (see `aim`), so the grabbed point stays on the ray.
+/// A `level` grip, for a volume, keeps only the turn about the vertical. `None` if the
+/// pointer gives nothing to hold by.
+fn grip_pose(ray: Option<&Ray>, grip: Option<&Pose>, range: f32, level: bool) -> Option<Pose> {
+    if let Some(g) = grip {
+        let orientation = if level {
+            level_turn(&g.orientation)?
+        } else {
+            unit(g.orientation)
+        };
+        return Some(Pose {
+            position: g.position,
+            orientation,
+        });
+    }
+    let ray = ray?;
+    Some(Pose {
+        position: at(ray, range),
+        orientation: aim(normalize(ray.direction)?, level)?,
+    })
 }
 
-/// Where the grabbed point is, `range` along the grab direction swung by the turn from
-/// `grab` to `ray`, from where the hand now is. `None` if the ray has no direction.
-fn drag_point(grab: &Ray, range: f32, ray: &Ray) -> Option<Vec3> {
-    let d0 = normalize(grab.direction)?;
-    let d1 = normalize(ray.direction)?;
-    let dir = swing(d0, d1);
-    Some(at(
-        &Ray {
-            origin: ray.origin,
-            direction: dir,
-        },
+/// A grip that drags `id`, which is at `held`, by `point`, which `ray` landed on `range`
+/// along it. A pointer that reports its grip holds by that, otherwise by the ray; see
+/// `grip_pose`. A level grip is for a volume, which stays upright; a ray straight up or
+/// down gives it no turn to hold by, and it takes the volume as if the ray had none.
+fn start_drag(
+    id: u32,
+    held: Pose,
+    (ray, grip): (&Ray, Option<&Pose>),
+    (point, range): (Vec3, f32),
+    level: bool,
+) -> Grip {
+    let pose = grip_pose(Some(ray), grip, range, level).unwrap_or(Pose {
+        position: at(ray, range),
+        orientation: NO_TURN,
+    });
+    Grip::Dragging {
+        id,
+        hold: Hold::take(&pose, &held),
+        grabbed: rotate(&conjugate(&pose.orientation), sub(point, pose.position)),
+        by_grip: grip.is_some(),
         range,
-    ))
+        last: pose,
+        snap: None,
+    }
 }
 
 /// Keeps a dragged panel's center within reach of the origin, along its own direction.
@@ -987,9 +1086,9 @@ impl AnyTarget {
 }
 
 /// A pointer is hovering, captured by the surface it went down on, or dragging a
-/// panel by its handle. A drag remembers the offset from the panel's center to the
-/// grabbed point and how far along the ray that point was, so the panel does not jump
-/// to the ray and then follows where the ray points.
+/// panel by its handle. A drag remembers how far along the ray the grabbed point was and
+/// where the panel was relative to the pointer's grip, so the panel does not jump to the
+/// pointer and then moves and turns with it as if held.
 #[derive(Clone, Copy)]
 enum Grip {
     Free,
@@ -1010,13 +1109,16 @@ enum Grip {
     /// Dragging a panel or a volume by its handle. `id` names either.
     Dragging {
         id: u32,
-        offset: Vec3,
-        /// The ray the handle was grabbed with; turns are measured from its direction.
-        grab: Ray,
-        /// How far the grabbed point is from the hand now, and the ray it was last
-        /// updated with; pushes and pulls are added up frame by frame.
+        /// The panel or volume, and the grabbed point, relative to the pointer's grip
+        /// (see `grip_pose`) when grabbed.
+        hold: Hold,
+        grabbed: Vec3,
+        /// Whether the pointer holds by the grip it reports rather than by its ray, and
+        /// how far along the ray the grabbed point was when it took hold.
+        by_grip: bool,
         range: f32,
-        last: Ray,
+        /// The grip as it last was.
+        last: Pose,
         /// The wall the panel would stick to, or the level surface the volume would
         /// rest on, if released now.
         snap: Option<Plane>,
@@ -1063,7 +1165,9 @@ impl Grip {
     /// Where a pointer holding a handle with this grip holds it, given its ray now.
     fn handle_point(self, ray: &Ray) -> Option<Vec3> {
         match self {
-            Grip::Dragging { grab, range, .. } => drag_point(&grab, range, ray),
+            Grip::Dragging { grabbed, last, .. } => {
+                Some(add(last.position, rotate(&last.orientation, grabbed)))
+            }
             Grip::Resizing { pivot, normal, .. } => plane_point(pivot, normal, ray),
             Grip::Pinching { range, .. } => Some(at(ray, range)),
             _ => None,
@@ -1072,20 +1176,36 @@ impl Grip {
 }
 
 /// A volume held by its plate with two pointers, as with two hands. The distance between
-/// the two held points scales it, and the point halfway between them carries it: the box
-/// keeps its offset from that point, scaled with it, so each hand stays on the spot of the
-/// plate it took.
+/// the two held points scales it, the point halfway between them carries it, and the line
+/// between them, seen from above, turns it about the vertical. The box keeps its offset
+/// from that point, scaled and turned with it, so each hand stays on the spot of the plate
+/// it took.
 #[derive(Clone, Copy)]
 struct Pinch {
     /// The scale, and the distance between the two points, when the second hand took hold.
     from: f32,
     apart: f32,
-    /// From the point halfway between the hands to the volume's center, at `from`.
+    /// From the point halfway between the hands to the volume's center, at `from`, and
+    /// the volume's rotation, when the second hand took hold.
     offset: Vec3,
+    orientation: Quat,
+    /// How far the line between the hands has turned since then, and which way it last
+    /// pointed seen from above, from the hand with the lower pointer ID to the other.
+    /// `None` until the hands are apart other than straight up and down.
+    turn: Quat,
+    along: Option<Vec3>,
+}
+
+/// The direction from `a` to `b` seen from above, if they are apart that way.
+fn level_direction(a: Vec3, b: Vec3) -> Option<Vec3> {
+    let d = sub(b, a);
+    normalize(v3(d.x, 0.0, d.z))
 }
 
 struct Pointer {
     ray: Option<Ray>,
+    /// The grip pose the hand or controller last reported, if it reports one.
+    pose: Option<Pose>,
     grip: Grip,
 }
 
@@ -1093,15 +1213,16 @@ struct Pointer {
 struct State {
     pointers: BTreeMap<u32, Pointer>,
     focus: Option<u32>,
-    /// Where each live panel's center is. A panel gets its slot from `layout` when it
-    /// first appears and keeps it, or wherever the user dragged it, until it goes away.
-    placements: BTreeMap<u32, Vec3>,
+    /// Where each live panel's or volume's center is and how it is turned. One gets its
+    /// slot from the layout when it first appears, turned toward the origin from there,
+    /// and keeps it, or wherever and however the user moved it, until it goes away.
+    placements: BTreeMap<u32, Pose>,
     /// How much each panel or volume the user resized is enlarged. Missing means 1: a
     /// panel PANEL_WIDTH wide, or a volume at the size its app asked for.
     scales: BTreeMap<u32, f32>,
     /// Panels stuck to a wall and volumes resting on a level surface, and the plane as it
-    /// was when they snapped. A stuck panel lies flat against its wall instead of facing
-    /// the origin; a resting volume stays upright and turns as before.
+    /// was when they snapped. A stuck panel lies flat against its wall; a resting volume
+    /// stays upright, as every volume does.
     stuck: BTreeMap<u32, Plane>,
     /// Volumes held with two pointers, by volume ID.
     pinches: BTreeMap<u32, Pinch>,
@@ -1138,21 +1259,27 @@ impl State {
                 // Panels make room for panels only; volumes have a layout of their own.
                 let taken: Vec<Vec3> = surfaces
                     .iter()
-                    .filter_map(|s| self.placements.get(&s.id).copied())
+                    .filter_map(|s| self.placements.get(&s.id).map(|p| p.position))
                     .collect();
                 let spot = free_spot(slot.center, &taken, PITCH, layout_axes());
-                self.placements.insert(slot.surface_id, spot);
+                self.placements.insert(
+                    slot.surface_id,
+                    Pose {
+                        position: spot,
+                        orientation: quat_from(facing_origin(spot)),
+                    },
+                );
             }
         }
         slots
             .into_iter()
             .zip(surfaces)
             .map(|(slot, s)| {
-                let center = self.placements[&slot.surface_id];
+                let placed = self.placements[&slot.surface_id];
                 let (width, height) = panel_size(s, self.scale_of(s.id));
                 Quad {
-                    center,
-                    orientation: quat_from(self.facing(slot.surface_id, center)),
+                    center: placed.position,
+                    orientation: placed.orientation,
                     width,
                     height,
                     ..slot
@@ -1161,7 +1288,7 @@ impl State {
             .collect()
     }
 
-    /// Volumes in ID order at their current positions, facing the origin.
+    /// Volumes in ID order at their current positions and turns.
     fn place_volumes(&mut self) -> Vec<VolumePlacement> {
         let slots = volume_layout(&self.volumes);
         for (slot, v) in slots.iter().zip(&self.volumes) {
@@ -1169,20 +1296,26 @@ impl State {
                 let taken: Vec<Vec3> = self
                     .volumes
                     .iter()
-                    .filter_map(|v| self.placements.get(&v.id).copied())
+                    .filter_map(|v| self.placements.get(&v.id).map(|p| p.position))
                     .collect();
                 let pitch = v.size.x + VOLUME_GAP;
                 let spot = free_spot(slot.center, &taken, pitch, volume_layout_axes());
-                self.placements.insert(slot.volume_id, spot);
+                self.placements.insert(
+                    slot.volume_id,
+                    Pose {
+                        position: spot,
+                        orientation: quat_from(level_facing_origin(spot)),
+                    },
+                );
             }
         }
         slots
             .into_iter()
             .map(|slot| {
-                let center = self.placements[&slot.volume_id];
+                let placed = self.placements[&slot.volume_id];
                 VolumePlacement {
-                    center,
-                    orientation: quat_from(level_facing_origin(center)),
+                    center: placed.position,
+                    orientation: placed.orientation,
                     scale: self.scale_of(slot.volume_id),
                     ..slot
                 }
@@ -1275,12 +1408,20 @@ impl State {
             return false;
         }
         let middle = scale(add(a, point), 0.5);
+        let along = if first < second {
+            level_direction(a, point)
+        } else {
+            level_direction(point, a)
+        };
         self.pinches.insert(
             id,
             Pinch {
                 from: self.scale_of(id),
                 apart,
                 offset: sub(v.center, middle),
+                orientation: v.orientation,
+                turn: NO_TURN,
+                along,
             },
         );
         let pinching = |range: f32| Grip::Pinching { id, range };
@@ -1299,13 +1440,13 @@ impl State {
         let ids: Vec<u32> = self.pinches.keys().copied().collect();
         for id in ids {
             let pinch = self.pinches[&id];
-            let hands: Vec<(u32, Ray, Vec3)> = self
+            let hands: Vec<(u32, Ray, Option<Pose>, Vec3)> = self
                 .pointers
                 .iter()
                 .filter_map(|(&pid, p)| match p.grip {
                     Grip::Pinching { id: held, range } if held == id => {
                         let ray = p.ray?;
-                        Some((pid, ray, at(&ray, range)))
+                        Some((pid, ray, p.pose, at(&ray, range)))
                     }
                     _ => None,
                 })
@@ -1314,17 +1455,16 @@ impl State {
                 self.pinches.remove(&id);
                 continue;
             };
-            let [(_, _, a), (_, _, b)] = hands[..] else {
+            let [(.., a), (.., b)] = hands[..] else {
                 self.pinches.remove(&id);
-                for (pid, ray, point) in hands {
-                    self.pointers.get_mut(&pid).expect("listed above").grip = Grip::Dragging {
-                        id,
-                        offset: sub(point, v.center),
-                        grab: ray,
-                        range: len(sub(point, ray.origin)),
-                        last: ray,
-                        snap: None,
-                    };
+                let held = Pose {
+                    position: v.center,
+                    orientation: v.orientation,
+                };
+                for (pid, ray, pose, point) in hands {
+                    let range = len(sub(point, ray.origin));
+                    self.pointers.get_mut(&pid).expect("listed above").grip =
+                        start_drag(id, held, (&ray, pose.as_ref()), (point, range), true);
                 }
                 continue;
             };
@@ -1338,8 +1478,18 @@ impl State {
                 MIN_VOLUME_SIDE,
                 MAX_VOLUME_SIDE,
             );
+            // `hands` is in pointer ID order, as `along` is.
+            let mut pinch = pinch;
+            if let Some(now) = level_direction(a, b) {
+                if let Some(along) = pinch.along {
+                    pinch.turn = unit(mul(&yaw_between(along, now), &pinch.turn));
+                }
+                pinch.along = Some(now);
+            }
+            self.pinches.insert(id, pinch);
             let middle = scale(add(a, b), 0.5);
-            let mut center = clamp_reach(add(middle, scale(pinch.offset, s / pinch.from)));
+            let offset = rotate(&pinch.turn, scale(pinch.offset, s / pinch.from));
+            let mut center = clamp_reach(add(middle, offset));
             if let Some(surface) = self.stuck.get(&id) {
                 match rest_on(surface, center, scale(size, s)) {
                     Some(on) => center = on,
@@ -1357,8 +1507,14 @@ impl State {
             }
             v.center = center;
             v.scale = s;
-            v.orientation = quat_from(level_facing_origin(center));
-            self.placements.insert(id, center);
+            v.orientation = unit(mul(&pinch.turn, &pinch.orientation));
+            self.placements.insert(
+                id,
+                Pose {
+                    position: center,
+                    orientation: v.orientation,
+                },
+            );
             self.scales.insert(id, s);
         }
     }
@@ -1396,7 +1552,13 @@ impl State {
             let center = add(pivot, scale(normal, PLATE_GAP + s * size.y / 2.0));
             v.center = center;
             v.scale = s;
-            self.placements.insert(id, center);
+            self.placements.insert(
+                id,
+                Pose {
+                    position: center,
+                    orientation: v.orientation,
+                },
+            );
             self.scales.insert(id, s);
         }
     }
@@ -1426,14 +1588,6 @@ impl State {
             .into_iter()
             .chain(volumes)
             .min_by(|a, b| a.t().total_cmp(&b.t()))
-    }
-
-    /// How a panel at `center` is turned: flat on its wall if stuck, else toward the origin.
-    fn facing(&self, id: u32, center: Vec3) -> Basis {
-        self.stuck
-            .get(&id)
-            .and_then(room_side)
-            .unwrap_or_else(|| facing_origin(center))
     }
 
     fn frame(&mut self, mut surfaces: Vec<SurfaceInfo>, events: Vec<SpatialEvent>) -> FrameResult {
@@ -1506,10 +1660,14 @@ impl State {
             }
             let pointer = self.pointers.entry(id).or_insert(Pointer {
                 ray: None,
+                pose: None,
                 grip: Grip::Free,
             });
             if ev.target_ray.is_some() {
                 pointer.ray = ev.target_ray;
+            }
+            if ev.grip.is_some() {
+                pointer.pose = ev.grip;
             }
             match (ev.phase, pointer.grip) {
                 (PointerPhase::Down, grip) => {
@@ -1585,20 +1743,27 @@ impl State {
                         Some(AnyTarget::Panel(Target::Handle {
                             id: held, point, ..
                         })) => {
-                            let center = find(&quads, &surfaces, held)
-                                .map(|(q, _)| q.center)
+                            let pose = |center, orientation| Pose {
+                                position: center,
+                                orientation,
+                            };
+                            // Volumes stay upright, so they are held by a level grip.
+                            let (held_at, level) = find(&quads, &surfaces, held)
+                                .map(|(q, _)| (pose(q.center, q.orientation), false))
                                 .or_else(|| {
-                                    vols.iter().find(|v| v.volume_id == held).map(|v| v.center)
+                                    vols.iter()
+                                        .find(|v| v.volume_id == held)
+                                        .map(|v| (pose(v.center, v.orientation), true))
                                 })
                                 .expect("handles belong to live panels and volumes");
-                            pointer.grip = Grip::Dragging {
-                                id: held,
-                                offset: sub(point, center),
-                                grab: *ray,
-                                range: len(sub(point, ray.origin)),
-                                last: *ray,
-                                snap: None,
-                            };
+                            let range = len(sub(point, ray.origin));
+                            pointer.grip = start_drag(
+                                held,
+                                held_at,
+                                (ray, ev.grip.as_ref()),
+                                (point, range),
+                                level,
+                            );
                             self.focus = Some(held);
                         }
                         // So does a corner, which resizes instead.
@@ -1647,13 +1812,18 @@ impl State {
                     PointerPhase::Move | PointerPhase::Up,
                     Grip::Dragging {
                         id: held,
-                        offset,
-                        grab,
+                        hold,
+                        grabbed,
+                        by_grip,
                         range,
-                        last,
                         snap,
+                        ..
                     },
                 ) => {
+                    let place = |position, orientation| Pose {
+                        position,
+                        orientation,
+                    };
                     if ev.phase == PointerPhase::Up {
                         pointer.grip = Grip::Free;
                         // Released while a guide showed: the panel or volume goes where the
@@ -1664,7 +1834,7 @@ impl State {
                         {
                             q.center = on;
                             q.orientation = quat_from(flat);
-                            self.placements.insert(held, on);
+                            self.placements.insert(held, place(on, q.orientation));
                             self.stuck.insert(held, wall);
                         } else if let Some(surface) = snap
                             && let Some(size) = self.volume_size(held)
@@ -1672,18 +1842,24 @@ impl State {
                             && let Some(on) = rest_on(&surface, v.center, size)
                         {
                             v.center = on;
-                            v.orientation = quat_from(level_facing_origin(on));
-                            self.placements.insert(held, on);
+                            self.placements.insert(held, place(on, v.orientation));
                             self.stuck.insert(held, surface);
                         }
-                    } else if let Some(ray) = &ev.target_ray
-                        && let range = pushed(range, &last, ray)
-                        && let Some(point) = drag_point(&grab, range, ray)
+                    } else if let level = vols.iter().any(|v| v.volume_id == held)
+                        // One that took hold by its grip keeps holding by it, and waits
+                        // while it reports none.
+                        && let Some(grip) = if by_grip {
+                            grip_pose(None, ev.grip.as_ref(), range, level)
+                        } else {
+                            grip_pose(ev.target_ray.as_ref(), None, range, level)
+                        }
                     {
-                        // Push beyond reach is dropped rather than kept, so pulling back
-                        // takes effect at once.
-                        let range = (range - (len(point) - MAX_DISTANCE).max(0.0)).max(0.0);
-                        let center = sub(point, offset);
+                        // The panel or volume moves and turns with the grip, one to one,
+                        // as if held.
+                        let Pose {
+                            position: center,
+                            orientation,
+                        } = hold.carry(&grip);
                         let mut snap = snap;
                         if !(center.x.is_finite() && center.y.is_finite() && center.z.is_finite()) {
                             // Leave everything where it was.
@@ -1707,8 +1883,8 @@ impl State {
                                 }
                             };
                             v.center = center;
-                            v.orientation = quat_from(level_facing_origin(center));
-                            self.placements.insert(held, center);
+                            v.orientation = orientation;
+                            self.placements.insert(held, place(center, orientation));
                         } else if let Some(q) = quads.iter_mut().find(|q| q.surface_id == held) {
                             let center = clamp_reach(center);
                             // A stuck panel slides along its wall until the drag takes it
@@ -1718,25 +1894,26 @@ impl State {
                                     .then(|| spot_on(wall, center))
                                     .flatten()
                             });
-                            let (center, basis) = match slid {
-                                Some(spot) => spot,
+                            let (center, orientation) = match slid {
+                                Some((on, flat)) => (on, quat_from(flat)),
                                 None => {
                                     self.stuck.remove(&held);
                                     snap = snap_wall(&self.planes, center);
-                                    (center, facing_origin(center))
+                                    (center, orientation)
                                 }
                             };
                             q.center = center;
-                            q.orientation = quat_from(basis);
-                            self.placements.insert(held, center);
+                            q.orientation = orientation;
+                            self.placements.insert(held, place(center, orientation));
                         }
                         let pointer = self.pointers.get_mut(&id).expect("inserted above");
                         pointer.grip = Grip::Dragging {
                             id: held,
-                            offset,
-                            grab,
+                            hold,
+                            grabbed,
+                            by_grip,
                             range,
-                            last: *ray,
+                            last: grip,
                             snap,
                         };
                     }
@@ -1968,11 +2145,7 @@ impl State {
                 let v = vols.iter().find(|v| v.volume_id == id)?;
                 let size = self.volume_size(id)?;
                 let on = rest_on(&surface, v.center, size)?;
-                let resting = VolumePlacement {
-                    center: on,
-                    orientation: quat_from(level_facing_origin(on)),
-                    ..*v
-                };
+                let resting = VolumePlacement { center: on, ..*v };
                 let (center, basis, width, height) = plate(&resting, size);
                 Some(decoration(center, basis, (width, height))(
                     DecorationKind::SnapGuide,
@@ -2066,6 +2239,32 @@ impl Guest for Component {
 
 export!(Component);
 
+/// Puts things where a test wants them, turned as if they had first appeared there.
+#[cfg(test)]
+impl State {
+    fn put_panel(&mut self, id: u32, at: Vec3) {
+        let orientation = quat_from(facing_origin(at));
+        self.placements.insert(
+            id,
+            Pose {
+                position: at,
+                orientation,
+            },
+        );
+    }
+
+    fn put_volume(&mut self, id: u32, at: Vec3) {
+        let orientation = quat_from(level_facing_origin(at));
+        self.placements.insert(
+            id,
+            Pose {
+                position: at,
+                orientation,
+            },
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2117,6 +2316,7 @@ mod tests {
             pointer_id,
             phase,
             target_ray: ray,
+            grip: None,
         }
     }
 
@@ -2227,7 +2427,7 @@ mod tests {
     /// quad as the compositor draws it, and the other state with it.
     fn turned_panel() -> (Quad, SurfaceInfo, State) {
         let mut st = State::default();
-        st.placements.insert(1, v3(-1.5, 1.0, -1.0));
+        st.put_panel(1, v3(-1.5, 1.0, -1.0));
         let r = st.frame(vec![surfaces()[0]], vec![]);
         let q = r.quads.into_iter().next().unwrap();
         (q, surfaces()[0], st)
@@ -2608,7 +2808,7 @@ mod tests {
         let q1 = quad_of(&st.frame(surfaces(), vec![]), 1);
         let b = basis_of(&q1.orientation);
         let behind = add(q1.center, scale(b.normal, -1.0));
-        st.placements.insert(2, behind);
+        st.put_panel(2, behind);
         let r = st.frame(surfaces(), vec![]);
         let q2 = quad_of(&r, 2);
         // Aim from in front of panel 1 at its content, toward panel 2's frame.
@@ -3026,8 +3226,20 @@ mod tests {
         assert!((after.x - before.x).abs() < 1e-4 && (after.y - before.y).abs() < 1e-4);
     }
 
-    // D. Dragging: the grabbed point rides the ray at the distance it was grabbed, and
-    // the panel turns to face the origin from wherever it ends up.
+    // D. Dragging: the panel is held one to one, by the grip of a hand or controller that
+    // reports one, or else by the point on the ray at the distance it was grabbed.
+
+    /// `p` in the axes of panel `q`, from its center.
+    fn local_to(q: &Quad, p: Vec3) -> Vec3 {
+        let b = basis_of(&q.orientation);
+        let d = sub(p, q.center);
+        v3(dot(d, b.right), dot(d, b.up), dot(d, b.normal))
+    }
+
+    /// The point at `l` in the axes of panel `q`, from its center.
+    fn on_panel(q: &Quad, l: Vec3) -> Vec3 {
+        add(q.center, rotate(&q.orientation, l))
+    }
 
     /// The point on the handle of `q` that the `grab` ray lands on.
     fn grabbed_point(q: &Quad, grab: &Ray) -> Vec3 {
@@ -3045,9 +3257,9 @@ mod tests {
     struct Drag {
         state: State,
         before: Quad,
-        /// From the panel's center to the point that was grabbed.
+        /// The point that was grabbed, in the panel's own axes (see `local_to`).
         offset: Vec3,
-        /// How far from the origin the grabbed point was.
+        /// How far along the grab ray the grabbed point was.
         range: f32,
         after: FrameResult,
         to: Ray,
@@ -3060,8 +3272,8 @@ mod tests {
         state.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
         let after = state.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(to))]);
         Drag {
-            offset: sub(point, before.center),
-            range: len(point),
+            offset: local_to(&before, point),
+            range: len(sub(point, grab.origin)),
             state,
             before,
             after,
@@ -3074,18 +3286,6 @@ mod tests {
         drag_panel_one(grab, shifted(grab, 0.5, 0.25))
     }
 
-    /// `d0` turned toward `d1` by ANGLE_GAIN times the angle between them, in the plane of
-    /// the two (Rodrigues' rotation about their normal), and no further than straight back.
-    fn swung(d0: Vec3, d1: Vec3) -> Vec3 {
-        let angle = dot(d0, d1).clamp(-1.0, 1.0).acos();
-        let axis = normalize(cross(d0, d1)).unwrap();
-        let a = (angle * ANGLE_GAIN).min(std::f32::consts::PI);
-        add(
-            add(scale(d0, a.cos()), scale(cross(axis, d0), a.sin())),
-            scale(axis, dot(axis, d0) * (1.0 - a.cos())),
-        )
-    }
-
     /// A hand at `hand` aiming at the handle of panel 1.
     fn aim_from(hand: Vec3) -> Ray {
         let (c, _, _) = handle_rect(&layout(&surfaces())[0]);
@@ -3095,117 +3295,13 @@ mod tests {
         }
     }
 
-    /// Turns `v` by `deg` degrees about the vertical axis.
-    fn yawed(v: Vec3, deg: f32) -> Vec3 {
-        let (s, c) = deg.to_radians().sin_cos();
-        v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
-    }
-
-    /// Grabs the handle of panel 1 with `grab`, moves through `path` one frame each, and
-    /// returns the grabbed point's distance from the last ray's origin, and the distance it
-    /// had from the grab ray's origin.
-    fn range_after(grab: Ray, path: &[Ray]) -> (f32, f32) {
-        let before = quad_of(&State::default().frame(surfaces(), vec![]), 1);
-        let point = grabbed_point(&before, &grab);
-        let offset = sub(point, before.center);
-        let mut st = State::default();
-        let mut r = st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        for ray in path {
-            r = st.frame(surfaces(), vec![ev(1, PointerPhase::Move, Some(*ray))]);
-        }
-        let p = add(quad_of(&r, 1).center, offset);
-        (
-            len(sub(p, path.last().unwrap().origin)),
-            len(sub(point, grab.origin)),
-        )
-    }
-
     #[test]
-    fn swinging_an_arm_about_the_shoulder_keeps_the_panel_at_the_same_distance_from_the_hand() {
-        // A hand ray points from the shoulder through the hand. Swinging the arm sideways,
-        // across the body or away from it, moves the hand along an arc about the shoulder,
-        // which also changes how far the hand is from the viewer's head.
-        let shoulder = v3(0.2, -0.25, 0.0);
-        let (c, _, _) = handle_rect(&layout(&surfaces())[0]);
-        let arm = scale(normalize(sub(c, shoulder)).unwrap(), 0.45);
-        let grab = Ray {
-            origin: add(shoulder, arm),
-            direction: arm,
-        };
-        for side in [1.0, -1.0] {
-            let path: Vec<Ray> = (1..=30)
-                .map(|i| {
-                    let a = yawed(arm, side * 3.0 * i as f32);
-                    Ray {
-                        origin: add(shoulder, a),
-                        direction: a,
-                    }
-                })
-                .collect();
-            let (got, want) = range_after(grab, &path);
-            assert!((got - want).abs() < 1e-3, "side {side}: {got} vs {want}");
-        }
-    }
-
-    #[test]
-    fn a_push_far_past_reach_does_not_wind_up() {
-        // Pushing well beyond the furthest a panel can go and then pulling back a little
-        // brings the panel in at once; it does not first have to unwind the extra push.
-        let grab = aim_from(v3(0.0, 0.0, -0.4));
-        let along = normalize(grab.direction).unwrap();
-        let mut st = State::default();
-        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        let mv = |st: &mut State, by: f32| {
-            let r = st.frame(
-                surfaces(),
-                vec![ev(
-                    1,
-                    PointerPhase::Move,
-                    Some(hand_moved(&grab, scale(along, by))),
-                )],
-            );
-            len(center_of(&r, 1))
-        };
-        let far = mv(&mut st, 2.0);
-        assert!(
-            (far - MAX_DISTANCE).abs() < 1e-3,
-            "pushed to the limit: {far}"
-        );
-        let pulled = mv(&mut st, 1.9);
-        assert!(pulled < far - 0.2, "{pulled} vs {far}");
-    }
-
-    #[test]
-    fn a_wide_swing_never_turns_the_grabbed_point_back_past_straight_behind() {
-        let d0 = v3(0.0, 0.0, -1.0);
-        let d1 = normalize(v3(1.0, 0.0, 0.2)).unwrap();
-        // A hundred degrees or so of ray turns the point by 1.5 times that: past the side.
-        let a = swung(d0, d1);
-        assert!(a.x > 0.0 && a.z > 0.0, "{:?}", dbg3(a));
-        let grab = Ray {
-            origin: v3(0.0, 0.0, 0.0),
-            direction: d0,
-        };
-        let to = Ray {
-            origin: v3(0.0, 0.0, 0.0),
-            direction: d1,
-        };
-        let got = normalize(drag_point(&grab, 3.0, &to).unwrap()).unwrap();
-        assert!(near(got, a), "{:?} vs {:?}", dbg3(got), dbg3(a));
-    }
-
-    #[test]
-    fn a_drag_swings_the_grabbed_point_further_than_the_ray_turns() {
+    fn a_drag_keeps_the_grabbed_point_on_the_ray_at_the_distance_it_was_grabbed() {
+        // One to one: the point does not swing past the ray, nor move further out.
         let d = a_drag();
-        let p = add(quad_of(&d.after, 1).center, d.offset);
-        let d0 = normalize(ray_to_handle(1, 0.1).direction).unwrap();
-        let d1 = normalize(d.to.direction).unwrap();
-        let want = swung(d0, d1);
-        assert!(
-            near(normalize(p).unwrap(), want),
-            "grabbed point {:?}",
-            dbg3(p)
-        );
+        let p = on_panel(&quad_of(&d.after, 1), d.offset);
+        let want = at(&d.to, d.range);
+        assert!(near(p, want), "{:?} vs {:?}", dbg3(p), dbg3(want));
     }
 
     #[test]
@@ -3224,33 +3320,22 @@ mod tests {
     }
 
     #[test]
-    fn pushing_the_hand_along_the_ray_sends_the_panel_further_away() {
-        let grab = ray_to_handle(1, 0.0);
+    fn moving_the_hand_along_the_ray_moves_the_panel_as_far() {
+        let grab = aim_from(v3(0.0, 0.0, -0.4));
         let along = normalize(grab.direction).unwrap();
-        let push = 0.2;
-        let d = drag_panel_one(grab, hand_moved(&grab, scale(along, push)));
-        let p = add(quad_of(&d.after, 1).center, d.offset);
-        // The grabbed point is where the hand now is, plus the range grown by the gain.
-        let want = push + DEPTH_GAIN * push + d.range;
-        assert!((len(p) - want).abs() < 1e-3, "{} vs {}", len(p), want);
+        for by in [0.2, -0.2] {
+            let d = drag_panel_one(grab, hand_moved(&grab, scale(along, by)));
+            let c = quad_of(&d.after, 1).center;
+            let want = add(d.before.center, scale(along, by));
+            assert!(near(c, want), "by {by}: {:?} vs {:?}", dbg3(c), dbg3(want));
+        }
     }
 
     #[test]
-    fn pulling_the_hand_back_toward_the_body_brings_the_panel_closer() {
+    fn a_hand_pulled_in_far_never_puts_the_panel_on_the_viewer() {
         let grab = aim_from(v3(0.0, 0.0, -0.4));
-        let along = normalize(grab.direction).unwrap();
-        let (got, range) = range_after(grab, &[hand_moved(&grab, scale(along, -0.3))]);
-        let want = range - DEPTH_GAIN * 0.3;
-        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
-    }
-
-    #[test]
-    fn a_hand_pulled_in_far_never_puts_the_grabbed_point_behind_it() {
-        let grab = aim_from(v3(0.0, 0.0, -0.4));
-        let to = Ray {
-            origin: v3(0.0, 0.0, 0.0),
-            direction: grab.direction,
-        };
+        // Three metres back: the grabbed point would end up behind the viewer.
+        let to = hand_moved(&grab, scale(normalize(grab.direction).unwrap(), -3.0));
         let d = drag_panel_one(grab, to);
         let c = quad_of(&d.after, 1).center;
         assert!(c.x.is_finite() && c.y.is_finite() && c.z.is_finite());
@@ -3258,23 +3343,53 @@ mod tests {
     }
 
     #[test]
-    fn a_drag_with_a_still_hand_keeps_the_grabbed_point_at_the_distance_it_was_grabbed() {
-        let d = a_drag();
-        let p = add(quad_of(&d.after, 1).center, d.offset);
-        assert!((len(p) - d.range).abs() < 1e-3, "{} vs {}", len(p), d.range);
+    fn a_hand_moved_sideways_without_turning_carries_the_panel_without_turning_it() {
+        let grab = ray_to_handle(1, 0.1);
+        let across = scale(
+            normalize(cross(grab.direction, v3(0.0, 1.0, 0.0))).unwrap(),
+            0.5,
+        );
+        let d = drag_panel_one(grab, hand_moved(&grab, across));
+        let q = quad_of(&d.after, 1);
+        assert!(near(q.center, add(d.before.center, across)));
+        let (b0, b) = (basis_of(&d.before.orientation), basis_of(&q.orientation));
+        assert!(near(b.normal, b0.normal) && near(b.right, b0.right));
+        // So it no longer faces the origin, as it did where it first appeared.
+        assert!(!near(b.normal, normalize(scale(q.center, -1.0)).unwrap()));
     }
 
     #[test]
-    fn a_dragged_panel_turns_to_face_the_origin_from_its_new_place() {
+    fn a_dragged_panel_keeps_its_turn_after_release() {
+        let grab = ray_to_handle(1, 0.1);
+        let mut d = drag_panel_one(grab, shifted(grab, 0.5, 0.25));
+        let moved = quad_of(&d.after, 1);
+        d.state
+            .frame(surfaces(), vec![ev(1, PointerPhase::Up, Some(d.to))]);
+        let q = quad_of(&d.state.frame(surfaces(), vec![]), 1);
+        assert!(near(q.center, moved.center));
+        let (b0, b) = (basis_of(&moved.orientation), basis_of(&q.orientation));
+        assert!(near(b.normal, b0.normal) && near(b.right, b0.right));
+    }
+
+    /// `v` in the axes a grip along `direction` is turned to (see `aim`).
+    fn in_grip(direction: Vec3, v: Vec3) -> Vec3 {
+        rotate(&conjugate(&aim(direction, false).unwrap()), v)
+    }
+
+    #[test]
+    fn a_panel_dragged_by_a_ray_alone_turns_as_the_ray_does() {
         let d = a_drag();
         let q = quad_of(&d.after, 1);
         assert!(
             !near(q.center, d.before.center),
             "the panel should have moved"
         );
-        let b = basis_of(&q.orientation);
-        assert!(near(b.normal, normalize(scale(q.center, -1.0)).unwrap()));
-        assert!(b.right.y.abs() < 1e-4 && b.up.y > 0.0, "upright");
+        // Seen from the ray, the panel is turned the same way before and after.
+        let d0 = normalize(ray_to_handle(1, 0.1).direction).unwrap();
+        let d1 = normalize(d.to.direction).unwrap();
+        let (b0, b) = (basis_of(&d.before.orientation), basis_of(&q.orientation));
+        assert!(near(in_grip(d1, b.normal), in_grip(d0, b0.normal)));
+        assert!(near(in_grip(d1, b.right), in_grip(d0, b0.right)));
         // Its frame follows, still drawn with the panel's orientation.
         let frame = d
             .after
@@ -3290,7 +3405,7 @@ mod tests {
     #[test]
     fn while_dragging_the_cursor_ends_on_the_grabbed_point() {
         let d = a_drag();
-        let p = add(quad_of(&d.after, 1).center, d.offset);
+        let p = on_panel(&quad_of(&d.after, 1), d.offset);
         let cursor = &d.after.cursors[0];
         assert!(cursor.hit, "a held pointer is on its target");
         assert!(
@@ -3299,6 +3414,95 @@ mod tests {
             dbg3(cursor.end),
             dbg3(p)
         );
+    }
+
+    // ---- Dragging with a hand or controller that reports its grip. ----
+
+    fn ev_held(pointer_id: u32, phase: PointerPhase, ray: Ray, grip: Pose) -> SpatialEvent {
+        SpatialEvent {
+            grip: Some(grip),
+            ..ev(pointer_id, phase, Some(ray))
+        }
+    }
+
+    /// The turn by `deg` degrees about the unit vector `axis`.
+    fn turn_about(axis: Vec3, deg: f32) -> Quat {
+        let (s, c) = (deg.to_radians() / 2.0).sin_cos();
+        Quat {
+            x: axis.x * s,
+            y: axis.y * s,
+            z: axis.z * s,
+            w: c,
+        }
+    }
+
+    /// A hand below and to the right of the origin, its ray on the handle of panel 1, and
+    /// its grip: at the hand, tipped and turned some way of its own.
+    fn hand_on_panel_one() -> (Ray, Pose) {
+        let ray = aim_from(v3(0.2, -0.3, -0.3));
+        let grip = Pose {
+            position: ray.origin,
+            orientation: unit(mul(
+                &turn_about(v3(0.0, 1.0, 0.0), 20.0),
+                &turn_about(v3(1.0, 0.0, 0.0), -35.0),
+            )),
+        };
+        (ray, grip)
+    }
+
+    /// `held` as it is when what holds it moves from `from` to `to`.
+    fn carried(from: &Pose, to: &Pose, held: Pose) -> Pose {
+        Hold::take(from, &held).carry(to)
+    }
+
+    #[test]
+    fn a_grip_carries_the_panel_one_to_one_roll_included() {
+        let mut st = State::default();
+        let before = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let (ray, grip) = hand_on_panel_one();
+        st.frame(surfaces(), vec![ev_held(1, PointerPhase::Down, ray, grip)]);
+        // Moved and rolled about its own forward axis, as a wrist turns.
+        let forward = rotate(&grip.orientation, v3(0.0, 0.0, -1.0));
+        let to = Pose {
+            position: add(grip.position, v3(0.1, 0.15, -0.05)),
+            orientation: unit(mul(&turn_about(forward, 40.0), &grip.orientation)),
+        };
+        // The ray it reports does not matter; the grip does.
+        let r = st.frame(
+            surfaces(),
+            vec![ev_held(1, PointerPhase::Move, shifted(ray, 2.0, 0.0), to)],
+        );
+        let q = quad_of(&r, 1);
+        let want = carried(
+            &grip,
+            &to,
+            Pose {
+                position: before.center,
+                orientation: before.orientation,
+            },
+        );
+        assert!(
+            near(q.center, want.position),
+            "{:?} vs {:?}",
+            dbg3(q.center),
+            dbg3(want.position)
+        );
+        let (b, w) = (basis_of(&q.orientation), basis_of(&want.orientation));
+        assert!(near(b.normal, w.normal) && near(b.right, w.right));
+        assert!(b.right.y.abs() > 0.1, "it rolled with the wrist");
+    }
+
+    #[test]
+    fn a_panel_held_by_its_grip_waits_while_the_grip_is_not_reported() {
+        let mut st = State::default();
+        let (ray, grip) = hand_on_panel_one();
+        st.frame(surfaces(), vec![ev_held(1, PointerPhase::Down, ray, grip)]);
+        let held = quad_of(&st.frame(surfaces(), vec![]), 1);
+        let r = st.frame(
+            surfaces(),
+            vec![ev(1, PointerPhase::Move, Some(shifted(ray, 0.5, 0.0)))],
+        );
+        assert!(near(quad_of(&r, 1).center, held.center));
     }
 
     #[test]
@@ -3502,8 +3706,8 @@ mod tests {
         let r0 = st.frame(surfaces(), vec![]);
         let (q1, q2) = (quad_of(&r0, 1), quad_of(&r0, 2));
         let (g1, g2) = (ray_to_handle(1, 0.0), ray_to_handle(2, 0.0));
-        let o1 = sub(grabbed_point(&q1, &g1), q1.center);
-        let o2 = sub(grabbed_point(&q2, &g2), q2.center);
+        let o1 = local_to(&q1, grabbed_point(&q1, &g1));
+        let o2 = local_to(&q2, grabbed_point(&q2, &g2));
         st.frame(
             surfaces(),
             vec![
@@ -3521,13 +3725,9 @@ mod tests {
                 ev(2, PointerPhase::Move, Some(t2)),
             ],
         );
-        for (id, o, g, t) in [(1, o1, g1, t1), (2, o2, g2, t2)] {
-            let p = add(center_of(&r, id), o);
-            let (d0, d1) = (
-                normalize(g.direction).unwrap(),
-                normalize(t.direction).unwrap(),
-            );
-            let want = swung(d0, d1);
+        for (id, o, t) in [(1, o1, t1), (2, o2, t2)] {
+            let p = on_panel(&quad_of(&r, id), o);
+            let want = normalize(t.direction).unwrap();
             assert!(
                 near(normalize(p).unwrap(), want),
                 "panel {id} follows its own pointer"
@@ -3693,7 +3893,7 @@ mod tests {
     /// Puts panel 1 at `at`, grabs the top of its frame from the origin and holds still
     /// for a frame. Returns the ray it was grabbed with and the frame after the hold.
     fn hold_panel_one_at(st: &mut State, at: Vec3) -> (Ray, FrameResult) {
-        st.placements.insert(1, at);
+        st.put_panel(1, at);
         let q = quad_of(&st.frame(surfaces(), vec![]), 1);
         let (c, _, _) = handle_rect(&q);
         let grab = Ray {
@@ -3848,7 +4048,7 @@ mod tests {
     #[test]
     fn dragging_a_stuck_panel_slides_it_along_the_wall() {
         let (mut st, _) = stuck_state();
-        let (q, r) = drag_stuck(&mut st, |g| shifted(g, 0.3, 0.1));
+        let (q, r) = drag_stuck(&mut st, |g| shifted(g, 0.45, 0.15));
         assert!(
             (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
             "{:?}",
@@ -3869,8 +4069,8 @@ mod tests {
     #[test]
     fn pulling_a_stuck_panel_a_little_keeps_it_on_the_wall() {
         let (mut st, _) = stuck_state();
-        // The panel is pulled in by DEPTH_GAIN + 1 times the hand's movement: 2 cm here.
-        let (q, _) = drag_stuck(&mut st, pulled(0.004));
+        // The panel comes in as far as the hand does: 2 cm here.
+        let (q, _) = drag_stuck(&mut st, pulled(0.02));
         assert!(
             (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
             "{:?}",
@@ -3882,18 +4082,15 @@ mod tests {
     fn a_panel_pulled_just_off_its_wall_comes_free_but_offers_to_stick_again() {
         let (mut st, _) = stuck_state();
         // 10 cm off: past DETACH_DISTANCE, within SNAP_DISTANCE.
-        let (q, r) = drag_stuck(&mut st, pulled(0.02));
+        let (q, r) = drag_stuck(&mut st, pulled(0.1));
         assert!(
             q.center.z > -2.95,
             "came off the wall: {:?}",
             dbg3(q.center)
         );
         assert!(
-            near(
-                basis_of(&q.orientation).normal,
-                normalize(scale(q.center, -1.0)).unwrap()
-            ),
-            "faces the origin while free"
+            near(basis_of(&q.orientation).normal, v3(0.0, 0.0, 1.0)),
+            "pulled straight back, it keeps the turn it had on the wall"
         );
         assert_eq!(guides(&r).len(), 1, "the guide shows again");
         st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
@@ -3908,21 +4105,18 @@ mod tests {
     #[test]
     fn pulling_a_stuck_panel_well_away_unsticks_it() {
         let (mut st, _) = stuck_state();
-        let (q, _) = drag_stuck(&mut st, pulled(0.1));
+        let (q, _) = drag_stuck(&mut st, pulled(0.5));
         assert!(q.center.z > -2.7, "came off the wall: {:?}", dbg3(q.center));
         let b = basis_of(&q.orientation);
         assert!(
-            near(b.normal, normalize(scale(q.center, -1.0)).unwrap()),
-            "faces the origin again"
+            near(b.normal, v3(0.0, 0.0, 1.0)),
+            "pulled straight back, it keeps the turn it had on the wall"
         );
         st.frame(surfaces(), vec![ev(1, PointerPhase::Up, None)]);
         let q = quad_of(&st.frame(surfaces(), vec![]), 1);
         assert!(q.center.z > -2.7, "and stays off it after release");
         let b = basis_of(&q.orientation);
-        assert!(
-            near(b.normal, normalize(scale(q.center, -1.0)).unwrap()),
-            "still facing the origin"
-        );
+        assert!(near(b.normal, v3(0.0, 0.0, 1.0)), "and keeps that turn");
     }
 
     #[test]
@@ -4014,6 +4208,7 @@ mod volume_tests {
             pointer_id,
             phase,
             target_ray: ray,
+            grip: None,
         }
     }
 
@@ -4172,7 +4367,7 @@ mod volume_tests {
         // Put the panel straight behind the cube, on the same line from the origin.
         let mut st = with_cube();
         let v = placed(&st.frame(panels(), vec![]), 7);
-        st.placements.insert(1, scale(v.center, 2.0));
+        st.put_panel(1, scale(v.center, 2.0));
         let ray = from_origin_to(v.center);
         let r = st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(ray))]);
         assert_eq!(r.volume_deliveries.len(), 1);
@@ -4234,7 +4429,7 @@ mod volume_tests {
             "the volume did not follow"
         );
         assert!(r.volume_deliveries.is_empty());
-        // It is still level and facing the origin where it ended up.
+        // It is still level where it ended up.
         let b = basis_of(&moved.orientation);
         assert!(b.normal.y.abs() < 1e-5);
         let r = st.frame(panels(), vec![ev(1, PointerPhase::Up, Some(to))]);
@@ -4495,8 +4690,140 @@ mod volume_tests {
         let now = placed(&r, 7);
         assert!((now.scale - 1.0).abs() < 1e-4);
         assert!(near(now.center, add(v.center, by)));
-        // Still level and facing the origin from its new place.
-        assert!(basis_of(&now.orientation).normal.y.abs() < 1e-5);
+        // Carried without turning, it keeps its turn rather than facing the origin.
+        let (b0, b) = (basis_of(&v.orientation), basis_of(&now.orientation));
+        assert!(near(b.normal, b0.normal) && near(b.right, b0.right));
+    }
+
+    /// Turns `v` by `deg` degrees about the vertical axis.
+    fn yawed(v: Vec3, deg: f32) -> Vec3 {
+        let (s, c) = deg.to_radians().sin_cos();
+        v3(v.x * c + v.z * s, v.y, -v.x * s + v.z * c)
+    }
+
+    #[test]
+    fn turning_two_hands_about_their_middle_turns_the_volume_with_them() {
+        let (mut st, v, rays, points) = pinched(with_cube());
+        let middle = scale(add(points[0], points[1]), 0.5);
+        let about = |p: Vec3| add(middle, yawed(sub(p, middle), 30.0));
+        let to = [0, 1].map(|i| hand_toward(about(rays[i].origin), about(points[i])));
+        let r = st.frame(
+            panels(),
+            vec![
+                ev(1, PointerPhase::Move, Some(to[0])),
+                ev(2, PointerPhase::Move, Some(to[1])),
+            ],
+        );
+        let now = placed(&r, 7);
+        assert!((now.scale - 1.0).abs() < 1e-3, "scale {}", now.scale);
+        // The box swings round with the hands, so each stays on the spot it took.
+        assert!(
+            near(now.center, about(v.center)),
+            "{:?} vs {:?}",
+            dbg3(now.center),
+            dbg3(about(v.center))
+        );
+        let (b0, b) = (basis_of(&v.orientation), basis_of(&now.orientation));
+        assert!(near(b.normal, yawed(b0.normal, 30.0)));
+        assert!(b.right.y.abs() < 1e-5 && b.normal.y.abs() < 1e-5, "level");
+    }
+
+    #[test]
+    fn a_volume_dragged_by_a_turning_ray_turns_about_the_vertical_only() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let (plate_center, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
+        let front = basis_of(&v.orientation).normal;
+        let grab = from_origin_to(add(plate_center, scale(front, CUBE / 2.0 + 0.02)));
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        // Up and to the side: the ray both pitches and turns.
+        let to = Ray {
+            direction: add(normalize(grab.direction).unwrap(), v3(0.3, 0.2, 0.0)),
+            ..grab
+        };
+        let now = placed(
+            &st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to))]),
+            7,
+        );
+        let b = basis_of(&now.orientation);
+        assert!(b.right.y.abs() < 1e-5 && b.normal.y.abs() < 1e-5, "level");
+        // Seen from above, it keeps the turn it had relative to where the ray points.
+        let flat = |d: Vec3| normalize(v3(d.x, 0.0, d.z)).unwrap();
+        let d0 = normalize(grab.direction).unwrap();
+        let d1 = normalize(to.direction).unwrap();
+        let b0 = basis_of(&v.orientation);
+        let turn = |d: Vec3, n: Vec3| cross(flat(d), n).y.atan2(dot(flat(d), n));
+        let diff = turn(d1, b.normal) - turn(d0, b0.normal);
+        // The front faces back along the ray, near half a turn, where the angle wraps.
+        let diff = diff.sin().atan2(diff.cos());
+        assert!(diff.abs() < 1e-4, "{diff}");
+        assert!(!near(b.normal, b0.normal), "it turned");
+    }
+
+    #[test]
+    fn a_volume_held_by_a_tipped_and_rolled_grip_stays_upright_and_turns_with_it_about_the_vertical()
+     {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let (plate_center, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
+        let front = basis_of(&v.orientation).normal;
+        let hand = v3(0.1, -0.2, -0.3);
+        let ray = hand_toward(hand, add(plate_center, scale(front, CUBE / 2.0 + 0.02)));
+        let turn = |axis: Vec3, deg: f32| {
+            let (s, c) = (deg.to_radians() / 2.0).sin_cos();
+            Quat {
+                x: axis.x * s,
+                y: axis.y * s,
+                z: axis.z * s,
+                w: c,
+            }
+        };
+        let grip = Pose {
+            position: hand,
+            orientation: turn(v3(1.0, 0.0, 0.0), -30.0),
+        };
+        let held = |phase, grip| SpatialEvent {
+            grip: Some(grip),
+            ..ev(1, phase, Some(ray))
+        };
+        st.frame(panels(), vec![held(PointerPhase::Down, grip)]);
+        // Turned 25 degrees about the vertical, then rolled hard about its own forward axis.
+        let yawed_grip = unit(mul(&turn(v3(0.0, 1.0, 0.0), 25.0), &grip.orientation));
+        let forward = rotate(&yawed_grip, v3(0.0, 0.0, -1.0));
+        let to = Pose {
+            position: add(hand, v3(0.05, 0.1, 0.0)),
+            orientation: unit(mul(&turn(forward, 50.0), &yawed_grip)),
+        };
+        let now = placed(&st.frame(panels(), vec![held(PointerPhase::Move, to)]), 7);
+        let (b0, b) = (basis_of(&v.orientation), basis_of(&now.orientation));
+        assert!(b.right.y.abs() < 1e-4 && b.normal.y.abs() < 1e-4, "level");
+        assert!(
+            near(b.normal, yawed(b0.normal, 25.0)),
+            "{:?} vs {:?}",
+            dbg3(b.normal),
+            dbg3(yawed(b0.normal, 25.0))
+        );
+    }
+
+    #[test]
+    fn a_volume_dragged_straight_up_keeps_its_turn() {
+        let mut st = with_cube();
+        let v = placed(&st.frame(panels(), vec![]), 7);
+        let (plate_center, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
+        let front = basis_of(&v.orientation).normal;
+        let grab = from_origin_to(add(plate_center, scale(front, CUBE / 2.0 + 0.02)));
+        st.frame(panels(), vec![ev(1, PointerPhase::Down, Some(grab))]);
+        let to = Ray {
+            direction: add(normalize(grab.direction).unwrap(), v3(0.0, 0.3, 0.0)),
+            ..grab
+        };
+        let now = placed(
+            &st.frame(panels(), vec![ev(1, PointerPhase::Move, Some(to))]),
+            7,
+        );
+        assert!(now.center.y > v.center.y + 0.1, "it rose");
+        let (b0, b) = (basis_of(&v.orientation), basis_of(&now.orientation));
+        assert!(near(b.normal, b0.normal) && near(b.right, b0.right));
     }
 
     #[test]
@@ -4653,7 +4980,7 @@ mod volume_tests {
     /// Puts cube 7 at `at` with `planes`, grabs its plate from the origin and holds still
     /// for a frame. Returns the grab ray and the frame after the hold.
     fn hold_cube_at(st: &mut State, at: Vec3) -> (Ray, FrameResult) {
-        st.placements.insert(7, at);
+        st.put_volume(7, at);
         let v = placed(&st.frame(panels(), vec![]), 7);
         let (plate_center, ..) = plate(&v, v3(CUBE, CUBE, CUBE));
         let front = basis_of(&v.orientation).normal;
