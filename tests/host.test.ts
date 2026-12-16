@@ -131,7 +131,7 @@ function frameTop(q: Quad): Vec3 {
   return { x: q.center.x + up.x * d, y: q.center.y + up.y * d, z: q.center.z + up.z * d };
 }
 
-Deno.test("dragging a handle moves one panel along the ray and the apps see nothing", async () => {
+Deno.test("dragging a handle moves one panel with the ray, one to one, and the apps see nothing", async () => {
   const { host, counter, color, first } = await boot();
   const quadOf = (f: Frame, owner: OwnerId) => f.quads.find((q) => q.surface.id === surfaceOf(host, owner).id)!.quad;
   const dist = (a: Vec3, b: Vec3) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
@@ -165,19 +165,9 @@ Deno.test("dragging a handle moves one panel along the ray and the apps see noth
     y: now.center.y + upNow.y * above,
     z: now.center.z + upNow.z * above,
   };
-  // The compositor amplifies the turn: the grabbed point swings past the ray, in the same
-  // direction, and with a still hand stays at the distance it was grabbed.
-  const angle = (a: Vec3, b: Vec3) => {
-    const [ua, ub] = [unit(a), unit(b)];
-    return Math.acos(Math.min(1, ua.x * ub.x + ua.y * ub.y + ua.z * ub.z));
-  };
-  assert(angle(grab.direction, grabbed) > angle(grab.direction, to.direction) + 0.01, "swung past the ray");
-  assert(
-    Math.abs(angle(grab.direction, grabbed) - angle(grab.direction, to.direction) - angle(to.direction, grabbed)) <
-      1e-3,
-    "in the same direction as the ray turned",
-  );
-  assert(Math.abs(Math.hypot(grabbed.x, grabbed.y, grabbed.z) - range) < 1e-3, "at the distance it was grabbed");
+  // One to one: the grabbed point is on the new ray, at the distance it was grabbed.
+  const onRay = unit(to.direction);
+  assert(near(grabbed, { x: onRay.x * range, y: onRay.y * range, z: onRay.z * range }), "on the ray");
   assertEquals(quadOf(moved, color).center, colorBefore.center, "the other panel stayed put");
   assertEquals([surfaceOf(host, counter).version, surfaceOf(host, color).version], versions, "no app saw input");
 

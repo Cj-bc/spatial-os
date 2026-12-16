@@ -13,11 +13,14 @@ interface types {
         y: f32,
     }
 
-    /// Reference-space input from the hardware backend, in arrival order.
+    /// Reference-space input from the hardware backend, in arrival order. `grip` is
+    /// where a hand or controller is and how it is turned, as a thing held in it would
+    /// be: none for a pointer that has only a ray, such as a mouse.
     record spatial-event {
         pointer-id: u32,
         phase: pointer-phase,
         target-ray: option<ray>,
+        grip: option<pose>,
     }
 
     /// Surfaces and volumes share one ID space, and no ID is ever reused.
@@ -25,6 +28,9 @@ interface types {
 
     /// Unit quaternion. Rotates a panel about its center.
     record quat { x: f32, y: f32, z: f32, w: f32 }
+
+    /// Where something is and how it is turned.
+    record pose { position: vec3, orientation: quat }
 
     /// Panel in reference space. Before `orientation` is applied it faces +Z, with
     /// width along +X and height along +Y. The surface's top-left pixel is at the
