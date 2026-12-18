@@ -4,6 +4,21 @@ $ErrorActionPreference = 'Stop'
 $output = "$root/build/godot-web"
 New-Item -Type Directory -Force $output | Out-Null
 Copy-Item "$project/web_guest.js" $output
+# WebXR supplies joint poses but cannot query Meta's OpenXR runtime mesh.
+# Package Meta's generic-hand models at build time so no CDN is needed in XR.
+$hands = "$cache/webxr-hands.tgz"
+if (!(Test-Path $hands)) {
+    Invoke-WebRequest 'https://registry.npmjs.org/@webxr-input-profiles/assets/-/assets-1.0.20.tgz' -OutFile "$hands.part"
+    Move-Item -LiteralPath "$hands.part" -Destination $hands
+}
+if ((Get-FileHash $hands).Hash -ne '30DF2A2268220FC0D0E034BED1550AABDD7A2500573C5216F64FC70D59C3D91E') {
+    throw "Unexpected SHA256 for $hands"
+}
+New-Item -Type Directory -Force "$project/web_hands" | Out-Null
+tar -xzf $hands -C $cache package/LICENSE.md package/dist/profiles/generic-hand
+if ($LASTEXITCODE) { throw "Cannot extract $hands" }
+Copy-Item "$cache/package/dist/profiles/generic-hand/*.glb" "$project/web_hands/"
+Copy-Item "$cache/package/LICENSE.md" "$output/webxr-hands-license.txt"
 & $Editor --headless --xr-mode off --path $project --import
 if ($LASTEXITCODE) { throw 'Godot Web import failed' }
 & $Editor --headless --xr-mode off --path $project --export-release Web "$output/index.html"

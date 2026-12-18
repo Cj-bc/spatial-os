@@ -4,6 +4,8 @@ Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR
 
 ## Web preview
 
+The native Quest host gets its hand mesh from the OpenXR runtime. WebXR exposes joints, so the Web export bundles Meta's [generic-hand models](https://developers.meta.com/vr/documentation/web/webxr-hands/) from `@webxr-input-profiles/assets` 1.0.20 and includes the package license as `webxr-hands-license.txt`. Both hosts use `hand.gdshader`.
+
 Open the HTTPS `/godot/` preview in Quest Browser. Choose **Enter VR** for a virtual background or **Enter AR** for passthrough. Each button appears only if the browser reports support for that session. Allow the browser's XR permission request. Aim with either controller or a tracked hand and use the trigger or pinch to select, drag or resize. Hand input requires browser support for tracked hand rays. Exit via the headset's browser controls to return to the flat view.
 
 For desktop mouse input, download and extract the `godot-web` artifact from GitHub Actions. From the directory containing `index.html`, run `python -m http.server 8000 --bind 127.0.0.1` and open <http://127.0.0.1:8000/> in a WebGL 2 browser. This build uses the browser's WebAssembly runtime.
