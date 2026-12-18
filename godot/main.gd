@@ -29,12 +29,15 @@ func _ready():
 		desktop_camera.environment = $Camera.environment
 		add_child(desktop_camera)
 		desktop_camera.make_current()
-		mouse = SideInput.make_controller(self, "right_hand", "aim", 2)
+		# The WebXR right-hand tracker can appear while the page is open.
+		mouse = SideInput.make_controller(self, "mouse", "aim", 2)
 		var pointer = mouse.get_node("Pointer")
 		pointer.active_button_action = "trigger_click"
 		pointer.show_laser = XRToolsFunctionPointer.LaserShow.HIDE
 		pointer.enabled = true
 		pointer.visible = true
+		if OS.has_feature("web"):
+			add_child(preload("res://webxr.gd").new())
 	var layout := {
 		"counter": Vector3(-0.34, 0.12, -1.55),
 		"color": Vector3(0.34, 0.12, -1.55),
@@ -98,8 +101,8 @@ func _controller(side: String, id: int):
 			_place_workspace()
 	)
 
-func _input(event):
-	if not mouse:
+func _unhandled_input(event):
+	if not mouse or get_viewport().use_xr:
 		return
 	# Simulate the aim pose and trigger only. XR Tools owns picking on both paths.
 	if event is InputEventMouseMotion or event is InputEventMouseButton:
