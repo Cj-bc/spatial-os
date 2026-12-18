@@ -42,12 +42,12 @@ if ($loader.Contains("$add;$remove")) {
 
 # Godot 4.8 exposes neither XRSessionInit.depthSensing nor the frame-local
 # browser texture in GDScript. Hook only the exported engine's session and
-# depth/stencil clear, without replacing WebGL methods on the page.
+# array texture binding, without replacing WebGL methods on the page.
 $request = 'navigator.xr.requestSession(session_mode,session_init)'
-$clear = '_emscripten_glClear=x0=>GLctx.clear(x0)'
-if (!$loader.Contains($request) -or !$loader.Contains($clear)) {
+$bind = 'GLctx.bindTexture(target,GL.textures[texture])'
+if (!$loader.Contains($request) -or !$loader.Contains($bind)) {
     throw 'Review WebXR depth hooks in the updated Godot template'
 }
-$loader = $loader.Replace($request, 'window.SpatialDepth.request(session_mode,session_init)')
-$loader = $loader.Replace($clear, '_emscripten_glClear=x0=>{GLctx.clear(x0);if(x0===(GLctx.DEPTH_BUFFER_BIT|GLctx.STENCIL_BUFFER_BIT))window.SpatialDepth.draw(GodotWebXR,GLctx)}')
+$loader = $loader.Replace($request, 'window.SpatialDepth.request(session_mode,session_init,GodotWebXR)')
+$loader = $loader.Replace($bind, 'GLctx.bindTexture(target,target===GLctx.TEXTURE_2D_ARRAY?window.SpatialDepth.resolve(texture,GL.textures[texture]):GL.textures[texture])')
 Set-Content "$output/index.js" $loader -NoNewline -Encoding utf8NoBOM

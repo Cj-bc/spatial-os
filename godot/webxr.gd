@@ -9,6 +9,9 @@ var status := Label.new()
 var sides := []
 var hands := []
 var place_pending := false
+var depth_texture: Texture2DArray
+var depth_bridge
+var depth_handle := 0
 
 func _ready():
 	origin = get_parent()
@@ -47,8 +50,12 @@ func _enter(mode: String):
 	xr.optional_features = "local-floor, hand-tracking"
 	if mode == "immersive-ar":
 		xr.optional_features += ", depth-sensing"
-		var camera := origin.get_node("Camera") as Camera3D
-		JavaScriptBridge.get_interface("SpatialDepth").configure(camera.near, camera.far)
+		if not depth_texture:
+			var blank := Image.create(1, 1, false, Image.FORMAT_R8)
+			depth_texture = Texture2DArray.new()
+			depth_texture.create_from_images([blank, blank])
+			depth_handle = RenderingServer.texture_get_native_handle(depth_texture.get_rid())
+			RenderingServer.global_shader_parameter_set("web_depth_texture", depth_texture)
 	xr.requested_reference_space_types = "local-floor, local"
 	if not xr.initialize():
 		_failed("WebXR unavailable")
@@ -59,6 +66,8 @@ func _failed(message: String):
 	bar.show()
 
 func _started():
+	if xr.session_mode == "immersive-ar":
+		depth_bridge = JavaScriptBridge.get_interface("SpatialDepth")
 	var pointer = origin.mouse.get_node("Pointer")
 	origin.mouse.button_released.emit("trigger_click")
 	pointer.enabled = false
@@ -84,7 +93,15 @@ func _started():
 	set_process(true)
 	print("Spatial OS: WebXR started ", xr.session_mode)
 
+func _set_depth(views):
+	var missing := Vector3(0, 0, -1)
+	RenderingServer.global_shader_parameter_set("web_depth_left", Vector3(views[0], views[1], views[2]) if views else missing)
+	RenderingServer.global_shader_parameter_set("web_depth_right", Vector3(views[3], views[4], views[5]) if views else missing)
+	RenderingServer.global_shader_parameter_set("web_depth_flip", views != null and views[6] != 0)
+
 func _process(_delta):
+	if depth_bridge:
+		_set_depth(depth_bridge.update(depth_handle))
 	if place_pending:
 		var head := XRServer.get_tracker("head") as XRPositionalTracker
 		var pose := head.get_pose("default") if head else null
@@ -117,6 +134,8 @@ func _select(id: int, down: bool):
 
 func _ended():
 	set_process(false)
+	depth_bridge = null
+	_set_depth(null)
 	for input in sides:
 		input.update_source(null, false)
 		input.touch.queue_free()
