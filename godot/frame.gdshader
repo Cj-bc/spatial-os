@@ -2,6 +2,7 @@ shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, shadows_disabled;
 
 uniform vec2 extent;
+uniform float arm;
 uniform bool plate;
 uniform float focus;
 uniform float held;
@@ -19,7 +20,7 @@ void fragment() {
 	float d = rounded_box(p, h - 0.004, 0.025);
 	float aa = max(fwidth(d), 0.0005);
 	float near = 1.0 - smoothstep(0.04, 0.22, distance(cursor, p));
-	vec2 end = smoothstep(vec2(0.0), vec2(0.012), abs(p) - h + min(h * 0.6, vec2(0.09)));
+	vec2 end = smoothstep(vec2(0.0), vec2(0.012), abs(p) - h + vec2(arm));
 	float corner = end.x * end.y;
 	float width = mix(0.004, 0.011, corner * (0.38 + 0.62 * near));
 	float stroke = 1.0 - smoothstep(width * 0.5, width * 0.5 + aa, abs(d + width * 0.5));
