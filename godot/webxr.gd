@@ -73,7 +73,7 @@ func _started():
 		input.set_process(false)
 		sides.append(input)
 		input.wrist_tracker = "/user/hand_tracker/" + side
-		var hand := preload("res://web_hand.gd").new()
+		var hand := preload("res://web_hand.gd").new(side)
 		origin.add_child(hand)
 		hands.append(hand)
 	place_pending = true
