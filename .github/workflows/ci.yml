@@ -293,7 +293,7 @@ jobs:
             const marker = '<!-- spatial-os-preview -->';
             const body = [
               marker,
-              `[Godot preview (mouse)](${new URL('/godot/', process.env.PREVIEW_URL)})`,
+              `[Godot preview (WebXR and mouse)](${new URL('/godot/', process.env.PREVIEW_URL)})`,
               '',
               `[TypeScript preview (WebXR)](${process.env.PREVIEW_URL})`,
               '',

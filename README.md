@@ -87,9 +87,9 @@ Apps are drawn at the size they asked for (256×256 for the apps here) and scale
 
 `.github/workflows/ci.yml` builds the dev image and runs `cargo test --workspace`, `deno task build`, `deno task check` and `deno task test` inside it (the build comes first because it generates `web/gen` and `tests/gen`), so the toolchain stays out of the runner. The image layers and the cargo and Deno caches are cached between runs. That job has no secrets; it hands `dist/` on as an artifact.
 
-The separate `godot-web` job exports the [Godot mouse preview](godot/README.md#web-preview), boots all four apps in headless Chrome and publishes the `godot-web` artifact for 14 days. Download it from the Actions run summary and serve the extracted directory over HTTP. Use **Actions → CI → Run workflow** for a build without deployment.
+The separate `godot-web` job exports the [Godot WebXR preview](godot/README.md#web-preview), boots all four apps in headless Chrome and publishes the `godot-web` artifact for 14 days. Download it from the Actions run summary and serve the extracted directory over HTTP. Use **Actions → CI → Run workflow** for a build without deployment.
 
-CI also packages and tests a compressed copy for Cloudflare. Open **Godot preview (mouse)** in the PR comment or visit `/godot/` on the deployed site. The root URL still serves the TypeScript WebXR host. Both deployments wait for both browser builds.
+CI also packages and tests a compressed copy for Cloudflare. Open **Godot preview (WebXR and mouse)** in the PR comment or visit `/godot/` on the deployed site. The root URL still serves the TypeScript WebXR host. Both deployments wait for both browser builds.
 
 - A push to `main` runs `deno task deploy` in the `deploy` job, which deploys to production.
 - A pull request from this repository runs `deno task preview` in the `preview` job, which uploads a Worker version without deploying it, under the alias `pr-<number>`. The workflow posts the alias URL as a comment on the pull request and updates that comment on later pushes. The URL is the same for the life of the pull request.

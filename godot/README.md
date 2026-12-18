@@ -4,7 +4,9 @@ Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR
 
 ## Web preview
 
-Download and extract the `godot-web` artifact from GitHub Actions. From the directory containing `index.html`, run `python -m http.server 8000 --bind 127.0.0.1` and open <http://127.0.0.1:8000/> in a WebGL 2 browser. This build uses mouse input and the browser's WebAssembly runtime. Use the TypeScript host for WebXR.
+Open the HTTPS `/godot/` preview in Quest Browser. Choose **Enter VR** for a virtual background or **Enter AR** for passthrough. Each button appears only if the browser reports support for that session. Allow the browser's XR permission request. Aim with either controller or a tracked hand and use the trigger or pinch to select, drag or resize. Hand input requires browser support for tracked hand rays. Exit via the headset's browser controls to return to the flat view.
+
+For desktop mouse input, download and extract the `godot-web` artifact from GitHub Actions. From the directory containing `index.html`, run `python -m http.server 8000 --bind 127.0.0.1` and open <http://127.0.0.1:8000/> in a WebGL 2 browser. This build uses the browser's WebAssembly runtime.
 
 To reproduce the export locally, install Godot 4.8 with its matching Web export templates and PowerShell 7. Run `deno task build` in the development container to compile the guests, then run the following from the repository root on the host.
 
@@ -60,7 +62,7 @@ Aim either controller and press the trigger over **+**, a color button or a cube
 godot_console --headless --xr-mode off --path godot --script res://test.gd
 ```
 
-Expect eleven true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It simulates passthrough startup, interruption, recovery and shutdown. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
+Expect twelve true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks pointer alignment near both outer edges, panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It simulates passthrough startup, interruption, recovery and shutdown. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
 
 Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by its plate.
 
