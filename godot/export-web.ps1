@@ -4,6 +4,7 @@ $ErrorActionPreference = 'Stop'
 $output = "$root/build/godot-web"
 New-Item -Type Directory -Force $output | Out-Null
 Copy-Item "$project/web_guest.js" $output
+Copy-Item "$project/web_depth.js" $output
 # WebXR supplies joint poses but cannot query Meta's OpenXR runtime mesh.
 # Package Meta's generic-hand models at build time so no CDN is needed in XR.
 $hands = "$cache/webxr-hands.tgz"
@@ -35,7 +36,18 @@ $add = 'evt.added.forEach(GodotWebXR.addInputSource)'
 $remove = 'evt.removed.forEach(GodotWebXR.removeInputSource)'
 if ($loader.Contains("$add;$remove")) {
     $loader = $loader.Replace("$add;$remove", "$remove;$add")
-    Set-Content "$output/index.js" $loader -NoNewline -Encoding utf8NoBOM
 } elseif (!$loader.Contains("$remove;$add")) {
     throw 'Review WebXR input replacement order in the updated Godot template'
 }
+
+# Godot 4.8 exposes neither XRSessionInit.depthSensing nor the frame-local
+# browser texture in GDScript. Hook only the exported engine's session and
+# depth/stencil clear, without replacing WebGL methods on the page.
+$request = 'navigator.xr.requestSession(session_mode,session_init)'
+$clear = '_emscripten_glClear=x0=>GLctx.clear(x0)'
+if (!$loader.Contains($request) -or !$loader.Contains($clear)) {
+    throw 'Review WebXR depth hooks in the updated Godot template'
+}
+$loader = $loader.Replace($request, 'window.SpatialDepth.request(session_mode,session_init)')
+$loader = $loader.Replace($clear, '_emscripten_glClear=x0=>{GLctx.clear(x0);if(x0===(GLctx.DEPTH_BUFFER_BIT|GLctx.STENCIL_BUFFER_BIT))window.SpatialDepth.draw(GodotWebXR,GLctx)}')
+Set-Content "$output/index.js" $loader -NoNewline -Encoding utf8NoBOM

@@ -45,6 +45,10 @@ func _enter(mode: String):
 	xr.session_mode = mode
 	xr.required_features = "local"
 	xr.optional_features = "local-floor, hand-tracking"
+	if mode == "immersive-ar":
+		xr.optional_features += ", depth-sensing"
+		var camera := origin.get_node("Camera") as Camera3D
+		JavaScriptBridge.get_interface("SpatialDepth").configure(camera.near, camera.far)
 	xr.requested_reference_space_types = "local-floor, local"
 	if not xr.initialize():
 		_failed("WebXR unavailable")
