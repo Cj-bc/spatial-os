@@ -2,6 +2,19 @@
 
 Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR runtime. The [Godot Wasm](https://github.com/ashtonmeuser/godot-wasm/releases/tag/v0.5.0-godot-4) Wasmtime archive supplies desktop libraries only. Quest runs the same Wasm files locally via the [Wasmi GDExtension](../native/src/lib.rs). No PC or network connection is needed at runtime.
 
+## Web preview
+
+Download and extract the `godot-web` artifact from GitHub Actions. From the directory containing `index.html`, run `python -m http.server 8000 --bind 127.0.0.1` and open <http://127.0.0.1:8000/> in a WebGL 2 browser. This build uses mouse input and the browser's WebAssembly runtime. Use the TypeScript host for WebXR.
+
+To reproduce the export locally, install Godot 4.8 with its matching Web export templates and PowerShell 7. Run `deno task build` in the development container to compile the guests, then run the following from the repository root on the host.
+
+```powershell
+./godot/export-web.ps1
+node tests/browser/godot-web.mjs
+```
+
+Pass `-Editor <path>` to select the Godot executable. The smoke test uses `google-chrome` or the executable in `CHROME_BIN`. Serve the resulting `build/godot-web/` directory as above.
+
 ## Standalone Quest 3
 
 Use PowerShell 7 on Windows, the repository's spatial-os-dev image, Godot 4.8 with Android export tools configured (JDK 17, Android SDK 36, build tools 36.1.0, debug keystore), and an Android NDK (tested with r27c). Close the editor. From the repository root run the following with ANDROID_NDK_HOME set, or pass `-Ndk <path>`.
