@@ -1,0 +1,156 @@
+extends StaticBody3D
+
+# wit-bindgen 0.64 core ABI for the bundled single-resource apps only.
+const SURFACE = "spatial:system/surfaces@0.1.0."
+const VOLUME = "spatial:system/volumes@0.1.0."
+const CLOCK = "spatial:system/clock@0.1.0."
+const APP = "spatial:system/application@0.1.0#"
+const EVENT = XRToolsPointerEvent.Type
+const PANEL = 0.52
+
+var wasm := Wasm.new()
+var display := MeshInstance3D.new()
+var shape := CollisionShape3D.new()
+var material := StandardMaterial3D.new()
+var pixels: Vector2i
+var image: Image
+var texture: ImageTexture
+var second := -1
+var presses := {}
+
+func start(app: String) -> bool:
+	collision_layer = 1 << 20 # XR Tools pointable
+	collision_mask = 0
+	add_child(display)
+	add_child(shape)
+	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+	display.material_override = material
+	wasm.extensions = []
+	var functions := {}
+	if app == "cube":
+		functions[VOLUME + "[constructor]volume"] = [self, "_volume"]
+		functions[VOLUME + "[method]volume.update"] = [self, "_mesh"]
+		functions[VOLUME + "[method]volume.set-collider"] = [self, "_collider"]
+		functions[VOLUME + "[resource-drop]volume"] = [self, "_drop"]
+	else:
+		functions[SURFACE + "[constructor]window"] = [self, "_window"]
+		functions[SURFACE + "[method]window.update"] = [self, "_update"]
+		functions[SURFACE + "[resource-drop]window"] = [self, "_drop"]
+	if app == "clock":
+		functions[CLOCK + "now"] = [self, "_now"]
+		functions[CLOCK + "utc-offset"] = [self, "_offset"]
+	set_process(app == "clock")
+	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
+	if data.is_empty() or wasm.load(data, {"functions": functions}) != OK:
+		return false
+	wasm.function(APP + "init", [])
+	return display.mesh != null and shape.shape != null
+
+func _drop(_id):
+	queue_free()
+
+func _window(w, h):
+	pixels = Vector2i(w, h)
+	var quad := QuadMesh.new()
+	quad.size = Vector2.ONE * PANEL
+	display.mesh = quad
+	var box := BoxShape3D.new()
+	box.size = Vector3(PANEL, PANEL, 0.01)
+	shape.shape = box
+	return 1
+
+func _bytes(ptr, count) -> PackedByteArray:
+	return wasm.memory.seek(ptr).get_data(count)[1]
+
+func _update(_id, ptr, count):
+	if count != pixels.x * pixels.y * 4:
+		return
+	image = Image.create_from_data(pixels.x, pixels.y, false, Image.FORMAT_RGBA8, _bytes(ptr, count))
+	if texture:
+		texture.update(image)
+	else:
+		texture = ImageTexture.create_from_image(image)
+		material.albedo_texture = texture
+
+func _volume(_x, _y, _z):
+	material.vertex_color_use_as_albedo = true
+	material.vertex_color_is_srgb = true
+	return 1
+
+func _vertices(ptr, count) -> PackedVector3Array:
+	var values := _bytes(ptr, count * 4).to_float32_array()
+	var result := PackedVector3Array()
+	for i in range(0, count, 3):
+		result.append(Vector3(values[i], values[i+1], values[i+2]))
+	return result
+
+func _indices(ptr, count) -> PackedInt32Array:
+	# The guest uses counterclockwise triangles. Godot faces clockwise.
+	var indices := _bytes(ptr, count * 4).to_int32_array()
+	indices.reverse()
+	return indices
+
+func _mesh(_id, p, pn, n, nn, c, cn, i, ni):
+	var arrays := []
+	arrays.resize(Mesh.ARRAY_MAX)
+	arrays[Mesh.ARRAY_VERTEX] = _vertices(p, pn)
+	arrays[Mesh.ARRAY_NORMAL] = _vertices(n, nn)
+	var rgba := _bytes(c, cn)
+	var colors := PackedColorArray()
+	for j in range(0, cn, 4):
+		colors.append(Color8(rgba[j], rgba[j+1], rgba[j+2], rgba[j+3]))
+	arrays[Mesh.ARRAY_COLOR] = colors
+	arrays[Mesh.ARRAY_INDEX] = _indices(i, ni)
+	var mesh := ArrayMesh.new()
+	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	display.mesh = mesh
+
+func _collider(_id, p, pn, i, ni):
+	var vertices := _vertices(p, pn)
+	var faces := PackedVector3Array()
+	for index in _indices(i, ni):
+		faces.append(vertices[index])
+	var collider := ConcavePolygonShape3D.new()
+	collider.set_faces(faces)
+	shape.shape = collider
+
+func _now(ptr):
+	# datetime is an aligned s64 followed by a u32. Match the web clock's resolution.
+	wasm.memory.seek(ptr)
+	wasm.memory.put_64(int(Time.get_unix_time_from_system()))
+	wasm.memory.put_u32(0)
+
+func _offset(_seconds, _ns):
+	return Time.get_time_zone_from_system().bias * 60
+
+func _process(_delta):
+	var now := int(Time.get_unix_time_from_system())
+	if second != now:
+		second = now
+		wasm.function("spatial:system/ticker@0.1.0#tick", [])
+
+func pointer_event(event: XRToolsPointerEvent):
+	var id: int = event.pointer.get_meta("pointer_id")
+	var phase := 0
+	match event.event_type:
+		EVENT.PRESSED:
+			presses[id] = true
+			phase = 1
+		EVENT.RELEASED, EVENT.EXITED:
+			if not presses.erase(id):
+				return
+			phase = 2 if event.event_type == EVENT.RELEASED else 3
+		EVENT.MOVED:
+			if not presses.has(id):
+				return
+		_:
+			return
+	var hit := to_local(event.position)
+	if texture:
+		var uv := Vector2(hit.x, -hit.y) / PANEL + Vector2.ONE * 0.5
+		wasm.function(APP + "on-pointer", [id, phase, uv.x * pixels.x, uv.y * pixels.y])
+	else:
+		var origin := to_local(event.pointer.global_position)
+		var d := origin.direction_to(hit)
+		wasm.function("spatial:system/volume-application@0.1.0#on-volume-pointer",
+				[id, phase, origin.x, origin.y, origin.z, d.x, d.y, d.z, 1, hit.x, hit.y, hit.z])
