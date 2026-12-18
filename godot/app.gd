@@ -8,7 +8,7 @@ const APP = "spatial:system/application@0.1.0#"
 const EVENT = XRToolsPointerEvent.Type
 const PANEL = 0.52
 
-var wasm := Wasm.new()
+var wasm
 var display := MeshInstance3D.new()
 var shape := CollisionShape3D.new()
 var material := StandardMaterial3D.new()
@@ -25,6 +25,25 @@ func start(app: String) -> bool:
 	add_child(shape)
 	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	display.material_override = material
+	set_process(app == "clock")
+	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
+	if data.is_empty():
+		return false
+	# Only one of the two extension classes exists on each platform.
+	if OS.has_feature("android"):
+		wasm = ClassDB.instantiate("SpatialGuest")
+		if not wasm or not wasm.open(data, app, self):
+			return false
+	else:
+		wasm = ClassDB.instantiate("Wasm")
+		if not wasm or not _load_desktop(data, app):
+			return false
+	wasm.function(APP + "init", [])
+	if display.mesh and shape.shape:
+		print("Spatial OS: %s ready" % app)
+	return display.mesh != null and shape.shape != null
+
+func _load_desktop(data: PackedByteArray, app: String) -> bool:
 	wasm.extensions = []
 	var functions := {}
 	if app == "cube":
@@ -39,12 +58,7 @@ func start(app: String) -> bool:
 	if app == "clock":
 		functions[CLOCK + "now"] = [self, "_now"]
 		functions[CLOCK + "utc-offset"] = [self, "_offset"]
-	set_process(app == "clock")
-	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
-	if data.is_empty() or wasm.load(data, {"functions": functions}) != OK:
-		return false
-	wasm.function(APP + "init", [])
-	return display.mesh != null and shape.shape != null
+	return wasm.load(data, {"functions": functions}) == OK
 
 func _drop(_id):
 	queue_free()
@@ -63,9 +77,12 @@ func _bytes(ptr, count) -> PackedByteArray:
 	return wasm.memory.seek(ptr).get_data(count)[1]
 
 func _update(_id, ptr, count):
-	if count != pixels.x * pixels.y * 4:
+	_draw_pixels(_bytes(ptr, count))
+
+func _draw_pixels(rgba: PackedByteArray):
+	if rgba.size() != pixels.x * pixels.y * 4:
 		return
-	image = Image.create_from_data(pixels.x, pixels.y, false, Image.FORMAT_RGBA8, _bytes(ptr, count))
+	image = Image.create_from_data(pixels.x, pixels.y, false, Image.FORMAT_RGBA8, rgba)
 	if texture:
 		texture.update(image)
 	else:
@@ -77,38 +94,44 @@ func _volume(_x, _y, _z):
 	material.vertex_color_is_srgb = true
 	return 1
 
-func _vertices(ptr, count) -> PackedVector3Array:
-	var values := _bytes(ptr, count * 4).to_float32_array()
+func _vertices(data: PackedByteArray) -> PackedVector3Array:
+	var values := data.to_float32_array()
 	var result := PackedVector3Array()
-	for i in range(0, count, 3):
+	for i in range(0, values.size(), 3):
 		result.append(Vector3(values[i], values[i+1], values[i+2]))
 	return result
 
-func _indices(ptr, count) -> PackedInt32Array:
+func _indices(data: PackedByteArray) -> PackedInt32Array:
 	# The guest uses counterclockwise triangles. Godot faces clockwise.
-	var indices := _bytes(ptr, count * 4).to_int32_array()
+	var indices := data.to_int32_array()
 	indices.reverse()
 	return indices
 
 func _mesh(_id, p, pn, n, nn, c, cn, i, ni):
+	_draw_mesh(_bytes(p, pn * 4), _bytes(n, nn * 4), _bytes(c, cn), _bytes(i, ni * 4))
+
+func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i: PackedByteArray):
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = _vertices(p, pn)
-	arrays[Mesh.ARRAY_NORMAL] = _vertices(n, nn)
-	var rgba := _bytes(c, cn)
+	arrays[Mesh.ARRAY_VERTEX] = _vertices(p)
+	arrays[Mesh.ARRAY_NORMAL] = _vertices(n)
+
 	var colors := PackedColorArray()
-	for j in range(0, cn, 4):
+	for j in range(0, rgba.size(), 4):
 		colors.append(Color8(rgba[j], rgba[j+1], rgba[j+2], rgba[j+3]))
 	arrays[Mesh.ARRAY_COLOR] = colors
-	arrays[Mesh.ARRAY_INDEX] = _indices(i, ni)
+	arrays[Mesh.ARRAY_INDEX] = _indices(i)
 	var mesh := ArrayMesh.new()
 	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
 	display.mesh = mesh
 
 func _collider(_id, p, pn, i, ni):
-	var vertices := _vertices(p, pn)
+	_set_collider(_bytes(p, pn * 4), _bytes(i, ni * 4))
+
+func _set_collider(p: PackedByteArray, i: PackedByteArray):
+	var vertices := _vertices(p)
 	var faces := PackedVector3Array()
-	for index in _indices(i, ni):
+	for index in _indices(i):
 		faces.append(vertices[index])
 	var collider := ConcavePolygonShape3D.new()
 	collider.set_faces(faces)
