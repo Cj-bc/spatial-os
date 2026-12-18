@@ -163,11 +163,22 @@ jobs:
           path: build/godot-web/
           if-no-files-found: error
           retention-days: 14
+      - name: Package and boot the Cloudflare copy under /godot/
+        run: |
+          node scripts/package-godot-web.mjs
+          node tests/browser/godot-web.mjs --site
+      - name: Upload compressed static assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: godot-site
+          path: build/godot-site/
+          if-no-files-found: error
+          retention-days: 1
 
   # The Cloudflare secrets live in the "deploy" environment. Only the two jobs below name
-  # that environment, and each runs nothing but wrangler on the dist/ built above.
+  # that environment. Package and test both hosts before entering it.
   deploy:
-    needs: build
+    needs: [build, godot-web]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -182,6 +193,10 @@ jobs:
         with:
           name: dist
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: godot-site
+          path: dist/godot
 
       # The same Deno binary the dev image copies in. Keep the version in step with
       # DENO_VERSION in the Containerfile.
@@ -203,7 +218,7 @@ jobs:
   # Fork PRs get no secrets. Dependabot PRs get a separate secret store that does not
   # hold these, so they are skipped too.
   preview:
-    needs: build
+    needs: [build, godot-web]
     if: >-
       github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
@@ -222,6 +237,10 @@ jobs:
         with:
           name: dist
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: godot-site
+          path: dist/godot
 
       - name: Install Deno
         run: |
@@ -274,7 +293,9 @@ jobs:
             const marker = '<!-- spatial-os-preview -->';
             const body = [
               marker,
-              `Preview: ${process.env.PREVIEW_URL}`,
+              `[Godot preview (mouse)](${new URL('/godot/', process.env.PREVIEW_URL)})`,
+              '',
+              `[TypeScript preview (WebXR)](${process.env.PREVIEW_URL})`,
               '',
               `Built from ${process.env.HEAD_SHA.slice(0, 7)}. The URL stays the same for this pull request and points at the latest push.`,
             ].join('\n');
