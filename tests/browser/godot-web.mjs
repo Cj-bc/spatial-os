@@ -7,7 +7,9 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 
-const dir = "build/godot-web";
+const deployed = process.argv.includes("--site");
+const dir = deployed ? "build/godot-site" : "build/godot-web";
+const base = deployed ? "/godot/" : "/";
 const files = new Set(readdirSync(dir));
 const types = {
   ".html": "text/html",
@@ -16,7 +18,9 @@ const types = {
   ".png": "image/png",
 };
 const server = createServer((req, res) => {
-  const name = new URL(req.url, "http://localhost").pathname.slice(1) || "index.html";
+  const path = new URL(req.url, "http://localhost").pathname;
+  if (!path.startsWith(base)) return res.writeHead(404).end();
+  const name = path.slice(base.length) || "index.html";
   if (!files.has(name)) return res.writeHead(404).end();
   res.setHeader("Content-Type", types[extname(name)] ?? "application/octet-stream");
   createReadStream(join(dir, name)).pipe(res);
@@ -27,7 +31,7 @@ const profile = mkdtempSync(join(tmpdir(), "spatial-web-"));
 const browser = spawn(process.env.CHROME_BIN || "google-chrome", [
   "--headless=new", "--enable-logging=stderr", "--use-angle=swiftshader",
   "--enable-unsafe-swiftshader", "--no-first-run", "--user-data-dir=" + profile,
-  "http://127.0.0.1:" + server.address().port + "/",
+  "http://127.0.0.1:" + server.address().port + base,
 ], { windowsHide: true });
 const pending = new Set(["counter", "clock", "color", "cube"]);
 let output = "";
