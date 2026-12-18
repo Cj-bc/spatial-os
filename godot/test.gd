@@ -1,5 +1,22 @@
 extends SceneTree
 
+class DepthProvider:
+	var started := false
+
+	func is_environment_depth_supported():
+		return true
+
+	func is_environment_depth_started():
+		return started
+
+	func start_environment_depth():
+		assert(not started)
+		started = true
+
+	func stop_environment_depth():
+		assert(started)
+		started = false
+
 class RoomLayer:
 	const LAYER_PURPOSE_RECONSTRUCTION = 0
 	const PASSTHROUGH_ERROR_RESTORED = 2
@@ -16,22 +33,31 @@ func check_background(origin) -> bool:
 	var layer := RoomLayer.new()
 	var fallback := not root.transparent_bg and env.background_mode == Environment.BG_SKY
 	origin.passthrough = layer
+	var depth := DepthProvider.new()
+	origin.depth_provider = depth
+	origin.depth_node = Node3D.new()
+	origin.depth_node.hide()
+	origin.get_node("Camera").add_child(origin.depth_node)
 	origin.set_process(true)
 	layer.started = true
 	await process_frame
 	await process_frame
 	var visible := root.transparent_bg and env.background_mode == Environment.BG_CLEAR_COLOR
+	origin._scene_permission_result(origin.SCENE_PERMISSION, false)
+	var denied: bool = root.transparent_bg and not depth.started and not origin.depth_node.visible
+	origin._scene_permission_result(origin.SCENE_PERMISSION, true)
+	var occluding: bool = depth.started and origin.depth_node.visible
 	origin._passthrough_changed(1)
 	await process_frame
-	var interrupted := not root.transparent_bg and env.background_mode == Environment.BG_SKY
+	var interrupted := not root.transparent_bg and env.background_mode == Environment.BG_SKY and not depth.started
 	origin._passthrough_changed(RoomLayer.PASSTHROUGH_ERROR_RESTORED)
 	await process_frame
-	var resumed := root.transparent_bg and env.background_mode == Environment.BG_CLEAR_COLOR
+	var resumed := root.transparent_bg and env.background_mode == Environment.BG_CLEAR_COLOR and depth.started
 	layer.started = false
 	await process_frame
 	origin.set_process(false)
 	origin.passthrough = null
-	return fallback and visible and interrupted and resumed and not root.transparent_bg
+	return fallback and visible and denied and occluding and interrupted and resumed and not root.transparent_bg and not depth.started
 
 func _initialize():
 	create_timer(8).timeout.connect(func(): quit(1))

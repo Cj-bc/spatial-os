@@ -21,6 +21,7 @@ renderer/rendering_method.web="gl_compatibility"
 openxr/enabled=true
 openxr/environment_blend_mode.android=2
 openxr/extensions/meta/passthrough=true
+openxr/extensions/meta/environment_depth=true
 shaders/enabled=true
 openxr/extensions/eye_gaze_interaction=false
 openxr/foveation_eye_tracked=false
