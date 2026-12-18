@@ -22,6 +22,34 @@ float depth_tap(vec2 uv, vec3 projection, float distance_m, float fade) {
 	return clamp(1.0 + (biased - distance_m) / fade, 0.0, 1.0);
 }
 
+// Mirrored pairs keep the footprint centered. Stagger both coordinates so
+// a straight edge doesn't cross several samples at once and skip fade steps.
+const vec2 OFFSETS[7] = {
+	vec2(0.26, 0.04), vec2(-0.42, 0.24), vec2(0.10, -0.55),
+	vec2(0.35, 0.66), vec2(-0.70, -0.16), vec2(0.84, -0.39), vec2(-0.53, 0.81)
+};
+
+// Mobile renders into RGB10_A2. Distribute the rounding error over a
+// stationary 4x4 Bayer tile so the headset compositor sees six intermediate
+// averages without temporal flicker. WebGL has enough alpha bits directly.
+const float BAYER[16] = {
+	0.0, 8.0, 2.0, 10.0,
+	12.0, 4.0, 14.0, 6.0,
+	3.0, 11.0, 1.0, 9.0,
+	15.0, 7.0, 13.0, 5.0
+};
+
+float fade_level(float visibility, vec2 screen) {
+	float level = floor(visibility * 7.0 + 0.5) / 7.0;
+#if CURRENT_RENDERER == RENDERER_MOBILE
+	ivec2 pixel = ivec2(mod(screen, 4.0));
+	float threshold = (BAYER[pixel.y * 4 + pixel.x] + 0.5) / 16.0;
+	return floor(level * 3.0 + threshold) / 3.0;
+#else
+	return level;
+#endif
+}
+
 float visibility_at(vec3 position, mat4 camera, int eye, vec2 screen, vec2 viewport) {
 	vec3 projection;
 	vec2 uv;
@@ -47,20 +75,16 @@ float visibility_at(vec3 position, mat4 camera, int eye, vec2 screen, vec2 viewp
 	projection = vec3(a, rz.w + a * rw.w, float(eye));
 	distance_m = clip.w;
 #endif
-	float fade = 0.04 + 0.04 * distance_m;
-	vec2 radius = 12.0 / viewport;
-	float sum = 2.0 * depth_tap(uv, projection, distance_m, fade);
-	for (int i = 0; i < 4; i++) {
-		vec2 axis = vec2(1.0, 0.0);
-		if (i == 1) axis = vec2(0.0, 1.0);
-		if (i == 2) axis = vec2(-1.0, 0.0);
-		if (i == 3) axis = vec2(0.0, -1.0);
-		vec2 diagonal = (axis + vec2(-axis.y, axis.x)) * 0.707107;
-		sum += depth_tap(uv + axis * radius, projection, distance_m, fade);
-		sum += depth_tap(uv + axis * radius * 0.5, projection, distance_m, fade);
-		sum += depth_tap(uv + diagonal * radius, projection, distance_m, fade);
+	float fade = 0.06 + 0.06 * distance_m;
+	vec2 radius = 18.0 / viewport;
+	float sum = 0.0;
+	for (int i = 0; i < 7; i++) {
+		vec2 offset = OFFSETS[i] * radius;
+		sum += depth_tap(uv + offset, projection, distance_m, fade);
+		sum += depth_tap(uv - offset, projection, distance_m, fade);
 	}
-	return sum / 14.0;
+	// Seven intervals give six intermediate opacities plus hidden and visible.
+	return fade_level(sum / 14.0, screen);
 }
 
 #define REAL_VISIBILITY visibility_at(VERTEX, INV_VIEW_MATRIX, int(VIEW_INDEX), FRAGCOORD.xy, VIEWPORT_SIZE)
