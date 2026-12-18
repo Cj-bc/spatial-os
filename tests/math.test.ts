@@ -4,6 +4,7 @@ import {
   canvasScreen,
   corners,
   LOOP,
+  opaqueFirst,
   pixelRay,
   planeFromXR,
   quatFromAxes,
@@ -116,7 +117,8 @@ Deno.test("an XR floor faces up", () => {
 
 Deno.test("XR plane kinds come from the semantic label, or failing that from the orientation", () => {
   const m = pose({ x: 1, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 }, { x: 0, y: 0, z: 0 });
-  const kind = (o: "horizontal" | "vertical" | undefined, label?: string) => planeFromXR(m, rect(0, 1, 0, 1), o, label).kind;
+  const kind = (o: "horizontal" | "vertical" | undefined, label?: string) =>
+    planeFromXR(m, rect(0, 1, 0, 1), o, label).kind;
   assertEquals(kind("vertical", "wall"), "wall");
   assertEquals(kind("horizontal", "ceiling"), "ceiling");
   assertEquals(kind("vertical", "door"), "other", "a labelled door is not a wall");
@@ -141,4 +143,20 @@ Deno.test("the canvas screen is the rectangle the camera's pixel rays cross one 
     assertAlmostEquals(at.y, s.center.y + (0.5 - y / h) * s.height, 1e-9);
   }
   assertEquals([s.pixelWidth, s.pixelHeight], [w, h]);
+});
+
+Deno.test("see-through triangles of a mesh go after the opaque ones, each kept in order", () => {
+  // Five vertices; vertex 3 is see-through, so the triangles that use it are too.
+  const colors = new Uint8Array([
+    ...[255, 0, 0, 255],
+    ...[0, 255, 0, 255],
+    ...[0, 0, 255, 255],
+    ...[0, 0, 0, 100],
+    ...[9, 9, 9, 255],
+  ]);
+  const indices = new Uint32Array([0, 1, 3, 0, 1, 2, 1, 3, 4, 2, 1, 4]);
+  const { sorted, opaque } = opaqueFirst(indices, colors);
+  assertEquals(opaque, 6);
+  assertEquals([...sorted], [0, 1, 2, 2, 1, 4, 0, 1, 3, 1, 3, 4]);
+  assertEquals(opaqueFirst(new Uint32Array(), new Uint8Array()).opaque, 0);
 });

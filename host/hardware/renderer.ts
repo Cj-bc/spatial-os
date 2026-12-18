@@ -3,7 +3,7 @@
 import type { Frame } from "../runtime/host.ts";
 import type { SurfaceId, VolumeId } from "../surfaces/registry.ts";
 import type { Decoration } from "../runtime/types.ts";
-import { axes } from "./math.ts";
+import { axes, opaqueFirst } from "./math.ts";
 
 export type Mat4 = Float32Array;
 
@@ -146,7 +146,7 @@ void main() { color = occlude(texture(surface, uv)); }`;
 
 // A volume's mesh, scaled, turned by its placement's quaternion and moved to its center, lit
 // by one fixed light from above so its faces read as solid. The scale is the same along every
-// axis, so the normals only need turning.
+// axis, so the normals only need turning. A zero normal stays zero and marks a vertex unlit.
 const MESH_VS = `#version 300 es
 in vec3 position;
 in vec3 normal;
@@ -174,9 +174,12 @@ in vec3 vNormal;
 in vec4 vColor;
 out vec4 color;
 void main() {
-  vec3 n = normalize(vNormal);
-  float light = 0.4 + 0.6 * max(dot(n, normalize(vec3(0.3, 1.0, 0.5))), 0.0);
-  color = occlude(vec4(vColor.rgb * light, vColor.a));
+  // Unlit vertices glow in their own color whichever way they face.
+  float light = dot(vNormal, vNormal) < 1e-12
+    ? 1.0
+    : 0.4 + 0.6 * max(dot(normalize(vNormal), normalize(vec3(0.3, 1.0, 0.5))), 0.0);
+  // Premultiplied, as the see-through pass blends it and passthrough composites it.
+  color = occlude(vec4(vColor.rgb * light * vColor.a, vColor.a));
 }`;
 
 const LINE_VS = `#version 300 es
@@ -313,9 +316,13 @@ export class Renderer {
   #mesh: WebGLProgram;
   #decoration: WebGLProgram;
   #textures = new Map<SurfaceId, { texture: WebGLTexture; version: number }>();
+  /**
+   * Each volume's buffers. Its indices hold the opaque triangles first, `opaque` indices of
+   * them, then the see-through ones, up to `count`.
+   */
   #meshes = new Map<
     VolumeId,
-    { vao: WebGLVertexArrayObject; buffers: WebGLBuffer[]; count: number; version: number }
+    { vao: WebGLVertexArrayObject; buffers: WebGLBuffer[]; count: number; opaque: number; version: number }
   >();
 
   constructor(gl: WebGL2RenderingContext) {
@@ -366,6 +373,26 @@ export class Renderer {
     gl.uniform4f(gl.getUniformLocation(p, "viewport"), viewport.x, viewport.y, viewport.width, viewport.height);
     gl.uniform2f(gl.getUniformLocation(p, "sensed"), v.depth.projection[10], v.depth.projection[14]);
     gl.uniform2f(gl.getUniformLocation(p, "drawn"), projection[10], projection[14]);
+  }
+
+  /** Draws the opaque or the see-through triangles of every volume in `frame`. */
+  #drawVolumes(frame: Frame, v: View, viewProj: Mat4, part: "opaque" | "see-through") {
+    const gl = this.#gl;
+    gl.useProgram(this.#mesh);
+    this.#occlusion(this.#mesh, v);
+    gl.uniformMatrix4fv(gl.getUniformLocation(this.#mesh, "viewProj"), false, viewProj);
+    for (const { volume, placement } of frame.volumes) {
+      const entry = this.#meshes.get(volume.id)!;
+      const [first, count] = part === "opaque" ? [0, entry.opaque] : [entry.opaque, entry.count - entry.opaque];
+      if (count === 0) continue;
+      const { center: c, orientation: q } = placement;
+      gl.uniform3f(gl.getUniformLocation(this.#mesh, "center"), c.x, c.y, c.z);
+      gl.uniform4f(gl.getUniformLocation(this.#mesh, "orientation"), q.x, q.y, q.z, q.w);
+      gl.uniform1f(gl.getUniformLocation(this.#mesh, "scale"), placement.scale);
+      gl.bindVertexArray(entry.vao);
+      // Offsets are in bytes; indices are 32-bit.
+      gl.drawElements(gl.TRIANGLES, count, gl.UNSIGNED_INT, first * 4);
+    }
   }
 
   /** Uploads changed surfaces and drops textures for surfaces no longer drawn. */
@@ -433,7 +460,7 @@ export class Renderer {
         });
         gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, buffers[3]);
         gl.bindVertexArray(null);
-        entry = { vao, buffers, count: 0, version: -1 };
+        entry = { vao, buffers, count: 0, opaque: 0, version: -1 };
         this.#meshes.set(volume.id, entry);
       }
       if (entry.version !== volume.version) {
@@ -442,11 +469,13 @@ export class Renderer {
           gl.bindBuffer(gl.ARRAY_BUFFER, entry.buffers[i]);
           gl.bufferData(gl.ARRAY_BUFFER, data, gl.STATIC_DRAW);
         });
+        const { sorted, opaque } = opaqueFirst(indices, colors);
         // The element buffer belongs to the VAO, so bind that before replacing it.
         gl.bindVertexArray(entry.vao);
-        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, indices, gl.STATIC_DRAW);
+        gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, sorted, gl.STATIC_DRAW);
         gl.bindVertexArray(null);
-        entry.count = indices.length;
+        entry.count = sorted.length;
+        entry.opaque = opaque;
         entry.version = volume.version;
       }
     }
@@ -489,20 +518,8 @@ export class Renderer {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, v.depth?.texture ?? null);
       gl.activeTexture(gl.TEXTURE0);
 
-      // Volumes are opaque and depth-tested, so they can go first in any order.
-      gl.useProgram(this.#mesh);
-      this.#occlusion(this.#mesh, v);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.#mesh, "viewProj"), false, viewProj);
-      for (const { volume, placement } of frame.volumes) {
-        const entry = this.#meshes.get(volume.id)!;
-        if (entry.count === 0) continue;
-        const { center: c, orientation: q } = placement;
-        gl.uniform3f(gl.getUniformLocation(this.#mesh, "center"), c.x, c.y, c.z);
-        gl.uniform4f(gl.getUniformLocation(this.#mesh, "orientation"), q.x, q.y, q.z, q.w);
-        gl.uniform1f(gl.getUniformLocation(this.#mesh, "scale"), placement.scale);
-        gl.bindVertexArray(entry.vao);
-        gl.drawElements(gl.TRIANGLES, entry.count, gl.UNSIGNED_INT, 0);
-      }
+      // The opaque parts of volumes are depth-tested, so they can go first in any order.
+      this.#drawVolumes(frame, v, viewProj, "opaque");
 
       gl.useProgram(this.#quad);
       this.#occlusion(this.#quad, v);
@@ -555,6 +572,14 @@ export class Renderer {
         else gl.uniform4f(tint, 0.5, 0.5, 0.6, 1);
         gl.drawArrays(gl.POINTS, lines.length / 3 + i, 1);
       });
+      // See-through parts of volumes last, over everything they are in front of. They
+      // write no depth, so they hide nothing drawn after them or behind them.
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      gl.depthMask(false);
+      this.#drawVolumes(frame, v, viewProj, "see-through");
+      gl.depthMask(true);
+      gl.disable(gl.BLEND);
     }
     // The sensed depth texture is the browser's and only valid this frame; do not keep it bound.
     gl.activeTexture(gl.TEXTURE0 + SENSED_DEPTH_UNIT);

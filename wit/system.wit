@@ -93,6 +93,11 @@ interface types {
         screen: option<screen>,
     }
 
+    /// What holds a volume up. `floating`: nothing, it hangs in the air. `resting`: it
+    /// stands on a level surface such as a floor or a table, just above the underside of
+    /// its box. `mounted`: it hangs on a wall, with the back of its box (-Z) toward it.
+    enum volume-support { floating, resting, mounted }
+
     /// A volume in reference space. Before `orientation` is applied its box is
     /// axis-aligned and its front faces +Z, like a quad. `scale` enlarges the box and
     /// everything in it evenly about `center`: a volume-local point p is drawn at
@@ -102,6 +107,7 @@ interface types {
         center: vec3,
         orientation: quat,
         scale: f32,
+        support: volume-support,
     }
 
     /// Volume-local event. `ray` is the pointer's ray in the volume's own coordinates,
@@ -143,7 +149,10 @@ interface volumes {
 
     /// What a volume draws, in its own coordinates. Every vertex must lie inside the
     /// box. `normals` has one x, y, z per vertex, `colors` one r, g, b, a, and
-    /// `indices` three vertex numbers per triangle.
+    /// `indices` three vertex numbers per triangle. A vertex whose normal is zero is
+    /// unlit: it is drawn in its own color whichever way it faces, for content that
+    /// glows. A triangle with any vertex whose alpha is under 255 is see-through; those
+    /// are drawn after everything opaque and hide nothing behind them.
     record mesh {
         positions: list<f32>,
         normals: list<f32>,
@@ -177,8 +186,12 @@ interface ticker {
 }
 
 interface volume-application {
-    use types.{volume-pointer-event};
+    use types.{volume-pointer-event, volume-support};
     on-volume-pointer: func(event: volume-pointer-event);
+    /// Called at the end of a frame in which what holds the app's volume up changed, for
+    /// example when it is set down on a floor or taken off a wall. A new volume starts
+    /// `floating` and is not told so.
+    on-volume-support: func(support: volume-support);
 }
 
 interface compositor {
@@ -270,6 +283,12 @@ world volume-app {
     include app;
     import volumes;
     export volume-application;
+}
+
+/// An app that shows 3D content and reads the wall clock.
+world timed-volume-app {
+    include timed-app;
+    include volume-app;
 }
 
 world compositor-component {

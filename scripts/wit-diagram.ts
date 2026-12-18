@@ -270,6 +270,7 @@ const BUILD_WORLD: Record<BuildWorld, string> = {
   app: "app",
   "timed-app": "timed-app",
   "volume-app": "volume-app",
+  "timed-volume-app": "timed-volume-app",
   compositor: "compositor-component",
 };
 
@@ -305,7 +306,8 @@ export const INTERFACE_NOTES: Record<string, string[]> = {
   ],
   "volume-application": [
     "called by host/runtime/host.ts",
-    "ray and collider hit, in volume coordinates",
+    "ray and collider hit, in volume coordinates;",
+    "on-volume-support when what holds it changes",
   ],
   compositor: [
     "called by host/runtime/host.ts once a frame",

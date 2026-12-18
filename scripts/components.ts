@@ -1,13 +1,14 @@
 // The components this repo builds and the imports each world may have. Kept apart from
 // build.ts so that scripts which only read it (scripts/wit-diagram.ts) do not load jco.
 
-export type World = "app" | "timed-app" | "volume-app" | "compositor";
+export type World = "app" | "timed-app" | "volume-app" | "timed-volume-app" | "compositor";
 
 /** Imports each world may have. Anything else fails the build. */
 export const ALLOWED_IMPORTS: Record<World, readonly string[]> = {
   app: ["spatial:system/surfaces"],
   "timed-app": ["spatial:system/surfaces", "spatial:system/clock"],
   "volume-app": ["spatial:system/surfaces", "spatial:system/volumes"],
+  "timed-volume-app": ["spatial:system/surfaces", "spatial:system/clock", "spatial:system/volumes"],
   compositor: [],
 };
 
@@ -21,7 +22,7 @@ export interface Spec {
 export const COMPONENTS: Spec[] = [
   { name: "counter", crate: "counter", world: "app" },
   { name: "color", crate: "color", world: "app" },
-  { name: "clock", crate: "clock", world: "timed-app" },
+  { name: "clock", crate: "clock", world: "timed-volume-app" },
   { name: "cube", crate: "cube", world: "volume-app" },
   { name: "compositor", crate: "compositor", world: "compositor" },
   { name: "compositor-vertical", crate: "compositor", world: "compositor", features: ["vertical"] },
