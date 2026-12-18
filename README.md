@@ -3,6 +3,10 @@ experimental spatial os using wasm for portability and security. project name is
 
 **Status: proof of concept.** WebAssembly components (apps and a replaceable compositor) run on a small trusted host in the browser. The same host runs as a desktop mock and in WebXR, and it has been confirmed on a Quest 3. It is not a security boundary against hostile code yet. See [Threat model and limitations](#threat-model-and-limitations).
 
+## Native Godot / OpenXR prototype
+
+The [Godot host](godot/README.md) runs the four Rust apps on PC using Wasmtime and Godot XR Tools. It has a mouse fallback. The browser host remains available for WebXR, phone layouts and replaceable compositors.
+
 ## Development environment
 
 The toolchain runs inside a container so that build tools and npm code never run on the host. On Windows the runtime is `wslc`. On Linux use whichever of `podman` or `docker` you have. The commands below take the same arguments in all three.
