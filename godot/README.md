@@ -47,9 +47,11 @@ On standalone Quest, allow the spatial data permission (`com.oculus.permission.U
 
 In Quest Browser, choose **Enter AR**. The Web export requests optional GPU depth sensing and binds the current frame's stereo texture directly to the materials. VR and desktop modes do not request depth.
 
-Both paths use `occlusion.gdshaderinc` to soften silhouettes. The shader averages visibility across a 12-pixel radius with double weight at the center, allows 2 cm plus 3% of measured distance for noise, and fades over 4 cm plus 4% of virtual distance. Missing samples count as visible. Occlusion only changes rendering, so a ray may still select an obscured panel.
+Both paths use `occlusion.gdshaderinc` to soften silhouettes. The shader averages 14 visibility tests across an 18-pixel radius, allows 2 cm plus 3% of measured distance for noise, and fades over 6 cm plus 6% of virtual distance. The fade has six intermediate levels. Godot Mobile's two-bit alpha channel uses a fixed 4×4 dither pattern to approximate these levels. Missing samples count as visible. Occlusion only changes rendering, so a ray may still select an obscured panel.
 
 On device, move a real object between your eyes and a panel. Check each eye separately, move the object behind the panel, then repeat after sleep and resume. The CI browser check uses synthetic near and far layers, swaps them between the eyes, then drops the depth feed and samples the resulting panel pixels.
+
+After PC setup, verify the six intermediate levels on a GPU with `godot_console --xr-mode off --path godot --rendering-method mobile --resolution 800x600 --script "$PWD/tests/godot/mobile_occlusion.gd"` from the repository root in PowerShell.
 
 With headset hand tracking enabled, set the controllers down and hold your hands in view. Aim the ray and pinch thumb to index finger for a click. Keep pinching to drag. The frame or plate appears as the ray approaches and turns gold during a drag. Tracking loss cancels a press. Release the pinch before selecting again. Pick the controllers back up to return to trigger input.
 

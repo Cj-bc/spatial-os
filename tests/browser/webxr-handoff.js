@@ -47,6 +47,13 @@
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, old);
     }
     getDepthInformation(eye) {
+      if (ticks >= 40) {
+        // Move the wall through the fade band at the red panel (~1.55 m).
+        const distances = [1.358, 1.380, 1.400, 1.422, 1.443, 1.464];
+        const projection = view.projectionMatrix.slice();
+        projection[14] = -0.401 * distances[Math.min(5, Math.floor((ticks - 40) / 2))];
+        return { texture: this.texture, imageIndex: 0, textureType: "texture-array", projectionMatrix: projection };
+      }
       if (ticks >= 30) {
         // Test spatial and distance falloff independently, one per eye.
         const projection = view.projectionMatrix.slice();
@@ -60,6 +67,7 @@
     }
   };
   const pixels = [];
+  const levels = [];
   function samplePanels() {
     const old = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
@@ -71,7 +79,13 @@
       if (ticks < 30) pixels.push(rgba[0] > 150 && rgba[1] < 120);
     }
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, old);
-    if (ticks < 30) console.log("WebXR red panel visibility", JSON.stringify(pixels));
+    if (ticks >= 40) {
+      levels.push(red[0]);
+      if (levels.length === 6) {
+        const ok = levels.every((value, i) => Math.abs(value - 230 * (i + 1) / 7) < 5);
+        console.log("WebXR six fade levels", ok, JSON.stringify(levels));
+      }
+    } else if (ticks < 30) console.log("WebXR red panel visibility", JSON.stringify(pixels));
     else console.log("WebXR soft boundaries", red.every(v => v > 10 && v < 215), JSON.stringify(red));
   }
   Object.defineProperty(navigator, "xr", { value: {
@@ -90,7 +104,7 @@
       session.visibilityState = "visible";
       session.requestAnimationFrame = callback => requestAnimationFrame(time => {
         callback(time, { ...frame });
-        if ([8, 18, 28, 38].includes(ticks)) samplePanels();
+        if ([8, 18, 28, 38, 41, 43, 45, 47, 49, 51].includes(ticks)) samplePanels();
         ticks++;
         if (ticks === 5) emit("inputsourceschange", { added: [controller], removed: [] });
         if (ticks === 15) emit("inputsourceschange", { added: [hand], removed: [controller] });
