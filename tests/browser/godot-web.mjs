@@ -2,7 +2,7 @@
 // including errors from WebGL initialization and calls across JavaScriptBridge.
 import { spawn } from "node:child_process";
 import { once } from "node:events";
-import { createReadStream, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { createReadStream, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
@@ -23,6 +23,10 @@ const server = createServer((req, res) => {
   const name = path.slice(base.length) || "index.html";
   if (!files.has(name)) return res.writeHead(404).end();
   res.setHeader("Content-Type", types[extname(name)] ?? "application/octet-stream");
+  if (deployed && name === "web_guest.js") {
+    res.write(readFileSync(join(dir, name)));
+    return res.end(readFileSync(new URL("./webxr-handoff.js", import.meta.url)));
+  }
   createReadStream(join(dir, name)).pipe(res);
 });
 server.listen(0, "127.0.0.1");
@@ -34,7 +38,11 @@ const browser = spawn(process.env.CHROME_BIN || "google-chrome", [
   "http://127.0.0.1:" + server.address().port + base,
 ], { windowsHide: true });
 const pending = new Set(["counter", "clock", "color", "cube"]);
+const checks = ["Spatial OS: OpenXR=false, apps=4"];
+if (deployed) checks.push("hand joints left_hand true", "WebXR pinch released",
+  "hand joints left_hand false", "Spatial OS: WebXR ended");
 let output = "";
+const passed = () => !pending.size && checks.every(message => output.includes(message));
 const timeout = setTimeout(() => browser.kill(), 60000);
 try {
   browser.stderr.setEncoding("utf8");
@@ -43,15 +51,15 @@ try {
     for (const app of pending) {
       if (output.includes("Spatial OS: " + app + " ready")) pending.delete(app);
     }
-    if (!browser.killed && (output.includes("SCRIPT ERROR:") ||
-        (!pending.size && output.includes("Spatial OS: OpenXR=false, apps=4")))) browser.kill();
+    if (!browser.killed && (output.includes("SCRIPT ERROR:") || passed())) browser.kill();
   });
   await once(browser, "exit");
-  if (pending.size || output.includes("SCRIPT ERROR:") || !output.includes("Spatial OS: OpenXR=false, apps=4")) {
+  if (output.includes("SCRIPT ERROR:") || !passed()) {
     console.error(output.slice(-6000));
-    throw new Error("Godot startup failed. Pending apps: " + [...pending].join(", "));
+    throw new Error("Godot checks failed: " + [...pending, ...checks.filter(m => !output.includes(m))].join(", "));
   }
   console.log("Godot Web initialized all four Wasm apps");
+  if (deployed) console.log("WebXR controller to hand, pinch and return to controller passed");
 } finally {
   clearTimeout(timeout);
   server.close();
