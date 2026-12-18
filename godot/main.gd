@@ -5,12 +5,17 @@ const Handle = preload("res://handle.gd")
 const SideInput = preload("res://input.gd")
 var mouse: XRController3D
 var workspace := Node3D.new()
+var passthrough
+var passthrough_available := true
 
 func _ready():
+	set_process(false)
 	add_child(workspace)
 	var xr := XRServer.find_interface("OpenXR")
 	if xr and xr.is_initialized():
 		get_viewport().use_xr = true
+		if OS.has_feature("android"):
+			_start_passthrough(xr)
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
 		_controller("left", 1)
 		_controller("right", 2)
@@ -43,6 +48,34 @@ func _ready():
 			handle.name = "Handle"
 			body.add_child(handle)
 	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, workspace.get_child_count()])
+
+func _start_passthrough(xr: XRInterface):
+	# The Quest compositor supplies the room behind the projection layer.
+	# Keep the desktop project loadable without the Android vendor addon.
+	if not Engine.has_singleton("OpenXRFbPassthroughExtension") or \
+			not XRInterface.XR_ENV_BLEND_MODE_ALPHA_BLEND in xr.get_supported_environment_blend_modes():
+		print("Spatial OS: passthrough unavailable, keeping VR sky")
+		return
+	passthrough = Engine.get_singleton("OpenXRFbPassthroughExtension")
+	passthrough.openxr_fb_passthrough_state_changed.connect(_passthrough_changed)
+	xr.environment_blend_mode = XRInterface.XR_ENV_BLEND_MODE_ALPHA_BLEND
+	set_process(true)
+
+func _passthrough_changed(event: int):
+	passthrough_available = event == passthrough.PASSTHROUGH_ERROR_RESTORED
+
+func _process(_delta):
+	# The extension starts asynchronously on the render thread and can restart
+	# after sleep. Show the sky until the full-room layer is actually running.
+	var running: bool = passthrough_available and passthrough.is_passthrough_started() \
+			and passthrough.get_current_layer_purpose() == passthrough.LAYER_PURPOSE_RECONSTRUCTION
+	if get_viewport().transparent_bg != running:
+		_set_room_visible(running)
+
+func _set_room_visible(enabled: bool):
+	$Camera.environment.background_mode = Environment.BG_CLEAR_COLOR if enabled else Environment.BG_SKY
+	get_viewport().transparent_bg = enabled
+	print("Spatial OS: passthrough visible=", enabled)
 
 func _place_workspace():
 	workspace.position = $Camera.position
