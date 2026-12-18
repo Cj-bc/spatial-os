@@ -45,11 +45,25 @@ func run():
 	await click(cube.position)
 	var lit = cube.display.mesh != mesh
 	var clock = scene.get_node("clock")
-	var previous = clock.image.get_data()
+	var previous = clock.display.mesh
+	var floating = previous.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	var glow = previous.get_surface_count() == 2 and clock.shape.shape == null \
+			and previous.surface_get_material(1).transparency == BaseMaterial3D.TRANSPARENCY_ALPHA
+	clock.set_support(clock.Support.RESTING)
+	var resting = clock.display.mesh
+	var shadow = resting.surface_get_array_index_len(1) > previous.surface_get_array_index_len(1)
+	clock.set_support(clock.Support.RESTING)
+	var unchanged = resting == clock.display.mesh
+	clock.set_support(clock.Support.MOUNTED)
+	var mounted = clock.display.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
+	clock.set_support(clock.Support.FLOATING)
+	var placement = shadow and unchanged and mounted[0].z < floating[0].z
+	previous = clock.display.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
 	await create_timer(1.1).timeout
-	var ticking = clock.image.get_data() != previous
+	var ticking = clock.display.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] != previous
 	var start = counter.get_node("Handle").global_position
 	await click(start, start + Vector3.UP * 0.2)
 	var dragged = counter.position.y > 0.1
 	print("counter=", counted, " blue=", blue, " cube=", lit, " clock=", ticking, " drag=", dragged)
-	quit(0 if counted and blue and lit and ticking and dragged else 1)
+	print("clock glow=", glow, " support=", placement)
+	quit(0 if counted and blue and lit and ticking and dragged and glow and placement else 1)

@@ -43,7 +43,9 @@ Aim either controller and press the trigger over **+**, a color button or a cube
 godot_console --headless --xr-mode off --path godot --script res://test.gd
 ```
 
-Expect five true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks guest pixel changes, cube mesh replacement and handle motion. Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face.
+Expect seven true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks panel pixel changes, cube mesh replacement and handle motion. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
+
+Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by the blue bar above the digits.
 
 ## Host boundary
 
