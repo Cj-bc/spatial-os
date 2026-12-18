@@ -33,16 +33,23 @@ func _ready():
 			handle.position.y = 0.20 if app == "cube" else 0.31
 			body.add_child(handle)
 		index += 1
+	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, workspace.get_child_count()])
 
 func _place_workspace():
 	workspace.position = $Camera.position
 	workspace.rotation.y = $Camera.rotation.y
+	print("Spatial OS: workspace placed")
 
 func _controller(hand: String) -> XRController3D:
 	var controller := XRController3D.new()
 	controller.tracker = hand
 	controller.pose = "aim"
 	add_child(controller)
+	# Recenter without resetting the guests when the headset was asleep at launch.
+	controller.button_pressed.connect(func(button):
+		if button == "ax_button":
+			_place_workspace()
+	)
 	var pointer := Pointer.instantiate()
 	pointer.y_offset = 0.0
 	pointer.laser_length = XRToolsFunctionPointer.LaserLength.COLLIDE
