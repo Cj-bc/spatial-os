@@ -22,6 +22,8 @@ adb -s <serial> logcat -d -s godot
 
 Look for four app-ready lines, `OpenXR=true, apps=4` and `workspace placed`. Disconnect USB and use either Touch controllers or tracked hands. A or X recenters the workspace without restarting guests. The action map binds Touch. On Quest the OpenXR Vendors hand aim extension supplies a separate pose and index pinch for each hand. Both feed the same XR Tools pointer behavior.
 
+On Quest, the room appears behind the workspace automatically when the Meta passthrough layer starts. Look for `Spatial OS: passthrough visible=true` in the log. The headset compositor supplies the background. Guests receive no camera frames. If the layer is unavailable or interrupted the VR sky remains visible until it starts again. Confirm on device that the room is visible between apps, the panels remain opaque and the background returns after sleep. Real-world depth occlusion is still web-only.
+
 With headset hand tracking enabled, set the controllers down and hold your hands in view. Aim the ray and pinch thumb to index finger for a click. Keep pinching to drag. The frame or plate appears as the ray approaches and turns gold during a drag. Tracking loss cancels a press. Release the pinch before selecting again. Pick the controllers back up to return to trigger input.
 
 ## Run on PC
@@ -45,7 +47,7 @@ Aim either controller and press the trigger over **+**, a color button or a cube
 godot_console --headless --xr-mode off --path godot --script res://test.gd
 ```
 
-Expect ten true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
+Expect eleven true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It simulates passthrough startup, interruption, recovery and shutdown. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
 
 Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by its plate.
 
@@ -59,4 +61,4 @@ godot_console --headless --xr-mode off --path godot --script res://test_input.gd
 
 Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
 
-Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management, compositor swapping, passthrough, room snapping and depth occlusion remain web-host features.
+Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management, compositor swapping, room snapping and depth occlusion remain web-host features.

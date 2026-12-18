@@ -1,5 +1,38 @@
 extends SceneTree
 
+class RoomLayer:
+	const LAYER_PURPOSE_RECONSTRUCTION = 0
+	const PASSTHROUGH_ERROR_RESTORED = 2
+	var started := false
+
+	func is_passthrough_started():
+		return started
+
+	func get_current_layer_purpose():
+		return LAYER_PURPOSE_RECONSTRUCTION
+
+func check_background(origin) -> bool:
+	var env: Environment = origin.get_node("Camera").environment
+	var layer := RoomLayer.new()
+	var fallback := not root.transparent_bg and env.background_mode == Environment.BG_SKY
+	origin.passthrough = layer
+	origin.set_process(true)
+	layer.started = true
+	await process_frame
+	await process_frame
+	var visible := root.transparent_bg and env.background_mode == Environment.BG_CLEAR_COLOR
+	origin._passthrough_changed(1)
+	await process_frame
+	var interrupted := not root.transparent_bg and env.background_mode == Environment.BG_SKY
+	origin._passthrough_changed(RoomLayer.PASSTHROUGH_ERROR_RESTORED)
+	await process_frame
+	var resumed := root.transparent_bg and env.background_mode == Environment.BG_CLEAR_COLOR
+	layer.started = false
+	await process_frame
+	origin.set_process(false)
+	origin.passthrough = null
+	return fallback and visible and interrupted and resumed and not root.transparent_bg
+
 func _initialize():
 	create_timer(8).timeout.connect(func(): quit(1))
 	run.call_deferred()
@@ -48,6 +81,7 @@ func run():
 	root.add_child(origin)
 	var scene = origin.workspace
 	await process_frame
+	var background = await check_background(origin)
 	for app in ["counter", "color", "clock", "cube"]:
 		if not scene.has_node(app):
 			push_error("Missing " + app)
@@ -98,6 +132,6 @@ func run():
 	var dragged = counter.position.y > original_y + 0.1
 	print("counter=", counted, " blue=", blue, " cube=", lit, " clock=", ticking, " drag=", dragged)
 	print("clock glow=", glow, " support=", placement)
-	print("panel corners=", panels, " plate corners=", plates, " scaled cube hit=", scaled_hit)
+	print("panel corners=", panels, " plate corners=", plates, " scaled cube hit=", scaled_hit, " background=", background)
 	quit(0 if counted and blue and lit and ticking and dragged and glow and placement
-			and panels and plates and scaled_hit else 1)
+			and panels and plates and scaled_hit and background else 1)
