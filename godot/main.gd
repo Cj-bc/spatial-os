@@ -30,7 +30,7 @@ func _ready():
 		else:
 			var handle := Handle.new()
 			handle.name = "Handle"
-			handle.position.y = 0.20 if app == "cube" else 0.31
+			handle.position.y = body.volume_size.y / 2 + 0.05 if body.volume_size.y else 0.31
 			body.add_child(handle)
 		index += 1
 	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, workspace.get_child_count()])

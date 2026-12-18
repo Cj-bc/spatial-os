@@ -41,7 +41,7 @@ fn instantiate(data: &[u8], app: &str, host: Host) -> Result<Guest, Error> {
     let module = Module::new(&engine, data)?;
     let mut store = Store::new(&engine, host);
     let mut linker = Linker::<Host>::new(&engine);
-    if app == "cube" {
+    if matches!(app, "cube" | "clock") {
         linker.func_wrap(
             VOLUME,
             "[constructor]volume",

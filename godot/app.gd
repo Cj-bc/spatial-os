@@ -7,8 +7,12 @@ const CLOCK = "spatial:system/clock@0.1.0."
 const APP = "spatial:system/application@0.1.0#"
 const EVENT = XRToolsPointerEvent.Type
 const PANEL = 0.52
+enum Support { FLOATING, RESTING, MOUNTED }
 
 var wasm
+var volume_size := Vector3.ZERO
+var support := Support.FLOATING
+var translucent: StandardMaterial3D
 var display := MeshInstance3D.new()
 var shape := CollisionShape3D.new()
 var material := StandardMaterial3D.new()
@@ -39,14 +43,16 @@ func start(app: String) -> bool:
 		if not wasm or not _load_desktop(data, app):
 			return false
 	wasm.function(APP + "init", [])
-	if display.mesh and shape.shape:
+	# The clock deliberately has no collider. Its handle is a separate XR target.
+	var ready_to_draw := display.mesh != null and (shape.shape != null or app == "clock")
+	if ready_to_draw:
 		print("Spatial OS: %s ready" % app)
-	return display.mesh != null and shape.shape != null
+	return ready_to_draw
 
 func _load_desktop(data: PackedByteArray, app: String) -> bool:
 	wasm.extensions = []
 	var functions := {}
-	if app == "cube":
+	if app in ["cube", "clock"]:
 		functions[VOLUME + "[constructor]volume"] = [self, "_volume"]
 		functions[VOLUME + "[method]volume.update"] = [self, "_mesh"]
 		functions[VOLUME + "[method]volume.set-collider"] = [self, "_collider"]
@@ -89,10 +95,21 @@ func _draw_pixels(rgba: PackedByteArray):
 		texture = ImageTexture.create_from_image(image)
 		material.albedo_texture = texture
 
-func _volume(_x, _y, _z):
+func _volume(x, y, z):
+	volume_size = Vector3(x, y, z)
+	display.material_override = null
 	material.vertex_color_use_as_albedo = true
 	material.vertex_color_is_srgb = true
+	translucent = material.duplicate()
+	translucent.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
+	translucent.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
 	return 1
+
+func set_support(next: Support):
+	if volume_size == Vector3.ZERO or support == next:
+		return
+	support = next
+	wasm.function("spatial:system/volume-application@0.1.0#on-volume-support", [support])
 
 func _vertices(data: PackedByteArray) -> PackedVector3Array:
 	var values := data.to_float32_array()
@@ -104,7 +121,11 @@ func _vertices(data: PackedByteArray) -> PackedVector3Array:
 func _indices(data: PackedByteArray) -> PackedInt32Array:
 	# The guest uses counterclockwise triangles. Godot faces clockwise.
 	var indices := data.to_int32_array()
-	indices.reverse()
+	# Keep the guest's draw order for overlapping translucent triangles.
+	for j in range(0, indices.size(), 3):
+		var first := indices[j]
+		indices[j] = indices[j+2]
+		indices[j+2] = first
 	return indices
 
 func _mesh(_id, p, pn, n, nn, c, cn, i, ni):
@@ -114,15 +135,34 @@ func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
 	arrays[Mesh.ARRAY_VERTEX] = _vertices(p)
-	arrays[Mesh.ARRAY_NORMAL] = _vertices(n)
+	# Zero normals mark unlit geometry and cannot be normalized by ArrayMesh.
+	var normals := _vertices(n)
+	if normals[0] != Vector3.ZERO:
+		arrays[Mesh.ARRAY_NORMAL] = normals
 
 	var colors := PackedColorArray()
 	for j in range(0, rgba.size(), 4):
 		colors.append(Color8(rgba[j], rgba[j+1], rgba[j+2], rgba[j+3]))
 	arrays[Mesh.ARRAY_COLOR] = colors
-	arrays[Mesh.ARRAY_INDEX] = _indices(i)
+	# Opaque dots must write depth before their translucent glow is blended.
+	var indices := _indices(i)
+	var opaque := PackedInt32Array()
+	var blended := PackedInt32Array()
+	for j in range(0, indices.size(), 3):
+		var a := indices[j]
+		var b := indices[j+1]
+		var c := indices[j+2]
+		var batch := opaque if colors[a].a == 1 and colors[b].a == 1 and colors[c].a == 1 else blended
+		batch.append(a)
+		batch.append(b)
+		batch.append(c)
 	var mesh := ArrayMesh.new()
-	mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+	for batch in [opaque, blended]:
+		if batch.is_empty():
+			continue
+		arrays[Mesh.ARRAY_INDEX] = batch
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
+		mesh.surface_set_material(mesh.get_surface_count() - 1, material if batch == opaque else translucent)
 	display.mesh = mesh
 
 func _collider(_id, p, pn, i, ni):
