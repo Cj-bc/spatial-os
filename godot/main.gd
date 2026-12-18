@@ -4,6 +4,7 @@ const App = preload("res://app.gd")
 const Handle = preload("res://handle.gd")
 const SideInput = preload("res://input.gd")
 var mouse: XRController3D
+var desktop_camera: Camera3D
 var workspace := Node3D.new()
 var passthrough
 var passthrough_available := true
@@ -22,6 +23,12 @@ func _ready():
 		# Floor-based runtimes report eye height only after tracking starts.
 		xr.session_visible.connect(_place_workspace, CONNECT_ONE_SHOT)
 	else:
+		# With no head tracker XRCamera3D skips projection updates. A regular
+		# camera keeps rendering and mouse rays on the same projection.
+		desktop_camera = Camera3D.new()
+		desktop_camera.environment = $Camera.environment
+		add_child(desktop_camera)
+		desktop_camera.make_current()
 		mouse = SideInput.make_controller(self, "right_hand", "aim", 2)
 		var pointer = mouse.get_node("Pointer")
 		pointer.active_button_action = "trigger_click"
@@ -95,8 +102,9 @@ func _input(event):
 	if not mouse:
 		return
 	# Simulate the aim pose and trigger only. XR Tools owns picking on both paths.
-	if event is InputEventMouseMotion:
-		mouse.look_at(mouse.global_position + $Camera.project_ray_normal(event.position))
+	if event is InputEventMouseMotion or event is InputEventMouseButton:
+		var origin := desktop_camera.project_ray_origin(event.position)
+		mouse.look_at_from_position(origin, origin + desktop_camera.project_ray_normal(event.position))
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed:
 			mouse.button_pressed.emit("trigger_click")

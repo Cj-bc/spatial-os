@@ -90,6 +90,16 @@ func run():
 	var counter = scene.get_node("counter")
 	var color = scene.get_node("color")
 	var cube = scene.get_node("cube")
+	# Check both edges against the rendering camera, not the inactive XR camera.
+	var aligned := root.get_camera_3d().get_class() == "Camera3D"
+	for panel in [counter, color]:
+		var edge: Vector3 = panel.to_global(Vector3(signf(panel.position.x) * 0.22, 0.15, 0))
+		await aim(edge)
+		var pointer = origin.mouse.get_node("Pointer")
+		var camera := root.get_camera_3d()
+		aligned = aligned and pointer.last_target == panel and camera.unproject_position(
+				pointer.last_collided_at).distance_to(camera.unproject_position(edge)) < 1.0
+	print("mouse alignment=", aligned)
 	var before = counter.image.get_data()
 	await click(counter.position + Vector3(0, -0.13, 0))
 	var counted = counter.image.get_data() != before
@@ -134,4 +144,4 @@ func run():
 	print("clock glow=", glow, " support=", placement)
 	print("panel corners=", panels, " plate corners=", plates, " scaled cube hit=", scaled_hit, " background=", background)
 	quit(0 if counted and blue and lit and ticking and dragged and glow and placement
-			and panels and plates and scaled_hit and background else 1)
+			and panels and plates and scaled_hit and background and aligned else 1)
