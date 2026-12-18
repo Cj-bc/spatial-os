@@ -7,9 +7,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
   # Never cancel a production deploy half way through; superseded PR runs are safe to cancel.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
@@ -92,14 +93,92 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+      # Godot loads the original core modules before jco wraps them for the TS host.
+      - name: Upload Godot guest modules
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: godot-guests
+          path: |
+            target/wasm32-unknown-unknown/release/counter.wasm
+            target/wasm32-unknown-unknown/release/color.wasm
+            target/wasm32-unknown-unknown/release/clock.wasm
+            target/wasm32-unknown-unknown/release/cube.wasm
+          if-no-files-found: error
+          retention-days: 1
+
       - name: Stop the dev container
         if: always()
         run: docker rm -f dev
 
-  # The Cloudflare secrets live in the "deploy" environment. Only the two jobs below name
-  # that environment, and each runs nothing but wrangler on the dist/ built above.
-  deploy:
+  godot-web:
     needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: godot-guests
+          path: target/wasm32-unknown-unknown/release
+
+      # Cache just the Web release template from the multi-platform archive.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.ci-cache/godot
+          key: godot-4.8-stable-linux-x86_64-web-v1
+      - name: Install Godot 4.8 and the single-threaded Web template
+        shell: bash
+        run: |
+          set -euo pipefail
+          url=https://github.com/godotengine/godot-builds/releases/download/4.8-stable/Godot_v4.8-stable
+          templates="$HOME/.local/share/godot/export_templates/4.8.stable"
+          mkdir -p "$HOME/.ci-cache/godot" "$templates" "$RUNNER_TEMP/bin"
+          cd "$HOME/.ci-cache/godot"
+          if [[ ! -f editor.zip ]]; then
+            curl -fsSL --retry 3 "${url}_linux.x86_64.zip" -o editor.zip
+          fi
+          echo "df6cc1aa1dab73ae61bfe9607a4cbcd8e9d8312f1c2792bc7234c2c3bb3b8893  editor.zip" | sha256sum -c -
+          unzip -p editor.zip Godot_v4.8-stable_linux.x86_64 > "$RUNNER_TEMP/bin/godot"
+          chmod +x "$RUNNER_TEMP/bin/godot"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          if [[ ! -f web_nothreads_release.zip ]]; then
+            curl -fsSL --retry 3 "${url}_export_templates.tpz" -o "$RUNNER_TEMP/templates.tpz"
+            echo "b8469c093e25fab3b78c8e3e12474cd962550116ba363eac7bb83adc9c730c78  $RUNNER_TEMP/templates.tpz" | sha256sum -c -
+            unzip -p "$RUNNER_TEMP/templates.tpz" templates/web_nothreads_release.zip > web_nothreads_release.zip
+          fi
+          echo "db4f4b1b66353f7e33e0f190dc2e608e50970a1995e8ad9628e8d2852e57105a  web_nothreads_release.zip" | sha256sum -c -
+          cp web_nothreads_release.zip "$templates/"
+
+      - name: Export Godot Web
+        shell: pwsh
+        run: ./godot/export-web.ps1
+      - name: Boot all four apps in headless Chrome
+        run: node tests/browser/godot-web.mjs
+      - name: Upload Godot Web
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: godot-web
+          path: build/godot-web/
+          if-no-files-found: error
+          retention-days: 14
+      - name: Package and boot the Cloudflare copy under /godot/
+        run: |
+          node scripts/package-godot-web.mjs
+          node tests/browser/godot-web.mjs --site
+      - name: Upload compressed static assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: godot-site
+          path: build/godot-site/
+          if-no-files-found: error
+          retention-days: 1
+
+  # The Cloudflare secrets live in the "deploy" environment. Only the two jobs below name
+  # that environment. Package and test both hosts before entering it.
+  deploy:
+    needs: [build, godot-web]
     if: github.event_name == 'push'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -114,6 +193,10 @@ jobs:
         with:
           name: dist
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: godot-site
+          path: dist/godot
 
       # The same Deno binary the dev image copies in. Keep the version in step with
       # DENO_VERSION in the Containerfile.
@@ -135,7 +218,7 @@ jobs:
   # Fork PRs get no secrets. Dependabot PRs get a separate secret store that does not
   # hold these, so they are skipped too.
   preview:
-    needs: build
+    needs: [build, godot-web]
     if: >-
       github.event_name == 'pull_request'
       && github.event.pull_request.head.repo.full_name == github.repository
@@ -154,6 +237,10 @@ jobs:
         with:
           name: dist
           path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: godot-site
+          path: dist/godot
 
       - name: Install Deno
         run: |
@@ -206,7 +293,9 @@ jobs:
             const marker = '<!-- spatial-os-preview -->';
             const body = [
               marker,
-              `Preview: ${process.env.PREVIEW_URL}`,
+              `[Godot preview (WebXR and mouse)](${new URL('/godot/', process.env.PREVIEW_URL)})`,
+              '',
+              `[TypeScript preview (WebXR)](${process.env.PREVIEW_URL})`,
               '',
               `Built from ${process.env.HEAD_SHA.slice(0, 7)}. The URL stays the same for this pull request and points at the latest push.`,
             ].join('\n');

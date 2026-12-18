@@ -3,6 +3,10 @@ experimental spatial os using wasm for portability and security. project name is
 
 **Status: proof of concept.** WebAssembly components (apps and a replaceable compositor) run on a small trusted host in the browser. The same host runs as a desktop mock and in WebXR, and it has been confirmed on a Quest 3. It is not a security boundary against hostile code yet. See [Threat model and limitations](#threat-model-and-limitations).
 
+## Native Godot / OpenXR prototype
+
+The [Godot host](godot/README.md) runs the four Rust apps on standalone Quest (Wasmi) and PC (Wasmtime) using Godot XR Tools. It has a desktop mouse fallback. The browser host remains available for WebXR, phone layouts and replaceable compositors.
+
 ## Development environment
 
 The toolchain runs inside a container so that build tools and npm code never run on the host. On Windows the runtime is `wslc`. On Linux use whichever of `podman` or `docker` you have. The commands below take the same arguments in all three.
@@ -83,6 +87,10 @@ Apps are drawn at the size they asked for (256×256 for the apps here) and scale
 
 `.github/workflows/ci.yml` builds the dev image and runs `cargo test --workspace`, `deno task build`, `deno task check` and `deno task test` inside it (the build comes first because it generates `web/gen` and `tests/gen`), so the toolchain stays out of the runner. The image layers and the cargo and Deno caches are cached between runs. That job has no secrets; it hands `dist/` on as an artifact.
 
+The separate `godot-web` job exports the [Godot WebXR preview](godot/README.md#web-preview), boots all four apps in headless Chrome and publishes the `godot-web` artifact for 14 days. Download it from the Actions run summary and serve the extracted directory over HTTP. Use **Actions → CI → Run workflow** for a build without deployment.
+
+CI also packages and tests a compressed copy for Cloudflare. Open **Godot preview (WebXR and mouse)** in the PR comment or visit `/godot/` on the deployed site. The root URL still serves the TypeScript WebXR host. Both deployments wait for both browser builds.
+
 - A push to `main` runs `deno task deploy` in the `deploy` job, which deploys to production.
 - A pull request from this repository runs `deno task preview` in the `preview` job, which uploads a Worker version without deploying it, under the alias `pr-<number>`. The workflow posts the alias URL as a comment on the pull request and updates that comment on later pushes. The URL is the same for the life of the pull request.
 - A pull request from a fork, or from Dependabot, is built and tested but gets no preview, because GitHub does not give those runs the secrets.
@@ -90,9 +98,9 @@ Apps are drawn at the size they asked for (256×256 for the apps here) and scale
 
 Only the `deploy` and `preview` jobs use the `deploy` environment, and they run nothing but wrangler on the built `dist/`. Set these as secrets of the `deploy` environment, not as repository secrets: `CLOUDFLARE_API_TOKEN`, with the "Workers Scripts: Edit" permission, and `CLOUDFLARE_ACCOUNT_ID`. The environment must let pull request branches deploy as well as `main`, or previews wait or fail. The Worker must exist before the first preview, because `wrangler versions upload` refuses to create it and tells you to run `deploy` first. Merging to `main` once, or running `deno task deploy` by hand, does that.
 
-The CI deploy and the manual one below do the same thing. Use the manual one when CI is unavailable.
-
 #### Manual deploy
+
+The commands below publish only the TypeScript host and will remove a previously published Godot preview. To preserve both hosts, pause after `deno task build`, run the [Godot Web export](godot/README.md#web-preview) and `node scripts/package-godot-web.mjs` on the host, and copy `build/godot-site/` to `dist/godot/` before deploying.
 
 Build first, then deploy from the dev container. Pass the credentials as environment variables, since `wrangler login` needs an OAuth callback that does not reach the container. Set `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` in the host shell and name them without values so they are copied through. The token needs the "Workers Scripts: Edit" permission. Do not write it to a file in the repository.
 

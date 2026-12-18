@@ -1,0 +1,43 @@
+config_version=5
+
+[application]
+config/name="Spatial OS"
+config/icon="res://icon.svg"
+run/main_scene="res://main.tscn"
+config/features=PackedStringArray("4.6", "Mobile")
+
+[autoload]
+XRToolsUserSettings="*res://addons/godot-xr-tools/user_settings/user_settings.gd"
+XRToolsRumbleManager="*res://addons/godot-xr-tools/rumble/rumble_manager.gd"
+
+[rendering]
+environment/defaults/default_clear_color=Color(0.046, 0.061, 0.095, 1)
+textures/vram_compression/import_etc2_astc=true
+renderer/rendering_method="mobile"
+renderer/rendering_method.mobile="mobile"
+renderer/rendering_method.web="gl_compatibility"
+
+[shader_globals]
+
+web_depth_texture={"type":"sampler2DArray","value":""}
+web_depth_left={"type":"vec3","value":Vector3(0, 0, -1)}
+web_depth_right={"type":"vec3","value":Vector3(0, 0, -1)}
+web_depth_flip={"type":"bool","value":false}
+META_ENVIRONMENT_DEPTH_AVAILABLE={"type":"bool","value":false}
+META_ENVIRONMENT_DEPTH_TEXTURE={"type":"sampler2DArray","value":""}
+META_ENVIRONMENT_DEPTH_PROJECTION_VIEW_LEFT={"type":"mat4","value":Projection(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)}
+META_ENVIRONMENT_DEPTH_PROJECTION_VIEW_RIGHT={"type":"mat4","value":Projection(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)}
+
+[xr]
+openxr/enabled=true
+openxr/environment_blend_mode.android=2
+openxr/extensions/meta/passthrough=true
+openxr/extensions/meta/environment_depth=true
+shaders/enabled=true
+openxr/extensions/eye_gaze_interaction=false
+openxr/foveation_eye_tracked=false
+openxr/default_action_map.android="res://quest_actions.tres"
+openxr/extensions/hand_tracking=true
+openxr/extensions/hand_tracking_unobstructed_data_source=true
+openxr/extensions/meta/hand_tracking_aim=true
+openxr/extensions/meta/hand_tracking_mesh=true
