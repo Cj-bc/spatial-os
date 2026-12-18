@@ -7,6 +7,7 @@ var origin
 var bar := HBoxContainer.new()
 var status := Label.new()
 var sides := []
+var hands := []
 var place_pending := false
 
 func _ready():
@@ -71,6 +72,10 @@ func _started():
 		# state machine from the browser's live input sources instead.
 		input.set_process(false)
 		sides.append(input)
+		input.wrist_tracker = "/user/hand_tracker/" + side
+		var hand := preload("res://web_hand.gd").new()
+		origin.add_child(hand)
+		hands.append(hand)
 	place_pending = true
 	set_process(true)
 	print("Spatial OS: WebXR started ", xr.session_mode)
@@ -84,7 +89,19 @@ func _process(_delta):
 			place_pending = false
 	for id in sides.size():
 		var input = sides[id]
-		if xr.is_input_source_active(id) and input.touch.get_has_tracking_data():
+		var live: bool = xr.is_input_source_active(id) and input.touch.get_has_tracking_data()
+		var tracker := XRServer.get_tracker(input.wrist_tracker) as XRHandTracker
+		var tracked: bool = live and tracker != null and tracker.has_tracking_data
+		if tracked != hands[id].visible:
+			# A hand and controller can swap without a single inactive frame.
+			# Cancel any previous grab before reusing that side's pointer.
+			input.update_source(null, false)
+			print("Spatial OS: hand joints ", input.touch.tracker, " ", tracked)
+		if tracked:
+			hands[id].update_hand(tracker)
+		else:
+			hands[id].hide()
+		if live:
 			if not input.active:
 				input.update_source(input.touch, false)
 		else:
@@ -101,6 +118,9 @@ func _ended():
 		input.touch.queue_free()
 		input.queue_free()
 	sides.clear()
+	for hand in hands:
+		hand.queue_free()
+	hands.clear()
 	get_viewport().use_xr = false
 	# Godot 4.8 can leave the stereo framebuffer attached until the next
 	# resize. Restore the canvas dimensions before the first mono draw.
