@@ -5,7 +5,7 @@ experimental spatial os using wasm for portability and security. project name is
 
 ## Native Godot / OpenXR prototype
 
-The [Godot host](godot/README.md) runs the four Rust apps on PC using Wasmtime and Godot XR Tools. It has a mouse fallback. The browser host remains available for WebXR, phone layouts and replaceable compositors.
+The [Godot host](godot/README.md) runs the four Rust apps on standalone Quest (Wasmi) and PC (Wasmtime) using Godot XR Tools. It has a desktop mouse fallback. The browser host remains available for WebXR, phone layouts and replaceable compositors.
 
 ## Development environment
 

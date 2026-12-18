@@ -1,8 +1,28 @@
 # Spatial OS on Godot
 
-Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR runtime. The [Godot Wasm](https://github.com/ashtonmeuser/godot-wasm/releases/tag/v0.5.0-godot-4) Wasmtime archive supplies desktop libraries only. A Quest connected to a PC would use the PC runtime. Standalone Android needs an Android build of the extension and separate device testing.
+Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR runtime. The [Godot Wasm](https://github.com/ashtonmeuser/godot-wasm/releases/tag/v0.5.0-godot-4) Wasmtime archive supplies desktop libraries only. Quest runs the same Wasm files locally via the [Wasmi GDExtension](../native/src/lib.rs). No PC or network connection is needed at runtime.
 
-## Run
+## Standalone Quest 3
+
+Use PowerShell 7 on Windows, the repository's spatial-os-dev image, Godot 4.8 with Android export tools configured (JDK 17, Android SDK 36, build tools 36.1.0, debug keystore), and an Android NDK (tested with r27c). Close the editor. From the repository root run the following with ANDROID_NDK_HOME set, or pass `-Ndk <path>`.
+
+```powershell
+./godot/quest.ps1
+```
+
+This builds the Rust guests and the ARM64 static library in the container, links it with NDK Clang, installs [OpenXR Vendors 5.2.1](https://github.com/GodotVR/godot_openxr_vendors/releases/tag/5.2.1-stable), and exports a signed debug APK. It uses the installed Android source template if available, otherwise downloads the official 4.8 template archive (1.35 GB). Use this script again after desktop setup, which refreshes the extension descriptor. The generated Gradle project and binaries are ignored by git.
+
+For a USB-debugging authorized headset, verify the target with `adb devices`. Substitute its serial below. Use `install -r` only to update your existing debug build.
+
+```powershell
+adb -s <serial> install build/spatial-os.apk
+adb -s <serial> shell am start -a android.intent.action.MAIN -c com.oculus.intent.category.VR -n jp.cjbc.spatialos/com.godot.game.GodotAppLauncher
+adb -s <serial> logcat -d -s godot
+```
+
+Look for four app-ready lines, `OpenXR=true, apps=4` and `workspace placed`. Disconnect USB and use the Touch controllers. A or X recenters the workspace at the headset without restarting guests. Use the trigger for clicks and drags. The Android action map binds only the Touch profile.
+
+## Run on PC
 
 From the repository root in PowerShell, build the development image as described in the [root README](../README.md) if needed. Close the editor before refreshing the native extension.
 
@@ -27,6 +47,6 @@ Expect five true results and exit code 0. The test sends mouse events through th
 
 ## Host boundary
 
-Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasmtime instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
+Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
 
 Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management, compositor swapping, hand tracking, passthrough, room snapping and depth occlusion remain web-host features.
