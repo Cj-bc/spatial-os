@@ -10,6 +10,8 @@ const PANEL = 0.52
 enum Support { FLOATING, RESTING, MOUNTED }
 
 var wasm
+# JavaScriptBridge requires a strong reference for the lifetime of the guest.
+var web_callback
 var volume_size := Vector3.ZERO
 var support := Support.FLOATING
 var translucent: StandardMaterial3D
@@ -32,8 +34,12 @@ func start(app: String) -> bool:
 	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
 	if data.is_empty():
 		return false
-	# Only one of the two extension classes exists on each platform.
-	if OS.has_feature("android"):
+	if OS.has_feature("web"):
+		web_callback = JavaScriptBridge.create_callback(_web_event)
+		wasm = JavaScriptBridge.create_object("SpatialWebGuest", app, Marshalls.raw_to_base64(data), web_callback)
+		if not wasm:
+			return false
+	elif OS.has_feature("android"):
 		wasm = ClassDB.instantiate("SpatialGuest")
 		if not wasm or not wasm.open(data, app, self):
 			return false
@@ -41,12 +47,35 @@ func start(app: String) -> bool:
 		wasm = ClassDB.instantiate("Wasm")
 		if not wasm or not _load_desktop(data, app):
 			return false
-	wasm.function(APP + "init", [])
+	_invoke(APP + "init", [])
 	# The clock deliberately has no collider. Its handle is a separate XR target.
 	var ready_to_draw := display.mesh != null and (shape.shape != null or app == "clock")
 	if ready_to_draw:
 		print("Spatial OS: %s ready" % app)
 	return ready_to_draw
+
+func _invoke(export_name: String, args: Array):
+	if OS.has_feature("web"):
+		# Only the short scalar argument list crosses as JSON. Mesh and pixel
+		# buffers travel in the opposite direction as typed arrays.
+		wasm.invoke(export_name, JSON.stringify(args))
+	else:
+		wasm.function(export_name, args)
+
+func _web_event(args: Array):
+	match args[0]:
+		"window": _window(args[1], args[2])
+		"volume": _volume(args[1], args[2], args[3])
+		"drop": _drop(args[1])
+		"pixels": _draw_pixels(JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]))
+		"mesh": _draw_mesh(
+				JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]),
+				JavaScriptBridge.js_buffer_to_packed_byte_array(args[2]),
+				JavaScriptBridge.js_buffer_to_packed_byte_array(args[3]),
+				JavaScriptBridge.js_buffer_to_packed_byte_array(args[4]))
+		"collider": _set_collider(
+				JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]),
+				JavaScriptBridge.js_buffer_to_packed_byte_array(args[2]))
 
 func _load_desktop(data: PackedByteArray, app: String) -> bool:
 	wasm.extensions = []
@@ -110,7 +139,7 @@ func set_support(next: Support):
 	if volume_size == Vector3.ZERO or support == next:
 		return
 	support = next
-	wasm.function("spatial:system/volume-application@0.1.0#on-volume-support", [support])
+	_invoke("spatial:system/volume-application@0.1.0#on-volume-support", [support])
 
 func _vertices(data: PackedByteArray) -> PackedVector3Array:
 	var values := data.to_float32_array()
@@ -191,7 +220,7 @@ func _process(_delta):
 	var now := int(Time.get_unix_time_from_system())
 	if second != now:
 		second = now
-		wasm.function("spatial:system/ticker@0.1.0#tick", [])
+		_invoke("spatial:system/ticker@0.1.0#tick", [])
 
 func pointer_event(event: XRToolsPointerEvent):
 	var id: int = event.pointer.get_meta("pointer_id")
@@ -212,9 +241,9 @@ func pointer_event(event: XRToolsPointerEvent):
 	var hit := to_local(event.position)
 	if texture:
 		var uv := Vector2(hit.x, -hit.y) / PANEL + Vector2.ONE * 0.5
-		wasm.function(APP + "on-pointer", [id, phase, uv.x * pixels.x, uv.y * pixels.y])
+		_invoke(APP + "on-pointer", [id, phase, uv.x * pixels.x, uv.y * pixels.y])
 	else:
 		var origin := to_local(event.pointer.global_position)
 		var d := origin.direction_to(hit)
-		wasm.function("spatial:system/volume-application@0.1.0#on-volume-pointer",
+		_invoke("spatial:system/volume-application@0.1.0#on-volume-pointer",
 				[id, phase, origin.x, origin.y, origin.z, d.x, d.y, d.z, 1, hit.x, hit.y, hit.z])

@@ -15,6 +15,7 @@ environment/defaults/default_clear_color=Color(0.046, 0.061, 0.095, 1)
 textures/vram_compression/import_etc2_astc=true
 renderer/rendering_method="mobile"
 renderer/rendering_method.mobile="mobile"
+renderer/rendering_method.web="gl_compatibility"
 
 [xr]
 openxr/enabled=true
