@@ -30,9 +30,17 @@ static func make_controller(origin: XROrigin3D, tracker: String, pose: String, i
 	pointer.y_offset = 0.0
 	pointer.laser_length = XRToolsFunctionPointer.LaserLength.COLLIDE
 	pointer.distance = 3.5
-	pointer.laser_material = _light(Color("99cfff50"))
-	pointer.laser_hit_material = _light(Color("71e8ffbb"))
-	pointer.target_material = _light(Color("e2fbff"))
+	# XR Tools' exported slots accept only StandardMaterial3D. Override the
+	# visual meshes so the beam and reticle can share the soft depth shader.
+	var laser := _light(Color("99cfff50"))
+	pointer.get_node("Laser").material_override = laser
+	pointer.get_node("Target").material_override = _light(Color("e2fbff"))
+	pointer.pointing_event.connect(func(event):
+		if event.event_type == XRToolsPointerEvent.Type.ENTERED:
+			laser.set_shader_parameter("tint", Color("71e8ffbb"))
+		elif event.event_type == XRToolsPointerEvent.Type.EXITED:
+			laser.set_shader_parameter("tint", Color("99cfff50"))
+	)
 	pointer.target_radius = 0.007
 	pointer.show_target = true
 	pointer.set_meta("pointer_id", id)
@@ -43,11 +51,11 @@ static func make_controller(origin: XROrigin3D, tracker: String, pose: String, i
 	controller.add_child(pointer)
 	return controller
 
-static func _light(color: Color) -> StandardMaterial3D:
-	var material := StandardMaterial3D.new()
-	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	material.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	material.albedo_color = color
+static func _light(color: Color) -> ShaderMaterial:
+	var material := ShaderMaterial.new()
+	material.shader = preload("res://translucent.gdshader")
+	material.set_shader_parameter("tint", color)
+	material.render_priority = 2
 	return material
 
 func _add_hand_mesh(origin: XROrigin3D, side: String):

@@ -35,18 +35,16 @@ func check_background(origin) -> bool:
 	origin.passthrough = layer
 	var depth := DepthProvider.new()
 	origin.depth_provider = depth
-	origin.depth_node = Node3D.new()
-	origin.depth_node.hide()
-	origin.get_node("Camera").add_child(origin.depth_node)
+	origin.scene_requested = true
 	origin.set_process(true)
 	layer.started = true
 	await process_frame
 	await process_frame
 	var visible := root.transparent_bg and env.background_mode == Environment.BG_CLEAR_COLOR
 	origin._scene_permission_result(origin.SCENE_PERMISSION, false)
-	var denied: bool = root.transparent_bg and not depth.started and not origin.depth_node.visible
+	var denied: bool = root.transparent_bg and not depth.started
 	origin._scene_permission_result(origin.SCENE_PERMISSION, true)
-	var occluding: bool = depth.started and origin.depth_node.visible
+	var occluding: bool = depth.started
 	origin._passthrough_changed(1)
 	await process_frame
 	var interrupted := not root.transparent_bg and env.background_mode == Environment.BG_SKY and not depth.started
@@ -138,7 +136,8 @@ func run():
 	var previous = clock.display.mesh
 	var floating = previous.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
 	var glow = previous.get_surface_count() == 2 and clock.shape.shape == null \
-			and previous.surface_get_material(1).transparency == BaseMaterial3D.TRANSPARENCY_ALPHA
+			and previous.surface_get_material(1).shader == preload("res://translucent.gdshader") \
+			and previous.surface_get_material(1).render_priority > previous.surface_get_material(0).render_priority
 	clock.set_support(clock.Support.RESTING)
 	var resting = clock.display.mesh
 	var shadow = resting.surface_get_array_index_len(1) > previous.surface_get_array_index_len(1)

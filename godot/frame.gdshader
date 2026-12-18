@@ -1,5 +1,6 @@
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, shadows_disabled;
+#include "occlusion.gdshaderinc"
 
 uniform vec2 extent;
 uniform float arm;
@@ -38,5 +39,5 @@ void fragment() {
 	vec3 tint = mix(ice, vec3(1.0, 0.67, 0.055), held);
 	float halo = exp(-abs(d) * 90.0) * (0.08 + near * 0.23);
 	ALBEDO = mix(tint * 0.39, tint, stroke);
-	ALPHA = focus * max(stroke, inside * (fill + halo));
+	ALPHA = focus * max(stroke, inside * (fill + halo)) * REAL_VISIBILITY;
 }

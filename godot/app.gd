@@ -14,10 +14,10 @@ var wasm
 var web_callback
 var volume_size := Vector3.ZERO
 var support := Support.FLOATING
-var translucent: StandardMaterial3D
+var translucent := ShaderMaterial.new()
 var display := MeshInstance3D.new()
 var shape := CollisionShape3D.new()
-var material := StandardMaterial3D.new()
+var material := ShaderMaterial.new()
 var pixels: Vector2i
 var image: Image
 var texture: ImageTexture
@@ -29,7 +29,6 @@ func start(app: String) -> bool:
 	collision_mask = 0
 	add_child(display)
 	add_child(shape)
-	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
 	set_process(app == "clock")
 	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
 	if data.is_empty():
@@ -128,11 +127,10 @@ func _draw_pixels(rgba: PackedByteArray):
 
 func _volume(x, y, z):
 	volume_size = Vector3(x, y, z)
-	material.vertex_color_use_as_albedo = true
-	material.vertex_color_is_srgb = true
-	translucent = material.duplicate()
-	translucent.transparency = BaseMaterial3D.TRANSPARENCY_ALPHA
-	translucent.depth_draw_mode = BaseMaterial3D.DEPTH_DRAW_DISABLED
+	material.shader = preload("res://volume.gdshader")
+	translucent.shader = preload("res://translucent.gdshader")
+	# Godot sorts both fading surfaces as transparent. Draw the glow last.
+	translucent.render_priority = 1
 	return 1
 
 func set_support(next: Support):
@@ -171,8 +169,10 @@ func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i
 		arrays[Mesh.ARRAY_NORMAL] = normals
 
 	var colors := PackedColorArray()
+	var srgb := RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	for j in range(0, rgba.size(), 4):
-		colors.append(Color8(rgba[j], rgba[j+1], rgba[j+2], rgba[j+3]))
+		var color := Color8(rgba[j], rgba[j+1], rgba[j+2], rgba[j+3])
+		colors.append(color if srgb else color.srgb_to_linear())
 	arrays[Mesh.ARRAY_COLOR] = colors
 	# Opaque dots must write depth before their translucent glow is blended.
 	var indices := _indices(i)

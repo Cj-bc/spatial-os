@@ -17,6 +17,17 @@ renderer/rendering_method="mobile"
 renderer/rendering_method.mobile="mobile"
 renderer/rendering_method.web="gl_compatibility"
 
+[shader_globals]
+
+web_depth_texture={"type":"sampler2DArray","value":""}
+web_depth_left={"type":"vec3","value":Vector3(0, 0, -1)}
+web_depth_right={"type":"vec3","value":Vector3(0, 0, -1)}
+web_depth_flip={"type":"bool","value":false}
+META_ENVIRONMENT_DEPTH_AVAILABLE={"type":"bool","value":false}
+META_ENVIRONMENT_DEPTH_TEXTURE={"type":"sampler2DArray","value":""}
+META_ENVIRONMENT_DEPTH_PROJECTION_VIEW_LEFT={"type":"mat4","value":Projection(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)}
+META_ENVIRONMENT_DEPTH_PROJECTION_VIEW_RIGHT={"type":"mat4","value":Projection(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)}
+
 [xr]
 openxr/enabled=true
 openxr/environment_blend_mode.android=2

@@ -10,7 +10,7 @@ var passthrough
 var passthrough_available := true
 const SCENE_PERMISSION := "com.oculus.permission.USE_SCENE"
 var depth_provider
-var depth_node: Node3D
+var scene_requested := false
 var scene_allowed := false
 
 func _ready():
@@ -72,7 +72,7 @@ func _start_passthrough(xr: XRInterface):
 		return
 	passthrough = Engine.get_singleton("OpenXRFbPassthroughExtension")
 	passthrough.openxr_fb_passthrough_state_changed.connect(_passthrough_changed)
-	if Engine.has_singleton("OpenXRMetaEnvironmentDepthExtension") and ClassDB.class_exists("OpenXRMetaEnvironmentDepth"):
+	if Engine.has_singleton("OpenXRMetaEnvironmentDepthExtension"):
 		depth_provider = Engine.get_singleton("OpenXRMetaEnvironmentDepthExtension")
 		get_tree().on_request_permissions_result.connect(_scene_permission_result)
 		xr.session_stopping.connect(_set_room_visible.bind(false))
@@ -99,10 +99,8 @@ func _set_room_visible(enabled: bool):
 	elif depth_provider and depth_provider.is_environment_depth_supported():
 		# Ask only once, after passthrough is running. Permission dialogs can
 		# interrupt the session, so a restart must not trigger another prompt.
-		if not depth_node:
-			depth_node = ClassDB.instantiate("OpenXRMetaEnvironmentDepth")
-			depth_node.hide()
-			$Camera.add_child(depth_node)
+		if not scene_requested:
+			scene_requested = true
 			scene_allowed = OS.request_permission(SCENE_PERMISSION)
 		_start_depth()
 
@@ -116,17 +114,16 @@ func _scene_permission_result(permission: String, granted: bool):
 		_stop_depth()
 
 func _start_depth():
-	if scene_allowed and depth_node and get_viewport().transparent_bg:
+	# The material shaders sample the provider directly. A depth node would
+	# reject the boundary pixels before their fractional opacity can blend.
+	if scene_allowed and depth_provider and get_viewport().transparent_bg:
 		if not depth_provider.is_environment_depth_started():
 			depth_provider.start_environment_depth()
-		depth_node.visible = depth_provider.is_environment_depth_started()
-		print("Spatial OS: environment depth=", depth_node.visible)
+		print("Spatial OS: environment depth=", depth_provider.is_environment_depth_started())
 
 func _stop_depth():
-	if depth_node:
-		depth_node.hide()
-		if depth_provider.is_environment_depth_started():
-			depth_provider.stop_environment_depth()
+	if depth_provider and depth_provider.is_environment_depth_started():
+		depth_provider.stop_environment_depth()
 
 func _place_workspace():
 	workspace.position = $Camera.position
