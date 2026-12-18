@@ -5,13 +5,16 @@ const SELECT = "spatial_select"
 
 var touch: XRController3D
 var hand: XRController3D
+var wrist_tracker: StringName
 var active: XRController3D
 var pressed := false
 var armed := false
+var initial_aim := Vector3.ZERO
 
 func setup(origin: XROrigin3D, side: String, id: int):
 	touch = make_controller(origin, side + "_hand", "aim", id)
 	if OS.has_feature("android") and ClassDB.class_exists("OpenXRFbHandTrackingMesh"):
+		wrist_tracker = "/user/hand_tracker/" + side
 		hand = make_controller(origin, "/user/fbhandaim/" + side, "default", id)
 		_add_hand_mesh(origin, side)
 
@@ -49,7 +52,7 @@ static func _light(color: Color) -> StandardMaterial3D:
 
 func _add_hand_mesh(origin: XROrigin3D, side: String):
 	var wrist := XRNode3D.new()
-	wrist.tracker = "/user/hand_tracker/" + side
+	wrist.tracker = wrist_tracker
 	wrist.show_when_tracked = true
 	origin.add_child(wrist)
 	# Instantiate by name so the PC project still imports without the vendor addon.
@@ -67,16 +70,34 @@ func _tracked(controller: XRController3D) -> bool:
 	if not controller or not controller.get_has_tracking_data():
 		return false
 	var pose := controller.get_pose()
-	# The vendor publishes an identity transform with NONE confidence on loss.
-	return pose != null and pose.tracking_confidence != XRPose.XR_TRACKING_CONFIDENCE_NONE
+	return pose != null and pose.tracking_confidence != XRPose.XR_TRACKING_CONFIDENCE_NONE \
+			and pose.transform.is_finite() and not pose.transform.is_equal_approx(Transform3D.IDENTITY)
+
+func _touch_active() -> bool:
+	if not _tracked(touch):
+		return false
+	# OpenXR stops updating poses when a profile unbinds. A cached valid pose
+	# alone must not keep a controller active after it has been put down.
+	var tracker := XRServer.get_tracker(touch.tracker) as XRControllerTracker
+	return tracker != null and tracker.profile.begins_with("/interaction_profiles/")
+
+func _hand_active() -> bool:
+	if not _tracked(hand):
+		return false
+	var wrist := XRServer.get_tracker(wrist_tracker) as XRHandTracker
+	return wrist != null and wrist.has_tracking_data \
+			and wrist.hand_tracking_source != XRHandTracker.HAND_TRACKING_SOURCE_CONTROLLER \
+			and wrist.hand_tracking_source != XRHandTracker.HAND_TRACKING_SOURCE_NOT_TRACKED
 
 func _process(_delta):
 	var next: XRController3D
-	if _tracked(hand):
+	# FB hand aim can outlive the hand during a handover. Prefer a live
+	# controller even if the previous hand aim is still marked valid.
+	if _touch_active():
+		next = touch
+	elif _hand_active():
 		if not hand.is_button_pressed("system_gesture") and not hand.is_button_pressed("menu_gesture"):
 			next = hand
-	elif _tracked(touch):
-		next = touch
 	var down := next != null and next.is_button_pressed("index_pinch" if next == hand else "trigger_click")
 	update_source(next, down)
 
@@ -92,6 +113,7 @@ func update_source(next: XRController3D, down: bool):
 			old.enabled = false
 			old.visible = false
 		active = next
+		initial_aim = Vector3.ZERO
 		pressed = false
 		armed = false
 		if active:
@@ -99,8 +121,14 @@ func update_source(next: XRController3D, down: bool):
 			pointer.visible = true
 			pointer.enabled = true
 			print("Spatial OS: active pointer ", active.tracker)
+			if OS.is_debug_build() and active == touch:
+				initial_aim = -active.global_basis.z
 	if not active:
 		return
+	# Diagnose a stuck beam on device without logging any pose coordinates.
+	if initial_aim != Vector3.ZERO and initial_aim.dot(-active.global_basis.z) < 0.985:
+		print("Spatial OS: controller aim moved ", active.tracker)
+		initial_aim = Vector3.ZERO
 	if not down:
 		armed = true
 	if armed and down != pressed:

@@ -22,6 +22,12 @@ func run():
 	var input = load("res://input.gd").new()
 	scene.add_child(input)
 	var tracker := XRControllerTracker.new()
+	var wrist := XRHandTracker.new()
+	wrist.name = "/user/hand_tracker/left"
+	wrist.has_tracking_data = true
+	wrist.hand_tracking_source = XRHandTracker.HAND_TRACKING_SOURCE_UNOBSTRUCTED
+	input.wrist_tracker = wrist.name
+	XRServer.add_tracker(wrist)
 	tracker.name = "/user/fbhandaim/left"
 	XRServer.add_tracker(tracker)
 	input.hand = input.make_controller(scene, tracker.name, "default", 1)
@@ -62,23 +68,39 @@ func run():
 	var released = plate.held_by == null and input.active == null
 	var touch := XRControllerTracker.new()
 	touch.name = "left_hand"
+	touch.profile = "/interaction_profiles/oculus/touch_controller"
 	XRServer.add_tracker(touch)
 	input.touch = input.make_controller(scene, touch.name, "aim", 1)
-	point(tracker, start, false)
+	# Keep the hand aim valid while the controller becomes active.
+	tracker.set_input("system_gesture", false)
+	tracker.set_input("index_pinch", false)
+	touch.set_pose("aim", Transform3D.IDENTITY.looking_at(scene.workspace.get_node("color").position),
+			Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	await settle()
+	var ray = input.touch.get_node("Pointer")
+	var aimed = ray.last_target == scene.workspace.get_node("color")
 	touch.set_pose("aim", Transform3D.IDENTITY.looking_at(button), Vector3.ZERO, Vector3.ZERO,
 			XRPose.XR_TRACKING_CONFIDENCE_HIGH)
 	await settle()
-	var switched = input.active == input.touch and not input.hand.get_node("Pointer").enabled
+	var switched = input.active == input.touch and not input.hand.get_node("Pointer").enabled \
+			and aimed and ray.last_target == counter
 	var before_trigger = counter.image.get_data()
 	touch.set_input("trigger_click", true)
 	await settle()
 	touch.set_input("trigger_click", false)
 	await settle()
 	var trigger = before_trigger != counter.image.get_data()
+	touch.profile = "none"
+	await settle()
+	var returned = input.active == input.hand and not ray.enabled
+	wrist.has_tracking_data = false
+	await settle()
+	var lost = input.active == null
 	print("pressed=", pressed, " cancelled=", cancelled, " disarmed=", disarmed, " clicked=", clicked,
 			" hover=", hover, " moved=", moved, " released=", released,
-			" switched=", switched, " trigger=", trigger)
+			" switched=", switched, " trigger=", trigger, " returned=", returned, " lost=", lost)
+	XRServer.remove_tracker(wrist)
 	XRServer.remove_tracker(touch)
 	XRServer.remove_tracker(tracker)
 	quit(0 if pressed and cancelled and disarmed and clicked and hover and moved and released
-			and switched and trigger else 1)
+			and switched and trigger and returned and lost else 1)
