@@ -23,6 +23,26 @@ func click(point: Vector3, end := Vector3.ZERO):
 		if down and end != Vector3.ZERO:
 			await aim(end)
 
+func resize_corners(body) -> bool:
+	var handle = body.get_node("Handle")
+	var center: Vector3 = handle.global_position
+	var ok := true
+	for sx in [-1, 1]:
+		for sy in [-1, 1]:
+			var start_scale: float = body.scale.x
+			var corner := Vector3(sx, sy, 0)
+			for amount in [0.04, -0.04]:
+				var half_size: Vector2 = handle.extent / 2 - Vector2.ONE * 0.018
+				var start := Vector3(half_size.x, half_size.y, 0) * corner + Vector3.BACK * 0.006
+				var before: float = body.scale.x
+				await click(handle.to_global(start), handle.to_global(start + corner * amount))
+				var changed: bool = (body.scale.x - before) * signf(amount) > 0.04
+				if not changed or handle.global_position.distance_to(center) > 0.001:
+					push_error("Resize failed for %s at %s by %s" % [body.name, corner, amount])
+					ok = false
+			ok = ok and absf(start_scale - body.scale.x) < 0.015
+	return ok
+
 func run():
 	var origin = load("res://main.tscn").instantiate()
 	root.add_child(origin)
@@ -61,10 +81,23 @@ func run():
 	previous = clock.display.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
 	await create_timer(1.1).timeout
 	var ticking = clock.display.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] != previous
+	var panels = await resize_corners(counter)
+	var plates = await resize_corners(clock)
+	# The front corner of the cube's plate stays accessible beneath its collider.
+	var cube_plate = cube.get_node("Handle")
+	var pivot = cube_plate.global_position
+	await click(cube_plate.to_global(Vector3(0.17, -0.17, 0.006)),
+			cube_plate.to_global(Vector3(0.22, -0.22, 0.006)))
+	var enlarged = cube.scale.x > 1.1 and cube_plate.global_position.distance_to(pivot) < 0.001
+	mesh = cube.display.mesh
+	await click(cube.position)
+	var scaled_hit = enlarged and cube.display.mesh != mesh
 	var start = counter.to_global(Vector3.UP * 0.28)
 	var original_y = counter.position.y
 	await click(start, start + Vector3.UP * 0.2)
 	var dragged = counter.position.y > original_y + 0.1
 	print("counter=", counted, " blue=", blue, " cube=", lit, " clock=", ticking, " drag=", dragged)
 	print("clock glow=", glow, " support=", placement)
-	quit(0 if counted and blue and lit and ticking and dragged and glow and placement else 1)
+	print("panel corners=", panels, " plate corners=", plates, " scaled cube hit=", scaled_hit)
+	quit(0 if counted and blue and lit and ticking and dragged and glow and placement
+			and panels and plates and scaled_hit else 1)

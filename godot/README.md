@@ -37,7 +37,7 @@ godot_console --path godot
 
 Setup verifies both archive hashes, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map and Godot Wasm, and copies the four compiled guests. Rebuild and rerun setup after editing guests. The generated addons, action map and apps are overwritten on setup. Keep local changes outside those paths.
 
-Aim either controller and press the trigger over **+**, a color button or a cube face. Drag any side of a panel frame or the plate beneath a volume. The clock follows the current system time and local offset. To run without a headset, use `godot_console --path godot --xr-mode off` and the left mouse button.
+Aim either controller and press the trigger over **+**, a color button or a cube face. Drag a straight edge of a panel frame or the middle of a plate to move it. Grab an L-shaped corner with a pinch or trigger and move outward or inward to resize around the panel or plate center. The clock follows the current system time and local offset. To run without a headset, use `godot_console --path godot --xr-mode off` and the left mouse button.
 
 ## Verification
 
@@ -45,11 +45,11 @@ Aim either controller and press the trigger over **+**, a color button or a cube
 godot_console --headless --xr-mode off --path godot --script res://test.gd
 ```
 
-Expect seven true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks panel pixel changes, cube mesh replacement and handle motion. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
+Expect ten true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
 
 Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by its plate.
 
-The input test uses a synthetic XRControllerTracker to exercise press, tracking loss, reacquisition, click, hover, plate dragging, system gesture cancellation and switching back to Touch trigger input through XR Tools.
+The input test uses a synthetic XRControllerTracker to exercise press, tracking loss, reacquisition, click, hover, plate dragging, system gesture cancellation and switching to Touch while hand aim is still valid, controller aim movement and switching back to hands when Touch unbinds. On Quest, look for `active pointer left_hand` or `right_hand` followed by `controller aim moved` after turning the controller by about 10 degrees.
 
 ```powershell
 godot_console --headless --xr-mode off --path godot --script res://test_input.gd
