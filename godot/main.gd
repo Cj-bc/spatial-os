@@ -2,7 +2,7 @@ extends XROrigin3D
 
 const App = preload("res://app.gd")
 const Handle = preload("res://handle.gd")
-const Pointer = preload("res://addons/godot-xr-tools/functions/function_pointer.tscn")
+const SideInput = preload("res://input.gd")
 var mouse: XRController3D
 var workspace := Node3D.new()
 
@@ -12,27 +12,36 @@ func _ready():
 	if xr and xr.is_initialized():
 		get_viewport().use_xr = true
 		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
-		_controller("left_hand")
-		_controller("right_hand")
+		_controller("left", 1)
+		_controller("right", 2)
 		# Floor-based runtimes report eye height only after tracking starts.
 		xr.session_visible.connect(_place_workspace, CONNECT_ONE_SHOT)
 	else:
-		mouse = _controller("right_hand")
-	var index := 0
-	for app in ["counter", "color", "clock", "cube"]:
+		mouse = SideInput.make_controller(self, "right_hand", "aim", 2)
+		var pointer = mouse.get_node("Pointer")
+		pointer.active_button_action = "trigger_click"
+		pointer.show_laser = XRToolsFunctionPointer.LaserShow.HIDE
+		pointer.enabled = true
+		pointer.visible = true
+	var layout := {
+		"counter": Vector3(-0.34, 0.12, -1.55),
+		"color": Vector3(0.34, 0.12, -1.55),
+		"clock": Vector3(-0.32, -0.39, -1.40),
+		"cube": Vector3(0.32, -0.42, -1.44),
+	}
+	for app in layout:
 		var body := App.new()
 		body.name = app
 		workspace.add_child(body)
-		body.position = Vector3((index - 1) * 0.62, 0, -1.65) if index < 3 else Vector3(0, -0.49, -1.45)
+		body.position = layout[app]
+		body.rotation.y = atan2(-body.position.x, -body.position.z)
 		if not body.start(app):
 			push_error("Could not initialize " + app)
 			body.queue_free()
 		else:
 			var handle := Handle.new()
 			handle.name = "Handle"
-			handle.position.y = body.volume_size.y / 2 + 0.05 if body.volume_size.y else 0.31
 			body.add_child(handle)
-		index += 1
 	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, workspace.get_child_count()])
 
 func _place_workspace():
@@ -40,24 +49,14 @@ func _place_workspace():
 	workspace.rotation.y = $Camera.rotation.y
 	print("Spatial OS: workspace placed")
 
-func _controller(hand: String) -> XRController3D:
-	var controller := XRController3D.new()
-	controller.tracker = hand
-	controller.pose = "aim"
-	add_child(controller)
-	# Recenter without resetting the guests when the headset was asleep at launch.
-	controller.button_pressed.connect(func(button):
+func _controller(side: String, id: int):
+	var input := SideInput.new()
+	add_child(input)
+	input.setup(self, side, id)
+	input.touch.button_pressed.connect(func(button):
 		if button == "ax_button":
 			_place_workspace()
 	)
-	var pointer := Pointer.instantiate()
-	pointer.y_offset = 0.0
-	pointer.laser_length = XRToolsFunctionPointer.LaserLength.COLLIDE
-	pointer.set_meta("pointer_id", 1 if hand == "left_hand" else 2)
-	if not get_viewport().use_xr:
-		pointer.show_laser = XRToolsFunctionPointer.LaserShow.HIDE
-	controller.add_child(pointer)
-	return controller
 
 func _input(event):
 	if not mouse:

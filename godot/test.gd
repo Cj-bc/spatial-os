@@ -61,9 +61,10 @@ func run():
 	previous = clock.display.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
 	await create_timer(1.1).timeout
 	var ticking = clock.display.mesh.surface_get_arrays(0)[Mesh.ARRAY_VERTEX] != previous
-	var start = counter.get_node("Handle").global_position
+	var start = counter.to_global(Vector3.UP * 0.28)
+	var original_y = counter.position.y
 	await click(start, start + Vector3.UP * 0.2)
-	var dragged = counter.position.y > 0.1
+	var dragged = counter.position.y > original_y + 0.1
 	print("counter=", counted, " blue=", blue, " cube=", lit, " clock=", ticking, " drag=", dragged)
 	print("clock glow=", glow, " support=", placement)
 	quit(0 if counted and blue and lit and ticking and dragged and glow and placement else 1)

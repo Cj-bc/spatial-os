@@ -28,7 +28,6 @@ func start(app: String) -> bool:
 	add_child(display)
 	add_child(shape)
 	material.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
-	display.material_override = material
 	set_process(app == "clock")
 	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
 	if data.is_empty():
@@ -93,11 +92,13 @@ func _draw_pixels(rgba: PackedByteArray):
 		texture.update(image)
 	else:
 		texture = ImageTexture.create_from_image(image)
-		material.albedo_texture = texture
+		var panel := ShaderMaterial.new()
+		panel.shader = preload("res://panel.gdshader")
+		panel.set_shader_parameter("pixels", texture)
+		display.material_override = panel
 
 func _volume(x, y, z):
 	volume_size = Vector3(x, y, z)
-	display.material_override = null
 	material.vertex_color_use_as_albedo = true
 	material.vertex_color_is_srgb = true
 	translucent = material.duplicate()
