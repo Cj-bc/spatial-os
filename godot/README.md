@@ -20,7 +20,9 @@ adb -s <serial> shell am start -a android.intent.action.MAIN -c com.oculus.inten
 adb -s <serial> logcat -d -s godot
 ```
 
-Look for four app-ready lines, `OpenXR=true, apps=4` and `workspace placed`. Disconnect USB and use the Touch controllers. A or X recenters the workspace at the headset without restarting guests. Use the trigger for clicks and drags. The Android action map binds only the Touch profile.
+Look for four app-ready lines, `OpenXR=true, apps=4` and `workspace placed`. Disconnect USB and use either Touch controllers or tracked hands. A or X recenters the workspace without restarting guests. The action map binds Touch. On Quest the OpenXR Vendors hand aim extension supplies a separate pose and index pinch for each hand. Both feed the same XR Tools pointer behavior.
+
+With headset hand tracking enabled, set the controllers down and hold your hands in view. Aim the ray and pinch thumb to index finger for a click. Keep pinching to drag. The frame or plate appears as the ray approaches and turns gold during a drag. Tracking loss cancels a press. Release the pinch before selecting again. Pick the controllers back up to return to trigger input.
 
 ## Run on PC
 
@@ -35,7 +37,7 @@ godot_console --path godot
 
 Setup verifies both archive hashes, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map and Godot Wasm, and copies the four compiled guests. Rebuild and rerun setup after editing guests. The generated addons, action map and apps are overwritten on setup. Keep local changes outside those paths.
 
-Aim either controller and press the trigger over **+**, a color button or a cube face. Hold the blue bar above an object and move the pointer to reposition it. The clock follows the current system time and local offset. To run without a headset, use `godot_console --path godot --xr-mode off` and the left mouse button.
+Aim either controller and press the trigger over **+**, a color button or a cube face. Drag any side of a panel frame or the plate beneath a volume. The clock follows the current system time and local offset. To run without a headset, use `godot_console --path godot --xr-mode off` and the left mouse button.
 
 ## Verification
 
@@ -45,10 +47,16 @@ godot_console --headless --xr-mode off --path godot --script res://test.gd
 
 Expect seven true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks panel pixel changes, cube mesh replacement and handle motion. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. The native workspace currently keeps volumes floating. The test supplies resting and mounted states directly because room snapping is still web-only.
 
-Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by the blue bar above the digits.
+Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by its plate.
+
+The input test uses a synthetic XRControllerTracker to exercise press, tracking loss, reacquisition, click, hover, plate dragging, system gesture cancellation and switching back to Touch trigger input through XR Tools.
+
+```powershell
+godot_console --headless --xr-mode off --path godot --script res://test_input.gd
+```
 
 ## Host boundary
 
 Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
 
-Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management, compositor swapping, hand tracking, passthrough, room snapping and depth occlusion remain web-host features.
+Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management, compositor swapping, passthrough, room snapping and depth occlusion remain web-host features.
