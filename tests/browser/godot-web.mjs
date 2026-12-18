@@ -39,7 +39,8 @@ const browser = spawn(process.env.CHROME_BIN || "google-chrome", [
 ], { windowsHide: true });
 const pending = new Set(["counter", "clock", "color", "cube"]);
 const checks = ["Spatial OS: OpenXR=false, apps=4"];
-if (deployed) checks.push("hand joints left_hand true", "WebXR pinch released",
+if (deployed) checks.push("WebXR red panel visibility [false,true,true,false,true,true]",
+  "hand joints left_hand true", "WebXR pinch released",
   "hand joints left_hand false", "Spatial OS: WebXR ended");
 let output = "";
 const passed = () => !pending.size && checks.every(message => output.includes(message));
@@ -59,7 +60,7 @@ try {
     throw new Error("Godot checks failed: " + [...pending, ...checks.filter(m => !output.includes(m))].join(", "));
   }
   console.log("Godot Web initialized all four Wasm apps");
-  if (deployed) console.log("WebXR controller to hand, pinch and return to controller passed");
+  if (deployed) console.log("WebXR stereo depth, missing depth, handoff and pinch passed");
 } finally {
   clearTimeout(timeout);
   server.close();

@@ -39,7 +39,15 @@ adb -s <serial> logcat -d -s godot
 
 Look for four app-ready lines, `OpenXR=true, apps=4` and `workspace placed`. Disconnect USB and use either Touch controllers or tracked hands. A or X recenters the workspace without restarting guests. The action map binds Touch. On Quest the OpenXR Vendors hand aim extension supplies a separate pose and index pinch for each hand. Both feed the same XR Tools pointer behavior.
 
-On Quest, the room appears behind the workspace automatically when the Meta passthrough layer starts. Look for `Spatial OS: passthrough visible=true` in the log. The headset compositor supplies the background. Guests receive no camera frames. If the layer is unavailable or interrupted the VR sky remains visible until it starts again. Confirm on device that the room is visible between apps, the panels remain opaque and the background returns after sleep. Real-world depth occlusion is still web-only.
+On Quest, the room appears behind the workspace automatically when the Meta passthrough layer starts. Look for `Spatial OS: passthrough visible=true` in the log. The headset compositor supplies the background. Guests receive no camera frames. If the layer is unavailable or interrupted the VR sky remains visible until it starts again.
+
+## Real-world depth occlusion
+
+On standalone Quest, allow the spatial data permission (`com.oculus.permission.USE_SCENE`) when prompted. On supported headsets the Meta Environment Depth node writes measured geometry into the camera depth buffer while passthrough runs. Look for `Spatial OS: environment depth=true`. Denying access keeps passthrough available.
+
+In Quest Browser, choose **Enter AR**. The Web export requests optional GPU depth sensing. The renderer uses the current frame's two texture-array layers to fill the stereo depth buffer, with a 2 cm plus 3% distance tolerance for noisy measurements. A missing depth sample leaves that pixel visible. VR and desktop modes do not request depth. Occlusion only changes rendering, so a ray may still select an obscured panel.
+
+On device, move a real object between your eyes and a panel. Check each eye separately, move the object behind the panel, then repeat after sleep and resume. The CI browser check uses synthetic near and far layers, swaps them between the eyes, then drops the depth feed and samples the resulting panel pixels.
 
 With headset hand tracking enabled, set the controllers down and hold your hands in view. Aim the ray and pinch thumb to index finger for a click. Keep pinching to drag. The frame or plate appears as the ray approaches and turns gold during a drag. Tracking loss cancels a press. Release the pinch before selecting again. Pick the controllers back up to return to trigger input.
 
@@ -78,4 +86,4 @@ godot_console --headless --xr-mode off --path godot --script res://test_input.gd
 
 Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
 
-Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management, compositor swapping, room snapping and depth occlusion remain web-host features.
+Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management, compositor swapping and room snapping remain TypeScript host features.

@@ -13,8 +13,9 @@
     handedness: "left", targetRayMode: "tracked-pointer", targetRaySpace: pose(0, 1.6, -0.1),
   };
   const hand = { ...controller, hand: new Map(), targetRaySpace: pose(-0.34, 1.59, -0.1) };
+  const eyes = [view, { ...view }];
   const frame = {
-    getViewerPose: () => ({ transform, views: [view, view] }),
+    getViewerPose: () => ({ transform, views: eyes }),
     getPose: space => ({ transform: space }),
     fillPoses(_, space, data) {
       for (let i = 0; i < 25; i++) data.set(pose(-0.34, 1.5 + i * 0.004, -0.2).matrix, i * 16);
@@ -27,22 +28,58 @@
   };
   WebGL2RenderingContext.prototype.makeXRCompatible = async () => {};
   window.XRMediaBinding = undefined;
+  let gl, ticks = 0;
   window.XRWebGLLayer = class {
-    getViewport() { return { x: 0, y: 0, width: 320, height: 320 }; }
+    constructor(session, context) { gl = context; }
+    getViewport(eye) { return { x: eyes.indexOf(eye) * 320, y: 0, width: 320, height: 320 }; }
   };
+  window.XRWebGLBinding = class {
+    constructor() {
+      const old = gl.getParameter(gl.TEXTURE_BINDING_2D_ARRAY);
+      this.texture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, this.texture);
+      gl.texStorage3D(gl.TEXTURE_2D_ARRAY, 1, gl.R8, 4, 4, 2);
+      // Left: a nearby wall (~25 cm). Right: a wall behind the panel (~2.4 m).
+      // Swap after 10 frames, then simulate losing the depth feed.
+      gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, 4, 4, 2, gl.RED, gl.UNSIGNED_BYTE,
+        new Uint8Array(32).fill(204, 0, 16).fill(250, 16));
+      gl.bindTexture(gl.TEXTURE_2D_ARRAY, old);
+    }
+    getDepthInformation(eye) {
+      if (ticks >= 20) return null;
+      return { texture: this.texture, imageIndex: eyes.indexOf(eye) ^ Number(ticks >= 10),
+        textureType: "texture-array", projectionMatrix: view.projectionMatrix };
+    }
+  };
+  const pixels = [];
+  function samplePanels() {
+    const old = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    const rgba = new Uint8Array(4);
+    for (const x of [195, 515]) {
+      gl.readPixels(x, 177, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, rgba);
+      pixels.push(rgba[0] > 150 && rgba[1] < 120);
+    }
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, old);
+    console.log("WebXR red panel visibility", JSON.stringify(pixels));
+  }
   Object.defineProperty(navigator, "xr", { value: {
-    isSessionSupported: async mode => mode === "immersive-vr",
+    isSessionSupported: async mode => mode === "immersive-ar",
     async requestSession(mode, options) {
       if (!options.optionalFeatures.includes("hand-tracking")) throw Error("Hand tracking not requested");
       const session = new EventTarget();
+      if (!options.optionalFeatures.includes("depth-sensing") ||
+          options.depthSensing?.usagePreference[0] !== "gpu-optimized") throw Error("Missing depth options");
+      session.enabledFeatures = ["depth-sensing", "hand-tracking"];
+      session.depthUsage = "gpu-optimized";
       const emit = (type, props) => session.dispatchEvent(Object.assign(new Event(type), props));
       session.updateRenderState = () => {};
       session.requestReferenceSpace = async () => new EventTarget();
       session.end = async () => {};
       session.visibilityState = "visible";
-      let ticks = 0;
       session.requestAnimationFrame = callback => requestAnimationFrame(time => {
-        callback(time, frame);
+        callback(time, { ...frame });
+        if ([8, 18, 28].includes(ticks)) samplePanels();
         ticks++;
         if (ticks === 5) emit("inputsourceschange", { added: [controller], removed: [] });
         if (ticks === 15) emit("inputsourceschange", { added: [hand], removed: [controller] });
