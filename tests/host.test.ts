@@ -12,10 +12,11 @@ import {
   FrameError,
   Host,
   type TimedAppModule,
+  type TimedVolumeAppModule,
   validateFrame,
   type VolumeAppModule,
 } from "../host/runtime/host.ts";
-import type { FrameResult, Plane, Quad, Ray, SpatialEvent, Vec3 } from "../host/runtime/types.ts";
+import type { FrameResult, Plane, Quad, Ray, SpatialEvent, Vec3, VolumeSupport } from "../host/runtime/types.ts";
 import {
   bindSurfaces,
   bindVolumes,
@@ -399,32 +400,34 @@ function fakeClock(ms: number, offset = 0): HostClock & { ms: number; offset: nu
 /** 2026-12-07T00:00:00Z */
 const DEC_7 = 1_796_601_600_000;
 
-async function bootClock(clock: HostClock) {
+async function bootClock(clock: HostClock, compositor = mod<CompositorModule>("compositor")) {
   const faults: string[] = [];
-  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load, {
+  const host = await Host.create("compositor", await compositor, load, {
     onFault: (who) => faults.push(who),
   }, clock);
-  const owner = await host.launch("clock", await mod<TimedAppModule>("clock"), "timed-app");
+  const owner = await host.launch("clock", await mod<TimedVolumeAppModule>("clock"), "timed-volume-app");
   host.frame([]);
   return { host, owner, faults };
 }
 
+const volumeOf = (host: Host, owner: OwnerId) => host.registry.volumesOwnedBy(owner)[0];
+
 Deno.test("the clock app redraws once each new second and not in between", async () => {
   const clock = fakeClock(DEC_7 + 100);
   const { host, owner, faults } = await bootClock(clock);
-  const first = surfaceOf(host, owner);
-  const [v0, p0] = [first.version, first.pixels];
+  const first = volumeOf(host, owner);
+  const [v0, p0] = [first.version, first.mesh.positions];
 
   clock.ms += 800;
   host.frame([]);
-  assertEquals(surfaceOf(host, owner).version, v0, "same second, no tick");
+  assertEquals(volumeOf(host, owner).version, v0, "same second, no tick");
 
   clock.ms += 200;
   host.frame([]);
-  assertEquals(surfaceOf(host, owner).version, v0 + 1, "next second ticks once");
-  assertNotEquals(surfaceOf(host, owner).pixels, p0, "the seconds changed");
+  assertEquals(volumeOf(host, owner).version, v0 + 1, "next second ticks once");
+  assertNotEquals(volumeOf(host, owner).mesh.positions, p0, "the seconds changed");
   host.frame([]);
-  assertEquals(surfaceOf(host, owner).version, v0 + 1);
+  assertEquals(volumeOf(host, owner).version, v0 + 1);
   assertEquals(faults, []);
 });
 
@@ -433,21 +436,85 @@ Deno.test("the clock app shows local time: the UTC offset is applied", async () 
   const tokyo = await bootClock(fakeClock(DEC_7, 9 * 3600));
   const utc = await bootClock(fakeClock(DEC_7 + 9 * 3600 * 1000, 0));
   const midnight = await bootClock(fakeClock(DEC_7, 0));
-  const px = ({ host, owner }: { host: Host; owner: OwnerId }) => surfaceOf(host, owner).pixels;
-  assertEquals(px(tokyo), px(utc));
-  assertNotEquals(px(tokyo), px(midnight));
+  const dots = ({ host, owner }: { host: Host; owner: OwnerId }) => volumeOf(host, owner).mesh.positions;
+  assertEquals(dots(tokyo), dots(utc));
+  assertNotEquals(dots(tokyo), dots(midnight));
 });
 
-Deno.test("the clock interface is granted only to timed-app launches", async () => {
+/** The real compositor, with what holds each volume up replaced by `support.now` if set. */
+function steeredCompositor(support: { now?: VolumeSupport }): CompositorModule {
+  return {
+    async instantiate(getCore, imports) {
+      const real = await (await mod<CompositorModule>("compositor")).instantiate(getCore, imports);
+      return {
+        ...real,
+        compositor: {
+          frame(...args) {
+            const r = real.compositor.frame(...args);
+            const now = support.now;
+            return now ? { ...r, volumes: r.volumes.map((v) => ({ ...v, support: now })) } : r;
+          },
+        },
+      };
+    },
+  };
+}
+
+Deno.test("a volume's app is told when what holds it up changes, and only then", async () => {
+  const support: { now?: VolumeSupport } = {};
+  const { host, owner, faults } = await bootClock(fakeClock(DEC_7), Promise.resolve(steeredCompositor(support)));
+  // Dots of the shadow are the black vertices; the text is never black.
+  const shadow = () => {
+    const { colors } = volumeOf(host, owner).mesh;
+    let n = 0;
+    for (let i = 0; i < colors.length; i += 4) if (colors[i] + colors[i + 1] + colors[i + 2] === 0) n++;
+    return n;
+  };
+  const version = () => volumeOf(host, owner).version;
+  const v0 = version();
+  assertEquals(shadow(), 0, "floating: no shadow");
+
+  support.now = "floating";
+  host.frame([]);
+  assertEquals(version(), v0, "a volume starts floating, so that is no change");
+
+  support.now = "resting";
+  host.frame([]);
+  assertEquals(version(), v0 + 1, "told once");
+  assert(shadow() > 0, "resting on a surface, it casts a shadow");
+  host.frame([]);
+  assertEquals(version(), v0 + 1, "and not told again while it stays there");
+
+  support.now = "mounted";
+  host.frame([]);
+  assertEquals(version(), v0 + 2);
+  assertEquals(shadow(), 0, "on a wall: no shadow");
+  assertEquals(faults, []);
+});
+
+Deno.test("the clock interface is granted only to timed launches", async () => {
   const { host } = await boot();
   const count = host.registry.all().length;
   const clock = await mod<AppModule>("clock");
-  await assertRejects(() => host.launch("clock", clock), TypeError, "spatial:system/clock");
+  await assertRejects(() => host.launch("clock", clock), TypeError, "spatial:system/");
+  // The clock also needs volumes, which a timed-app launch does not grant.
+  await assertRejects(
+    () => host.launch("clock", clock as unknown as TimedAppModule, "timed-app"),
+    TypeError,
+    "spatial:system/volumes",
+  );
+  // And the wall clock, which a volume-app launch does not grant.
+  await assertRejects(
+    () => host.launch("clock", clock as unknown as VolumeAppModule, "volume-app"),
+    TypeError,
+    "spatial:system/clock",
+  );
   // A plain app launched as timed-app has no ticker to call.
   const counter = await mod<TimedAppModule>("counter");
   await assertRejects(() => host.launch("counter", counter, "timed-app"), TypeError, "spatial:system/ticker");
   host.frame([]);
   assertEquals(host.registry.all().length, count);
+  assertEquals(host.registry.volumes(), []);
 });
 
 Deno.test("the volumes interface is granted only to volume-app launches", async () => {
@@ -630,7 +697,7 @@ Deno.test("compositor output is validated before use", () => {
     opacity: 1,
   };
   const vol = r.createVolume(r.newOwner(), { x: 0.3, y: 0.3, z: 0.3 });
-  const placement = { volumeId: vol, center: v3(), orientation: turn, scale: 1 };
+  const placement = { volumeId: vol, center: v3(), orientation: turn, scale: 1, support: "floating" as const };
   const ray = { origin: v3(), direction: v3(1) };
   const volumeDelivery = { volumeId: vol, event: { pointerId: 1, phase: "down" as const, ray, point: v3() } };
   const ok: FrameResult = {
@@ -690,6 +757,10 @@ Deno.test("compositor output is validated before use", () => {
     ["NaN volume center", { ...ok, volumes: [{ ...placement, center: v3(NaN) }] }],
     ["volume rotation that scales", { ...ok, volumes: [{ ...placement, orientation: { ...turn, w: 2 } }] }],
     ["volume scale of zero", { ...ok, volumes: [{ ...placement, scale: 0 }] }],
+    ["unknown volume support", {
+      ...ok,
+      volumes: [{ ...placement, support: "orbiting" as unknown as VolumeSupport }],
+    }],
     ["negative volume scale", { ...ok, volumes: [{ ...placement, scale: -1 }] }],
     ["NaN volume scale", { ...ok, volumes: [{ ...placement, scale: NaN }] }],
     ["volume scaled past the limit", {
@@ -926,6 +997,7 @@ Deno.test("replacing the compositor cancels a press on a volume too", async () =
             seen.push(`${event.pointerId}:${event.phase}`);
             inner.onVolumePointer(event);
           },
+          onVolumeSupport: (support) => inner.onVolumeSupport(support),
         },
       };
     },

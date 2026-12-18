@@ -2,14 +2,22 @@
 // The page's side panel: lists the running apps with a button to close each, adds apps
 // from the ones built into the page, and replaces the compositor. It only calls the
 // host's lifecycle methods; the host applies them at the start of the next frame.
-import type { AppModule, CompositorModule, Host, TimedAppModule, VolumeAppModule } from "../host/runtime/host.ts";
+import type {
+  AppModule,
+  CompositorModule,
+  Host,
+  TimedAppModule,
+  TimedVolumeAppModule,
+  VolumeAppModule,
+} from "../host/runtime/host.ts";
 import type { OwnerId } from "../host/surfaces/registry.ts";
 
 /** An app the page can start, with the world it is built for and so the imports it gets. */
 export type CatalogApp =
   | { world: "app"; module: AppModule }
   | { world: "timed-app"; module: TimedAppModule }
-  | { world: "volume-app"; module: VolumeAppModule };
+  | { world: "volume-app"; module: VolumeAppModule }
+  | { world: "timed-volume-app"; module: TimedVolumeAppModule };
 
 /** Starts one copy of `app` with the imports of its world. */
 export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<OwnerId> {
@@ -20,6 +28,8 @@ export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<O
       return host.launch(name, app.module, "timed-app");
     case "volume-app":
       return host.launch(name, app.module, "volume-app");
+    case "timed-volume-app":
+      return host.launch(name, app.module, "timed-volume-app");
   }
 }
 

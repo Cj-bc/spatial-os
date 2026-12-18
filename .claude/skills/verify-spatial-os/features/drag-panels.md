@@ -16,7 +16,7 @@ Every panel has a 4 cm frame around it. Pressing the frame and moving the pointe
 
 Preconditions: baseline.
 
-- **Drag clock down.** Run `D state` and note `clock`'s centre (`1, 0, -2`). Run `D drag-panel clock 0 120`. Output `to` has a lower `y` (about −0.59) with `|center|` still about 2.2 m. `D state` shows the same new centre after release. Screenshots before and after.
+- **Drag color down.** Run `D state` and note `color`'s centre (`0.5, 0, -2`). Run `D drag-panel color 0 120`. Output `to` has a lower `y` with `|center|` still about 2 m. `D state` shows the same new centre after release. Screenshots before and after.
 - **No app input.** Run `D count counter 240,240,240`, then `D drag-panel counter 0 60`, then count again: the number is unchanged.
 - **Limits.** Drag a panel by a large amount (e.g. `D drag-panel color 0 -2000`): its distance from the origin in `state` stays within 0.5–6 m.
 - **Proof.** `state` before/after, the `drag-panel` output, screenshots, in `.verify/evidence/drag-panels-<ts>/`.

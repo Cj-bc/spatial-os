@@ -107,12 +107,16 @@ export interface VolumeInfo {
   size: Vec3;
   collider: Collider;
 }
+/** What holds a volume up: nothing, a level surface it rests on, or a wall it hangs on. */
+export type VolumeSupport = "floating" | "resting" | "mounted";
+export const VOLUME_SUPPORTS: readonly VolumeSupport[] = ["floating", "resting", "mounted"];
 export interface VolumePlacement {
   volumeId: number;
   center: Vec3;
   orientation: Quat;
   /** Enlarges the box and its contents evenly about `center`. */
   scale: number;
+  support: VolumeSupport;
 }
 export interface VolumePointerEvent {
   pointerId: number;
