@@ -6,11 +6,14 @@ if (!$Ndk -or !(Test-Path "$Ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clan
 }
 if ((Resolve-Path .).Path -ne (Split-Path $PSScriptRoot)) { throw 'Run from repository root' }
 
-wslc run --rm -v "${PWD}:/work" -v spatial-os-cargo:/usr/local/cargo/registry spatial-os-dev sh -ec '
-    cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube
-    cd native
-    rustup target add aarch64-linux-android
-    cargo rustc --locked --target aarch64-linux-android --release --crate-type staticlib'
+# Join explicitly so a Windows Git checkout cannot pass CRLF to the Linux shell.
+$commands = @(
+    'cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube'
+    'cd native'
+    'rustup target add aarch64-linux-android'
+    'cargo rustc --locked --target aarch64-linux-android --release --crate-type staticlib'
+)
+wslc run --rm -v "${PWD}:/work" -v spatial-os-cargo:/usr/local/cargo/registry spatial-os-dev sh -ec ($commands -join "`n")
 if ($LASTEXITCODE) { throw 'Rust build failed' }
 
 . "$PSScriptRoot/setup.ps1"
