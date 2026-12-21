@@ -182,9 +182,10 @@ func room_planes() -> Array:
 
 func refresh_web_planes() -> String:
 	web_planes.clear()
+	var features: String = room_source.roomStatus()
 	var planes = room_source.planes()
 	if planes == null:
-		return "WebXR planes: waiting for tracking"
+		return "WebXR planes: waiting for tracking | " + features
 	var walls := 0
 	var levels := 0
 	for i in int(planes.length):
@@ -208,5 +209,5 @@ func refresh_web_planes() -> String:
 				continue
 		web_planes.append({"pose": pose, "polygon": polygon, "label": label})
 	if room_source.planeIssue:
-		return "WebXR planes: " + str(room_source.planeIssue)
-	return "WebXR planes: walls=%d, level=%d" % [walls, levels]
+		return "WebXR planes: " + str(room_source.planeIssue) + " | " + features
+	return "WebXR planes: walls=%d, level=%d | %s" % [walls, levels, features]

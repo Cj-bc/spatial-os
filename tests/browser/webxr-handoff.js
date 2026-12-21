@@ -17,6 +17,7 @@
   const polygon = [{ x: -1, z: -1 }, { x: 1, z: -1 }, { x: 1, z: 1 }, { x: -1, z: 1 }];
   const wall = { matrix: new Float32Array([1,0,0,0, 0,0,1,0, 0,-1,0,0, 0,1.6,-1.6,1]) };
   const frame = {
+    detectedMeshes: new Set([{}]),
     detectedPlanes: new Set([
       { planeSpace: null, polygon },
       { planeSpace: wall, polygon, semanticLabel: "wall_face" },
@@ -105,8 +106,12 @@
       const session = new EventTarget();
       if (!options.optionalFeatures.includes("depth-sensing") ||
           options.depthSensing?.usagePreference[0] !== "gpu-optimized") throw Error("Missing depth options");
-      if (!options.optionalFeatures.includes("plane-detection")) throw Error("Missing plane detection");
-      session.enabledFeatures = ["depth-sensing", "hand-tracking", "plane-detection"];
+      for (const feature of ["plane-detection", "mesh-detection"]) {
+        if (!options.requiredFeatures.includes(feature) || options.optionalFeatures.includes(feature)) {
+          throw Error("AR must require " + feature);
+        }
+      }
+      session.enabledFeatures = ["depth-sensing", "hand-tracking", "plane-detection", "mesh-detection"];
       session.depthUsage = "gpu-optimized";
       const emit = (type, props) => session.dispatchEvent(Object.assign(new Event(type), props));
       session.updateRenderState = () => {};

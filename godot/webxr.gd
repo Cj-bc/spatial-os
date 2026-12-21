@@ -6,6 +6,8 @@ var xr
 var origin
 var bar := HBoxContainer.new()
 var status := Label.new()
+var basic_ar := Button.new()
+var require_room := false
 var sides := []
 var hands := []
 var place_pending := false
@@ -24,6 +26,11 @@ func _ready():
 	add_child(bar)
 	bar.position = Vector2(16, 16)
 	bar.add_theme_constant_override("separation", 10)
+	basic_ar.text = "Basic AR"
+	basic_ar.custom_minimum_size = Vector2(124, 48)
+	basic_ar.pressed.connect(_enter.bind("immersive-ar", true))
+	basic_ar.hide()
+	bar.add_child(basic_ar)
 	bar.add_child(status)
 	xr.session_supported.connect(_supported)
 	xr.session_started.connect(_started)
@@ -44,14 +51,19 @@ func _supported(mode: String, supported: bool):
 	bar.add_child(button)
 	bar.move_child(status, -1)
 
-func _enter(mode: String):
+func _enter(mode: String, basic := false):
 	# initialize must run directly in the user gesture on WebXR.
 	bar.hide()
 	xr.session_mode = mode
 	xr.required_features = "local"
-	xr.optional_features = "local-floor, hand-tracking, plane-detection"
+	xr.optional_features = "local-floor,hand-tracking"
+	require_room = mode == "immersive-ar" and not basic
+	if require_room:
+		xr.required_features += ",plane-detection,mesh-detection"
+	else:
+		xr.optional_features += ",plane-detection"
 	if mode == "immersive-ar":
-		xr.optional_features += ", depth-sensing"
+		xr.optional_features += ",depth-sensing"
 		if not depth_texture:
 			var blank := Image.create(1, 1, false, Image.FORMAT_R8)
 			depth_texture = Texture2DArray.new()
@@ -64,10 +76,15 @@ func _enter(mode: String):
 
 func _failed(message: String):
 	push_warning(message)
-	status.text = "WebXR could not start. Try again."
+	if require_room:
+		basic_ar.show()
+		status.text = "AR failed with plane + mesh required. Check permissions or try Basic AR."
+	else:
+		status.text = "WebXR could not start. Try again."
 	bar.show()
 
 func _started():
+	basic_ar.hide()
 	origin.room_source = JavaScriptBridge.get_interface("SpatialDepth")
 	plane_delay = 0.0
 	plane_status = ""

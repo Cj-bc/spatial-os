@@ -65,6 +65,19 @@ window.SpatialDepth = (() => {
     return texture && xr.frame && id === handle ? texture : original;
   }
 
+  // A browser may return an empty set even when a feature was not granted.
+  function roomStatus() {
+    const enabled = xr.session?.enabledFeatures;
+    const state = name => !enabled ? "?" : enabled.includes(name) ? "on" : "off";
+    let meshes = "?";
+    try {
+      meshes = xr.frame?.detectedMeshes?.size ?? "?";
+    } catch (error) {
+      meshes = error.name;
+    }
+    return `planes=${state("plane-detection")}, meshes=${state("mesh-detection")} (${meshes})`;
+  }
+
   let planeIssue = "";
   function planes() {
     if (!xr?.frame || !xr.space) return null;
@@ -90,12 +103,12 @@ window.SpatialDepth = (() => {
         }
       }
       if (result.length) planeIssue = "";
-      else if (!planeIssue) planeIssue = detected.size ? "no tracked poses" : "none (check Space Setup)";
+      else if (!planeIssue) planeIssue = detected.size ? "no tracked poses" : "0 planes returned";
     } catch (error) {
       planeIssue = error.name;
     }
     return result;
   }
 
-  return { request, update, resolve, planes, get planeIssue() { return planeIssue; } };
+  return { request, update, resolve, planes, roomStatus, get planeIssue() { return planeIssue; } };
 })();
