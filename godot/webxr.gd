@@ -49,7 +49,7 @@ func _enter(mode: String):
 	xr.required_features = "local"
 	xr.optional_features = "local-floor, hand-tracking"
 	if mode == "immersive-ar":
-		xr.optional_features += ", depth-sensing"
+		xr.optional_features += ", depth-sensing, plane-detection"
 		if not depth_texture:
 			var blank := Image.create(1, 1, false, Image.FORMAT_R8)
 			depth_texture = Texture2DArray.new()
@@ -68,6 +68,7 @@ func _failed(message: String):
 func _started():
 	if xr.session_mode == "immersive-ar":
 		depth_bridge = JavaScriptBridge.get_interface("SpatialDepth")
+		origin.room_source = depth_bridge
 	var pointer = origin.mouse.get_node("Pointer")
 	origin.mouse.button_released.emit("trigger_click")
 	pointer.enabled = false
@@ -135,6 +136,7 @@ func _select(id: int, down: bool):
 func _ended():
 	set_process(false)
 	depth_bridge = null
+	origin.room_source = null
 	_set_depth(null)
 	for input in sides:
 		input.update_source(null, false)

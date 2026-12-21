@@ -19,6 +19,13 @@ var start_hit: Vector2
 var grab_depth: float
 var arm: float
 var axis: Vector2
+var attached := {}
+var candidate := {}
+var guide := MeshInstance3D.new()
+var room_planes: Callable
+var free_basis: Basis
+const SNAP := 0.15
+const DETACH := 0.03
 
 func _ready():
 	collision_layer = 1 << 20
@@ -42,6 +49,11 @@ func _ready():
 	surface.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(surface)
 	_layout(1.0)
+	guide.mesh = surface.mesh
+	guide.material_override = frame
+	guide.top_level = true
+	guide.hide()
+	add_child(guide)
 
 func _layout(factor: float):
 	# Only the guest scales. Keep the strips four centimetres wide even
@@ -90,10 +102,13 @@ func _resize():
 	factor = clampf(factor, (0.1 if plate else 0.2) / longest, (3.0 if plate else 4.0) / longest)
 	if is_equal_approx(factor, body.scale.x):
 		return
+	var old_depth := extent.y
 	var pivot := global_position
 	body.scale = Vector3.ONE * factor
 	_layout(factor)
 	body.global_position += pivot - global_position
+	if plate and attached.get("wall", false):
+		body.global_position += attached.normal * (extent.y - old_depth) / 2
 
 func pointer_event(event: XRToolsPointerEvent):
 	match event.event_type:
@@ -111,6 +126,8 @@ func pointer_event(event: XRToolsPointerEvent):
 			start_scale = get_parent_node_3d().scale.x
 		XRToolsPointerEvent.Type.RELEASED:
 			if held_by == event.pointer:
+				if corner == Vector2.ZERO:
+					_finish_move()
 				held_by = null
 
 func _process(delta):
@@ -121,8 +138,10 @@ func _process(delta):
 			# Keep the grab distance when the pointer outruns the physics collider.
 			var grab := held_by.to_global(Vector3.FORWARD * distance)
 			var body := get_parent_node_3d()
-			body.global_position = grab - body.global_basis * local_grab
-	else:
+			_move(body, grab - body.global_basis * local_grab)
+	elif held_by != null:
+		guide.hide()
+		candidate = {}
 		held_by = null
 	_update_frame(delta)
 
@@ -157,3 +176,75 @@ func _update_frame(delta: float):
 		frame.set_shader_parameter("cursor", cursor)
 		frame.set_shader_parameter("focus", focus)
 		frame.set_shader_parameter("held", held)
+
+func _target(body: Node3D, center: Vector3, plane: Dictionary) -> Dictionary:
+	var pose: Transform3D = plane.pose
+	var normal := pose.basis.y
+	var vertical := absf(normal.y)
+	var wall: bool = vertical < 0.31 and plane.label in ["wall", ""]
+	if not wall and not (plate and vertical > 0.95 and plane.label in ["", "table", "floor", "desk"]):
+		return {}
+	var anchor := center
+	var offset := 0.0
+	if wall:
+		normal.y = 0
+		normal = normal.normalized()
+		var viewer := get_viewport().get_camera_3d().global_position
+		if plane.has("facing"):
+			normal = plane.facing
+		elif normal.dot(viewer - pose.origin) < 0:
+			normal = -normal
+		if plate:
+			offset = extent.y / 2
+	else:
+		normal = Vector3.UP
+		anchor += global_position - body.global_position
+	# Intersect along the upright item's travel axis, including on tilted tables.
+	var gap := pose.basis.y.dot(anchor - pose.origin) / pose.basis.y.dot(normal)
+	var local := pose.inverse() * (anchor - normal * gap)
+	if not Geometry2D.is_point_in_polygon(Vector2(local.x, local.z), plane.polygon):
+		return {}
+	gap -= offset
+	var basis := body.global_basis
+	if wall:
+		basis = Basis.looking_at(-normal, Vector3.UP) * Basis.from_scale(body.scale)
+	return {"plane": plane, "wall": wall, "normal": normal, "gap": gap,
+			"pose": Transform3D(basis, center + normal * (0.01 - gap))}
+
+func _move(body: Node3D, center: Vector3):
+	guide.hide()
+	candidate = {}
+	if not attached.is_empty():
+		var slide := _target(body, center, attached.plane)
+		if not slide.is_empty() and absf(slide.gap) <= DETACH:
+			body.global_transform = slide.pose
+			return
+		if attached.wall:
+			var grab := center + body.global_basis * local_grab
+			body.global_basis = free_basis * Basis.from_scale(body.scale)
+			center = grab - body.global_basis * local_grab
+		attached = {}
+		body.set_support(body.Support.FLOATING)
+	body.global_position = center
+	var nearest := SNAP
+	for plane in room_planes.call():
+		var target := _target(body, center, plane)
+		if not target.is_empty() and absf(target.gap) <= nearest:
+			candidate = target
+			nearest = absf(target.gap)
+	if not candidate.is_empty():
+		guide.global_transform = candidate.pose * transform
+		guide.show()
+
+func _finish_move():
+	guide.hide()
+	if candidate.is_empty():
+		return
+	var body = get_parent()
+	free_basis = body.global_basis.orthonormalized()
+	attached = candidate
+	attached.plane = candidate.plane.duplicate()
+	attached.plane.facing = candidate.normal
+	candidate = {}
+	body.global_transform = attached.pose
+	body.set_support(body.Support.MOUNTED if attached.wall else body.Support.RESTING)

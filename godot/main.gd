@@ -12,6 +12,8 @@ const SCENE_PERMISSION := "com.oculus.permission.USE_SCENE"
 var depth_provider
 var scene_requested := false
 var scene_allowed := false
+var scene_manager
+var room_source
 
 func _ready():
 	set_process(false)
@@ -60,6 +62,7 @@ func _ready():
 		else:
 			var handle := Handle.new()
 			handle.name = "Handle"
+			handle.room_planes = room_planes
 			body.add_child(handle)
 	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, workspace.get_child_count()])
 
@@ -74,6 +77,14 @@ func _start_passthrough(xr: XRInterface):
 	passthrough.openxr_fb_passthrough_state_changed.connect(_passthrough_changed)
 	if Engine.has_singleton("OpenXRMetaEnvironmentDepthExtension"):
 		depth_provider = Engine.get_singleton("OpenXRMetaEnvironmentDepthExtension")
+	if ClassDB.can_instantiate("OpenXRFbSceneManager"):
+		scene_manager = ClassDB.instantiate("OpenXRFbSceneManager")
+		scene_manager.auto_create = false
+		var surface := preload("res://room_surface.tscn")
+		for label in ["wall_face", "floor", "table"]:
+			scene_manager.set("scenes/" + label, surface)
+		add_child(scene_manager)
+	if depth_provider or scene_manager:
 		get_tree().on_request_permissions_result.connect(_scene_permission_result)
 		xr.session_stopping.connect(_set_room_visible.bind(false))
 	xr.environment_blend_mode = XRInterface.XR_ENV_BLEND_MODE_ALPHA_BLEND
@@ -96,27 +107,32 @@ func _set_room_visible(enabled: bool):
 	print("Spatial OS: passthrough visible=", enabled)
 	if not enabled:
 		_stop_depth()
-	elif depth_provider and depth_provider.is_environment_depth_supported():
+	elif scene_manager or (depth_provider and depth_provider.is_environment_depth_supported()):
 		# Ask only once, after passthrough is running. Permission dialogs can
 		# interrupt the session, so a restart must not trigger another prompt.
 		if not scene_requested:
 			scene_requested = true
 			scene_allowed = OS.request_permission(SCENE_PERMISSION)
-		_start_depth()
+		_start_room_services()
 
 func _scene_permission_result(permission: String, granted: bool):
 	if permission != SCENE_PERMISSION:
 		return
 	scene_allowed = granted
 	if granted:
-		_start_depth()
+		_start_room_services()
 	else:
 		_stop_depth()
 
-func _start_depth():
+func _start_room_services():
+	if not scene_allowed or not get_viewport().transparent_bg:
+		return
+	if scene_manager and not scene_manager.are_scene_anchors_created():
+		if scene_manager.create_scene_anchors() != OK:
+			push_warning("Could not query Quest room anchors")
 	# The material shaders sample the provider directly. A depth node would
 	# reject the boundary pixels before their fractional opacity can blend.
-	if scene_allowed and depth_provider and get_viewport().transparent_bg:
+	if depth_provider and depth_provider.is_environment_depth_supported():
 		if not depth_provider.is_environment_depth_started():
 			depth_provider.start_environment_depth()
 		print("Spatial OS: environment depth=", depth_provider.is_environment_depth_started())
@@ -151,3 +167,28 @@ func _unhandled_input(event):
 			mouse.button_pressed.emit("trigger_click")
 		else:
 			mouse.button_released.emit("trigger_click")
+
+# Only collect tracked surfaces during a move. Plane polygons use local X/Z.
+func room_planes() -> Array:
+	var result := []
+	if scene_manager and scene_allowed and get_viewport().transparent_bg:
+		for surface in get_tree().get_nodes_in_group("room_surfaces"):
+			var anchor := surface.get_parent() as XRAnchor3D
+			if anchor and anchor.get_has_tracking_data():
+				result.append(surface.plane())
+	if not room_source:
+		return result
+	var planes = room_source.planes()
+	for i in planes.length:
+		var p = planes[i]
+		var m = p.matrix
+		var pose := Transform3D(Vector3(m[0], m[1], m[2]), Vector3(m[4], m[5], m[6]),
+				Vector3(m[8], m[9], m[10]), Vector3(m[12], m[13], m[14]))
+		pose = global_transform * XRServer.get_reference_frame() * pose
+		var polygon := PackedVector2Array()
+		var points = p.polygon
+		for j in points.length:
+			var point = points[j]
+			polygon.append(Vector2(point.x, point.z))
+		result.append({"pose": pose, "polygon": polygon, "label": p.label})
+	return result

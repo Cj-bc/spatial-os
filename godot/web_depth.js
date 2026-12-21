@@ -65,5 +65,23 @@ window.SpatialDepth = (() => {
     return texture && xr.frame && id === handle ? texture : original;
   }
 
-  return { request, update, resolve };
+  function planes() {
+    const result = [];
+    if (!xr?.frame || !xr.space) return result;
+    try {
+      for (const plane of xr.frame.detectedPlanes ?? []) {
+        const pose = xr.frame.getPose(plane.planeSpace, xr.space);
+        if (pose && plane.polygon.length >= 3) {
+          result.push({ matrix: pose.transform.matrix, polygon: plane.polygon,
+            label: plane.semanticLabel ?? "" });
+        }
+      }
+    } catch {
+      // Plane detection is optional and independent of GPU depth.
+      return [];
+    }
+    return result;
+  }
+
+  return { request, update, resolve, planes };
 })();

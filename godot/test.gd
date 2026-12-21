@@ -106,6 +106,8 @@ func run():
 	var scene = origin.workspace
 	await process_frame
 	var background = await check_background(origin)
+	var native_room = await check_native_room(origin)
+	print("native room=", native_room)
 	for app in ["counter", "color", "clock", "cube"]:
 		if not scene.has_node(app):
 			push_error("Missing " + app)
@@ -168,5 +170,119 @@ func run():
 	print("counter=", counted, " blue=", blue, " cube=", lit, " clock=", ticking, " drag=", dragged)
 	print("clock glow=", glow, " support=", placement)
 	print("panel corners=", panels, " plate corners=", plates, " scaled cube hit=", scaled_hit, " background=", background)
-	quit(0 if counted and blue and lit and ticking and dragged and glow and placement
+	var snapping = check_snap(clock, counter)
+	print("snapping=", snapping)
+	quit(0 if native_room and snapping and counted and blue and lit and ticking and dragged and glow and placement
 			and panels and plates and scaled_hit and background and aligned else 1)
+
+func check_snap(clock, panel) -> bool:
+	var polygon := PackedVector2Array([Vector2(-1,-1), Vector2(1,-1), Vector2(1,1), Vector2(-1,1)])
+	var plate = clock.get_node("Handle")
+	var table := {"label": "table", "polygon": polygon,
+			"pose": Transform3D(Basis.IDENTITY, plate.global_position - Vector3.UP * 0.1)}
+	var planes := [table]
+	plate.room_planes = func(): return planes
+	plate._move(clock, clock.global_position)
+	if not plate.guide.visible or clock.support != clock.Support.FLOATING:
+		return false
+	plate._finish_move()
+	if clock.support != clock.Support.RESTING or not is_equal_approx(plate.global_position.y, table.pose.origin.y + 0.01):
+		return false
+	planes.clear()
+	var before: Vector3 = clock.global_position
+	plate._move(clock, before + Vector3(0.1, 0.01, 0))
+	if not clock.global_position.is_equal_approx(before + Vector3.RIGHT * 0.1):
+		return false
+	plate._move(clock, before + Vector3.UP * 0.2)
+	if clock.support != clock.Support.FLOATING:
+		return false
+	var wall := {"label": "wall", "polygon": polygon,
+			"pose": Transform3D(Basis(Vector3.RIGHT, PI / 2), panel.global_position - Vector3.BACK * 0.1)}
+	planes.append(wall)
+	var handle = panel.get_node("Handle")
+	handle.room_planes = func(): return planes
+	handle._move(panel, wall.pose.origin + Vector3(1.1, 0, 0.1))
+	if handle.guide.visible:
+		return false
+	handle._move(panel, wall.pose.origin + Vector3.BACK * 0.1)
+	handle._finish_move()
+	if not panel.global_position.is_equal_approx(wall.pose.origin + Vector3.BACK * 0.01):
+		return false
+	plate._move(clock, wall.pose.origin + Vector3.BACK * (plate.extent.y / 2 + 0.1))
+	plate._finish_move()
+	return clock.support == clock.Support.MOUNTED and clock.global_basis.z.normalized().is_equal_approx(Vector3.BACK)
+
+class SceneManager:
+	var queries := 0
+
+	func are_scene_anchors_created():
+		return queries > 0
+
+	func create_scene_anchors():
+		queries += 1
+		return OK
+
+class SceneEntity:
+	const COMPONENT_TYPE_BOUNDED_2D = 3
+	const COMPONENT_TYPE_BOUNDED_3D = 4
+	var table := false
+
+	func get_semantic_labels():
+		return ["table" if table else "wall_face"]
+
+	func is_component_enabled(component):
+		return component == (COMPONENT_TYPE_BOUNDED_3D if table else COMPONENT_TYPE_BOUNDED_2D)
+
+	func get_boundary_2d():
+		return PackedVector2Array([Vector2(0, 0), Vector2(2, 0), Vector2(2, 1), Vector2(0, 1)])
+
+	func get_bounding_box_3d():
+		return AABB(Vector3(-1, -0.5, -0.8), Vector3(2, 1, 0.8))
+
+func check_native_room(origin) -> bool:
+	var manager := SceneManager.new()
+	origin.scene_manager = manager
+	origin.depth_provider = null
+	origin.scene_allowed = false
+	origin._set_room_visible(true)
+	var ok := manager.queries == 0
+	origin._scene_permission_result(origin.SCENE_PERMISSION, true)
+	origin._set_room_visible(false)
+	origin._set_room_visible(true)
+	ok = ok and manager.queries == 1
+	var tracker := XRPositionalTracker.new()
+	tracker.type = XRServer.TRACKER_ANCHOR
+	tracker.name = &"test_room"
+	XRServer.add_tracker(tracker)
+	var anchor := XRAnchor3D.new()
+	anchor.tracker = tracker.name
+	origin.add_child(anchor)
+	var entity := SceneEntity.new()
+	var surface = preload("res://room_surface.tscn").instantiate()
+	anchor.add_child(surface)
+	surface.setup_scene(entity)
+	ok = ok and origin.room_planes().is_empty()
+	tracker.set_pose(&"default", Transform3D.IDENTITY, Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	await process_frame
+	var planes = origin.room_planes()
+	ok = ok and planes.size() == 1 and planes[0].label == "wall" \
+			and planes[0].pose.basis.y.is_equal_approx(Vector3.BACK) \
+			and Geometry2D.is_point_in_polygon(Vector2(1, -0.5), planes[0].polygon)
+	surface.free()
+	entity.table = true
+	surface = preload("res://room_surface.tscn").instantiate()
+	anchor.add_child(surface)
+	surface.setup_scene(entity)
+	var pose := Transform3D(Basis(Vector3.RIGHT, -PI / 2), Vector3(0, 0.8, -1))
+	tracker.set_pose(&"default", pose, Vector3.ZERO, Vector3.ZERO, XRPose.XR_TRACKING_CONFIDENCE_HIGH)
+	await process_frame
+	planes = origin.room_planes()
+	ok = ok and planes.size() == 1 and planes[0].label == "table" \
+			and planes[0].pose.basis.y.is_equal_approx(Vector3.UP) \
+			and planes[0].pose.origin.is_equal_approx(pose.origin)
+	origin._set_room_visible(false)
+	ok = ok and origin.room_planes().is_empty()
+	anchor.free()
+	XRServer.remove_tracker(tracker)
+	origin.scene_manager = null
+	return ok
