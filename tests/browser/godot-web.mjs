@@ -41,6 +41,7 @@ const pending = new Set(["counter", "clock", "color", "cube"]);
 const checks = ["Spatial OS: OpenXR=false, apps=4"];
 if (deployed) checks.push("WebXR red panel visibility [false,true,true,false,true,true]",
   "WebXR planes: walls=1, level=1 | planes=on, meshes=on (1)",
+  "0 planes returned | planes=on, meshes=on (0) | peak planes=3, meshes=1",
   "WebXR soft boundaries true",
   "WebXR six fade levels true",
   "hand joints left_hand true", "WebXR pinch released",

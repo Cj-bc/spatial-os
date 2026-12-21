@@ -7,6 +7,8 @@ window.SpatialDepth = (() => {
 
   async function request(mode, options, runtime) {
     xr = runtime;
+    peakPlanes = peakMeshes = 0;
+    planeCount = meshCount = null;
     if (mode !== "immersive-ar") return navigator.xr.requestSession(mode, options);
     const session = await navigator.xr.requestSession(mode, {
       ...options, depthSensing: { usagePreference: ["gpu-optimized"], dataFormatPreference: [] },
@@ -65,17 +67,35 @@ window.SpatialDepth = (() => {
     return texture && xr.frame && id === handle ? texture : original;
   }
 
-  // A browser may return an empty set even when a feature was not granted.
-  function roomStatus() {
-    const enabled = xr.session?.enabledFeatures;
-    const state = name => !enabled ? "?" : enabled.includes(name) ? "on" : "off";
-    let meshes = "?";
+  let planeCount, meshCount, peakPlanes, peakMeshes;
+
+  // Keep a session high-water mark even when tracking stops during exit.
+  function sampleRoom() {
+    if (!xr?.frame || !xr.space) return false;
+    let planes, meshes;
     try {
-      meshes = xr.frame?.detectedMeshes?.size ?? "?";
+      planes = xr.frame.detectedPlanes?.size;
+    } catch (error) {
+      planes = error.name;
+    }
+    try {
+      meshes = xr.frame.detectedMeshes?.size;
     } catch (error) {
       meshes = error.name;
     }
-    return `planes=${state("plane-detection")}, meshes=${state("mesh-detection")} (${meshes})`;
+    const changed = planes !== planeCount || meshes !== meshCount;
+    planeCount = planes;
+    meshCount = meshes;
+    if (typeof planes === "number") peakPlanes = Math.max(peakPlanes, planes);
+    if (typeof meshes === "number") peakMeshes = Math.max(peakMeshes, meshes);
+    return changed;
+  }
+
+  function roomStatus() {
+    const enabled = xr.session?.enabledFeatures;
+    const state = name => !enabled ? "?" : enabled.includes(name) ? "on" : "off";
+    return `planes=${state("plane-detection")}, meshes=${state("mesh-detection")} (${meshCount ?? "?"})` +
+      ` | peak planes=${peakPlanes}, meshes=${peakMeshes}`;
   }
 
   let planeIssue = "";
@@ -110,5 +130,5 @@ window.SpatialDepth = (() => {
     return result;
   }
 
-  return { request, update, resolve, planes, roomStatus, get planeIssue() { return planeIssue; } };
+  return { request, update, resolve, planes, sampleRoom, roomStatus, get planeIssue() { return planeIssue; } };
 })();

@@ -119,6 +119,11 @@
       session.end = async () => {};
       session.visibilityState = "visible";
       session.requestAnimationFrame = callback => requestAnimationFrame(time => {
+        // Tracking can disappear just before the user exits the session.
+        if (ticks === 52) {
+          frame.detectedPlanes.clear();
+          frame.detectedMeshes.clear();
+        }
         callback(time, { ...frame });
         if ([8, 18, 28, 38, 41, 43, 45, 47, 49, 51].includes(ticks)) samplePanels();
         ticks++;

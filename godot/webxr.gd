@@ -4,9 +4,9 @@ extends CanvasLayer
 # guests alive so leaving immersive mode preserves edits and panel positions.
 var xr
 var origin
-var bar := HBoxContainer.new()
+var bar := VBoxContainer.new()
+var buttons := HBoxContainer.new()
 var status := Label.new()
-var basic_ar := Button.new()
 var require_room := false
 var sides := []
 var hands := []
@@ -25,12 +25,8 @@ func _ready():
 		return
 	add_child(bar)
 	bar.position = Vector2(16, 16)
-	bar.add_theme_constant_override("separation", 10)
-	basic_ar.text = "Basic AR"
-	basic_ar.custom_minimum_size = Vector2(124, 48)
-	basic_ar.pressed.connect(_enter.bind("immersive-ar", true))
-	basic_ar.hide()
-	bar.add_child(basic_ar)
+	buttons.add_theme_constant_override("separation", 10)
+	bar.add_child(buttons)
 	bar.add_child(status)
 	xr.session_supported.connect(_supported)
 	xr.session_started.connect(_started)
@@ -44,20 +40,25 @@ func _ready():
 func _supported(mode: String, supported: bool):
 	if not supported:
 		return
-	var button := Button.new()
-	button.text = "Enter VR" if mode == "immersive-vr" else "Enter AR"
-	button.custom_minimum_size = Vector2(124, 48)
-	button.pressed.connect(_enter.bind(mode))
-	bar.add_child(button)
-	bar.move_child(status, -1)
+	_add_mode("Enter VR" if mode == "immersive-vr" else "Enter AR", mode)
+	if mode == "immersive-ar":
+		_add_mode("AR (planes only)", mode, true)
 
-func _enter(mode: String, basic := false):
+func _add_mode(title: String, mode: String, planes_only := false):
+	var button := Button.new()
+	button.text = title
+	button.custom_minimum_size = Vector2(124, 48)
+	button.pressed.connect(_enter.bind(mode, planes_only))
+	buttons.add_child(button)
+
+func _enter(mode: String, planes_only := false):
 	# initialize must run directly in the user gesture on WebXR.
 	bar.hide()
 	xr.session_mode = mode
 	xr.required_features = "local"
-	xr.optional_features = "local-floor,hand-tracking"
-	require_room = mode == "immersive-ar" and not basic
+	# The original TypeScript host uses viewer-height local space without meshes.
+	xr.optional_features = "hand-tracking" if planes_only else "local-floor,hand-tracking"
+	require_room = mode == "immersive-ar" and not planes_only
 	if require_room:
 		xr.required_features += ",plane-detection,mesh-detection"
 	else:
@@ -70,21 +71,19 @@ func _enter(mode: String, basic := false):
 			depth_texture.create_from_images([blank, blank])
 			depth_handle = RenderingServer.texture_get_native_handle(depth_texture.get_rid())
 			RenderingServer.global_shader_parameter_set("web_depth_texture", depth_texture)
-	xr.requested_reference_space_types = "local-floor, local"
+	xr.requested_reference_space_types = "local" if planes_only else "local-floor, local"
 	if not xr.initialize():
 		_failed("WebXR unavailable")
 
 func _failed(message: String):
 	push_warning(message)
 	if require_room:
-		basic_ar.show()
-		status.text = "AR failed with plane + mesh required. Check permissions or try Basic AR."
+		status.text = "AR failed with plane + mesh required. Check permissions or try AR (planes only)."
 	else:
 		status.text = "WebXR could not start. Try again."
 	bar.show()
 
 func _started():
-	basic_ar.hide()
 	origin.room_source = JavaScriptBridge.get_interface("SpatialDepth")
 	plane_delay = 0.0
 	plane_status = ""
@@ -122,9 +121,9 @@ func _set_depth(views):
 	RenderingServer.global_shader_parameter_set("web_depth_flip", views != null and views[6] != 0)
 
 func _process(delta):
-	# Read WebXR poses while the frame is active, independently of pointer events.
+	# Inspect every XR frame. Only transfer polygons on count changes or at 5 Hz.
 	plane_delay -= delta
-	if origin.room_source and plane_delay <= 0:
+	if origin.room_source and (origin.room_source.sampleRoom() or plane_delay <= 0):
 		plane_delay = 0.2
 		var summary: String = origin.refresh_web_planes()
 		if summary != plane_status:
@@ -187,6 +186,6 @@ func _ended():
 	var pointer = origin.mouse.get_node("Pointer")
 	pointer.enabled = true
 	pointer.visible = true
-	status.text = plane_status
+	status.text = plane_status.replace(" | ", "\n")
 	bar.show()
 	print("Spatial OS: WebXR ended")
