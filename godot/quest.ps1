@@ -1,10 +1,18 @@
 # PowerShell 7, from the repository root. Keep Rust and its dependencies in wslc.
-param([string]$Ndk = $env:ANDROID_NDK_HOME)
+param([string]$Ndk = $env:ANDROID_NDK_HOME, [switch]$Install)
 $ErrorActionPreference = 'Stop'
 if (!$Ndk -or !(Test-Path "$Ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang.exe")) {
     throw 'Pass -Ndk with the Android NDK directory (tested with r27c).'
 }
 if ((Resolve-Path .).Path -ne (Split-Path $PSScriptRoot)) { throw 'Run from repository root' }
+
+if ($Install) {
+    # -d only accepts a single USB device. Pin its serial across the build.
+    $serial = adb -d get-serialno
+    if ($LASTEXITCODE -or !$serial) { throw 'Connect one Quest over USB and approve USB debugging.' }
+    $model = adb -s $serial shell getprop ro.product.model
+    if ($LASTEXITCODE -or $model -notmatch 'Quest') { throw "Expected a Quest, found $model" }
+}
 
 # Join explicitly so a Windows Git checkout cannot pass CRLF to the Linux shell.
 $commands = @(
@@ -57,3 +65,11 @@ foreach ($path in 'lib/arm64-v8a/libspatial_runtime.so','lib/arm64-v8a/libgodoto
     if ($path -notin $files) { throw "APK missing $path" }
 }
 Write-Output 'Built build/spatial-os.apk'
+
+if ($Install) {
+    adb -s $serial install -r build/spatial-os.apk
+    if ($LASTEXITCODE) { throw 'Quest installation failed' }
+    $package = adb -s $serial shell pm path jp.cjbc.spatialos
+    if ($LASTEXITCODE -or $package -notmatch '^package:') { throw 'Could not verify installation' }
+    Write-Output "Installed jp.cjbc.spatialos on $model"
+}

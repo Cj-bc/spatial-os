@@ -177,12 +177,22 @@ func _update_frame(delta: float):
 		frame.set_shader_parameter("focus", focus)
 		frame.set_shader_parameter("held", held)
 
+enum SurfaceKind { UNSUPPORTED, WALL, LEVEL }
+
+static func surface_kind(normal: Vector3, label: String) -> SurfaceKind:
+	var vertical := absf(normal.y)
+	if vertical < 0.31 and label in ["wall", ""]:
+		return SurfaceKind.WALL
+	if vertical > 0.95 and label in ["", "table", "floor", "desk"]:
+		return SurfaceKind.LEVEL
+	return SurfaceKind.UNSUPPORTED
+
 func _target(body: Node3D, center: Vector3, plane: Dictionary) -> Dictionary:
 	var pose: Transform3D = plane.pose
 	var normal := pose.basis.y
-	var vertical := absf(normal.y)
-	var wall: bool = vertical < 0.31 and plane.label in ["wall", ""]
-	if not wall and not (plate and vertical > 0.95 and plane.label in ["", "table", "floor", "desk"]):
+	var kind := surface_kind(normal, plane.label)
+	var wall := kind == SurfaceKind.WALL
+	if not wall and not (plate and kind == SurfaceKind.LEVEL):
 		return {}
 	var anchor := center
 	var offset := 0.0

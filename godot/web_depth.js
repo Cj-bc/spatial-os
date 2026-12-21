@@ -65,23 +65,37 @@ window.SpatialDepth = (() => {
     return texture && xr.frame && id === handle ? texture : original;
   }
 
+  let planeIssue = "";
   function planes() {
+    if (!xr?.frame || !xr.space) return null;
     const result = [];
-    if (!xr?.frame || !xr.space) return result;
+    planeIssue = "";
     try {
-      for (const plane of xr.frame.detectedPlanes ?? []) {
-        const pose = xr.frame.getPose(plane.planeSpace, xr.space);
-        if (pose && plane.polygon.length >= 3) {
-          result.push({ matrix: pose.transform.matrix, polygon: plane.polygon,
-            label: plane.semanticLabel ?? "" });
+      const detected = xr.frame.detectedPlanes;
+      if (!detected) {
+        planeIssue = "unavailable (check browser permissions)";
+        return result;
+      }
+      for (const plane of detected) {
+        try {
+          const pose = xr.frame.getPose(plane.planeSpace, xr.space);
+          if (!pose || plane.polygon.length < 3) continue;
+          let label = (plane.semanticLabel ?? "").toLowerCase();
+          if (label === "wall_face") label = "wall";
+          if (label === "other" || label === "unknown") label = "";
+          result.push({ matrix: pose.transform.matrix, polygon: plane.polygon, label });
+        } catch (error) {
+          // A lost plane must not hide other valid anchors.
+          planeIssue = error.name;
         }
       }
-    } catch {
-      // Plane detection is optional and independent of GPU depth.
-      return [];
+      if (result.length) planeIssue = "";
+      else if (!planeIssue) planeIssue = detected.size ? "no tracked poses" : "none (check Space Setup)";
+    } catch (error) {
+      planeIssue = error.name;
     }
     return result;
   }
 
-  return { request, update, resolve, planes };
+  return { request, update, resolve, planes, get planeIssue() { return planeIssue; } };
 })();

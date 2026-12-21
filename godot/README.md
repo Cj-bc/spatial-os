@@ -6,7 +6,7 @@ Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR
 
 The native Quest host gets its hand mesh from the OpenXR runtime. WebXR exposes joints, so the Web export bundles Meta's [generic-hand models](https://developers.meta.com/vr/documentation/web/webxr-hands/) from `@webxr-input-profiles/assets` 1.0.20 and includes the package license as `webxr-hands-license.txt`. Both hosts use `hand.gdshader`.
 
-Open the HTTPS `/godot/` preview in Quest Browser. Choose **Enter VR** for a virtual background or **Enter AR** for passthrough. Each button appears only if the browser reports support for that session. Allow the browser's XR permission request. Aim with either controller or a tracked hand and use the trigger or pinch to select, drag or resize. Hand input requires browser support for tracked hand rays. Exit via the headset's browser controls to return to the flat view.
+Open the HTTPS `/godot/` preview in Quest Browser. Choose **Enter VR** for a virtual background or **Enter AR** for passthrough. Each button appears only if the browser reports support for that session. Allow the browser's XR permission request. Aim with either controller or a tracked hand and use the trigger or pinch to select, drag or resize. Hand input requires browser support for tracked hand rays. Exit via the headset's browser controls to return to the flat view. The status beside the entry buttons reports the last WebXR wall and level surface counts. Both modes request optional plane detection. If unavailable, check browser permissions and try Enter AR. If no planes are reported, check Space Setup.
 
 For desktop mouse input, download and extract the `godot-web` artifact from GitHub Actions. From the directory containing `index.html`, run `python -m http.server 8000 --bind 127.0.0.1` and open <http://127.0.0.1:8000/> in a WebGL 2 browser. This build uses the browser's WebAssembly runtime.
 
@@ -29,7 +29,9 @@ Use PowerShell 7 on Windows, the repository's spatial-os-dev image, Godot 4.8 wi
 
 This builds the Rust guests and the ARM64 static library in the container, links it with NDK Clang, installs [OpenXR Vendors 5.2.1](https://github.com/GodotVR/godot_openxr_vendors/releases/tag/5.2.1-stable), and exports a signed debug APK. It uses the installed Android source template if available, otherwise downloads the official 4.8 template archive (1.35 GB). Use this script again after desktop setup, which refreshes the extension descriptor. The generated Gradle project and binaries are ignored by git.
 
-For a USB-debugging authorized headset, verify the target with `adb devices`. Substitute its serial below. Use `install -r` only to update your existing debug build.
+To build and install in one step, connect one Quest over USB, authorize USB debugging and run `./godot/quest.ps1 -Install` with `adb` on PATH. This updates the app in place and checks the installed package.
+
+For manual installation, verify the target with `adb devices`. Substitute its serial below. Use `install -r` only to update your existing debug build.
 
 ```powershell
 adb -s <serial> install build/spatial-os.apk
@@ -92,4 +94,4 @@ Cargo emits core Wasm before the web build wraps it as a Component Model binary.
 
 Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management and compositor swapping remain TypeScript host features.
 
-On standalone Quest (OpenXR) and in Godot WebXR AR, complete Space Setup and grant spatial data access. Include the desk in the room setup. Native Quest uses Meta Scene API anchors for walls, tables and floors, independently of Environment Depth. Drag a panel near a wall or a volume near a desk, floor or wall. Release when the guide appears (within 15 cm) to place it with 1 cm clearance. Drag along the surface to slide, or pull beyond 3 cm to detach. Release outside the 15 cm range to keep it floating. Items move freely on desktop and when no room surfaces are available. To verify on Quest, try sliding the clock across the desk, pulling it free, then mounting it on a wall. Check that the clock changes appearance with each placement and that a panel only snaps to the wall.
+On standalone Quest (OpenXR) and in Godot WebXR (AR or VR), complete Space Setup and grant spatial data access. Include the desk in the room setup. Native Quest uses Meta Scene API anchors for walls, tables and floors, independently of Environment Depth. Drag a panel near a wall or a volume near a desk, floor or wall. Release when the guide appears (within 15 cm) to place it with 1 cm clearance. Drag along the surface to slide, or pull beyond 3 cm to detach. Release outside the 15 cm range to keep it floating. Items move freely on desktop and when no room surfaces are available. To verify on Quest, try sliding the clock across the desk, pulling it free, then mounting it on a wall. Check that the clock changes appearance with each placement and that a panel only snaps to the wall.

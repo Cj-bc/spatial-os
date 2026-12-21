@@ -14,9 +14,19 @@
   };
   const hand = { ...controller, hand: new Map(), targetRaySpace: pose(-0.34, 1.59, -0.1) };
   const eyes = [view, { ...view }];
+  const polygon = [{ x: -1, z: -1 }, { x: 1, z: -1 }, { x: 1, z: 1 }, { x: -1, z: 1 }];
+  const wall = { matrix: new Float32Array([1,0,0,0, 0,0,1,0, 0,-1,0,0, 0,1.6,-1.6,1]) };
   const frame = {
+    detectedPlanes: new Set([
+      { planeSpace: null, polygon },
+      { planeSpace: wall, polygon, semanticLabel: "wall_face" },
+      { planeSpace: pose(0, 0.8, -1), polygon, semanticLabel: "table" },
+    ]),
     getViewerPose: () => ({ transform, views: eyes }),
-    getPose: space => ({ transform: space }),
+    getPose(space) {
+      if (space === null) throw new DOMException("Lost plane", "InvalidStateError");
+      return { transform: space };
+    },
     fillPoses(_, space, data) {
       for (let i = 0; i < 25; i++) data.set(pose(-0.34, 1.5 + i * 0.004, -0.2).matrix, i * 16);
       return true;
@@ -95,7 +105,8 @@
       const session = new EventTarget();
       if (!options.optionalFeatures.includes("depth-sensing") ||
           options.depthSensing?.usagePreference[0] !== "gpu-optimized") throw Error("Missing depth options");
-      session.enabledFeatures = ["depth-sensing", "hand-tracking"];
+      if (!options.optionalFeatures.includes("plane-detection")) throw Error("Missing plane detection");
+      session.enabledFeatures = ["depth-sensing", "hand-tracking", "plane-detection"];
       session.depthUsage = "gpu-optimized";
       const emit = (type, props) => session.dispatchEvent(Object.assign(new Event(type), props));
       session.updateRenderState = () => {};

@@ -14,6 +14,7 @@ var scene_requested := false
 var scene_allowed := false
 var scene_manager
 var room_source
+var web_planes := []
 
 func _ready():
 	set_process(false)
@@ -176,10 +177,17 @@ func room_planes() -> Array:
 			var anchor := surface.get_parent() as XRAnchor3D
 			if anchor and anchor.get_has_tracking_data():
 				result.append(surface.plane())
-	if not room_source:
-		return result
+	result.append_array(web_planes)
+	return result
+
+func refresh_web_planes() -> String:
+	web_planes.clear()
 	var planes = room_source.planes()
-	for i in planes.length:
+	if planes == null:
+		return "WebXR planes: waiting for tracking"
+	var walls := 0
+	var levels := 0
+	for i in int(planes.length):
 		var p = planes[i]
 		var m = p.matrix
 		var pose := Transform3D(Vector3(m[0], m[1], m[2]), Vector3(m[4], m[5], m[6]),
@@ -187,8 +195,18 @@ func room_planes() -> Array:
 		pose = global_transform * XRServer.get_reference_frame() * pose
 		var polygon := PackedVector2Array()
 		var points = p.polygon
-		for j in points.length:
+		for j in int(points.length):
 			var point = points[j]
 			polygon.append(Vector2(point.x, point.z))
-		result.append({"pose": pose, "polygon": polygon, "label": p.label})
-	return result
+		var label: String = p.label
+		match Handle.surface_kind(pose.basis.y, label):
+			Handle.SurfaceKind.WALL:
+				walls += 1
+			Handle.SurfaceKind.LEVEL:
+				levels += 1
+			_:
+				continue
+		web_planes.append({"pose": pose, "polygon": polygon, "label": label})
+	if room_source.planeIssue:
+		return "WebXR planes: " + str(room_source.planeIssue)
+	return "WebXR planes: walls=%d, level=%d" % [walls, levels]

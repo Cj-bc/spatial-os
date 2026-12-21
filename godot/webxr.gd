@@ -12,6 +12,8 @@ var place_pending := false
 var depth_texture: Texture2DArray
 var depth_bridge
 var depth_handle := 0
+var plane_delay := 0.0
+var plane_status := ""
 
 func _ready():
 	origin = get_parent()
@@ -47,9 +49,9 @@ func _enter(mode: String):
 	bar.hide()
 	xr.session_mode = mode
 	xr.required_features = "local"
-	xr.optional_features = "local-floor, hand-tracking"
+	xr.optional_features = "local-floor, hand-tracking, plane-detection"
 	if mode == "immersive-ar":
-		xr.optional_features += ", depth-sensing, plane-detection"
+		xr.optional_features += ", depth-sensing"
 		if not depth_texture:
 			var blank := Image.create(1, 1, false, Image.FORMAT_R8)
 			depth_texture = Texture2DArray.new()
@@ -66,9 +68,11 @@ func _failed(message: String):
 	bar.show()
 
 func _started():
+	origin.room_source = JavaScriptBridge.get_interface("SpatialDepth")
+	plane_delay = 0.0
+	plane_status = ""
 	if xr.session_mode == "immersive-ar":
-		depth_bridge = JavaScriptBridge.get_interface("SpatialDepth")
-		origin.room_source = depth_bridge
+		depth_bridge = origin.room_source
 	var pointer = origin.mouse.get_node("Pointer")
 	origin.mouse.button_released.emit("trigger_click")
 	pointer.enabled = false
@@ -100,7 +104,15 @@ func _set_depth(views):
 	RenderingServer.global_shader_parameter_set("web_depth_right", Vector3(views[3], views[4], views[5]) if views else missing)
 	RenderingServer.global_shader_parameter_set("web_depth_flip", views != null and views[6] != 0)
 
-func _process(_delta):
+func _process(delta):
+	# Read WebXR poses while the frame is active, independently of pointer events.
+	plane_delay -= delta
+	if origin.room_source and plane_delay <= 0:
+		plane_delay = 0.2
+		var summary: String = origin.refresh_web_planes()
+		if summary != plane_status:
+			plane_status = summary
+			print("Spatial OS: ", summary)
 	if depth_bridge:
 		_set_depth(depth_bridge.update(depth_handle))
 	if place_pending:
@@ -137,6 +149,7 @@ func _ended():
 	set_process(false)
 	depth_bridge = null
 	origin.room_source = null
+	origin.web_planes.clear()
 	_set_depth(null)
 	for input in sides:
 		input.update_source(null, false)
@@ -157,6 +170,6 @@ func _ended():
 	var pointer = origin.mouse.get_node("Pointer")
 	pointer.enabled = true
 	pointer.visible = true
-	status.text = ""
+	status.text = plane_status
 	bar.show()
 	print("Spatial OS: WebXR ended")
