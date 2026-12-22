@@ -4,6 +4,10 @@ extends StaticBody3D
 const SURFACE = "spatial:system/surfaces@0.1.0."
 const VOLUME = "spatial:system/volumes@0.1.0."
 const CLOCK = "spatial:system/clock@0.1.0."
+const WEATHER = "spatial:system/weather@0.1.0."
+const VOLUME_APPS = ["cube", "clock", "terrarium", "sky-window", "globe"]
+const TIMED_APPS = ["clock", "terrarium", "sky-window", "globe"]
+const WEATHER_APPS = ["terrarium", "sky-window", "globe"]
 const APP = "spatial:system/application@0.1.0#"
 const EVENT = XRToolsPointerEvent.Type
 const PANEL = 0.52
@@ -23,19 +27,25 @@ var image: Image
 var texture: ImageTexture
 var second := -1
 var presses := {}
+# Serves the weather apps. Set by the workspace before start().
+var weather: WeatherService
+# Each app redraws on its tick, and the weather apps' meshes are large. Let only one
+# app tick per frame so the redraws do not all land in the same frame.
+static var _ticked_frame := -1
 
 func start(app: String) -> bool:
 	collision_layer = 1 << 20 # XR Tools pointable
 	collision_mask = 0
 	add_child(display)
 	add_child(shape)
-	set_process(app == "clock")
+	set_process(app in TIMED_APPS)
 	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
 	if data.is_empty():
 		return false
 	if OS.has_feature("web"):
 		web_callback = JavaScriptBridge.create_callback(_web_event)
-		wasm = JavaScriptBridge.create_object("SpatialWebGuest", app, Marshalls.raw_to_base64(data), web_callback)
+		wasm = JavaScriptBridge.create_object("SpatialWebGuest", app, Marshalls.raw_to_base64(data), web_callback,
+				JSON.stringify(weather.settings() if weather else {}))
 		if not wasm:
 			return false
 	elif OS.has_feature("android"):
@@ -79,7 +89,7 @@ func _web_event(args: Array):
 func _load_desktop(data: PackedByteArray, app: String) -> bool:
 	wasm.extensions = []
 	var functions := {}
-	if app in ["cube", "clock"]:
+	if app in VOLUME_APPS:
 		functions[VOLUME + "[constructor]volume"] = [self, "_volume"]
 		functions[VOLUME + "[method]volume.update"] = [self, "_mesh"]
 		functions[VOLUME + "[method]volume.set-collider"] = [self, "_collider"]
@@ -88,9 +98,12 @@ func _load_desktop(data: PackedByteArray, app: String) -> bool:
 		functions[SURFACE + "[constructor]window"] = [self, "_window"]
 		functions[SURFACE + "[method]window.update"] = [self, "_update"]
 		functions[SURFACE + "[resource-drop]window"] = [self, "_drop"]
-	if app == "clock":
+	if app in TIMED_APPS:
 		functions[CLOCK + "now"] = [self, "_now"]
 		functions[CLOCK + "utc-offset"] = [self, "_offset"]
+	if app in WEATHER_APPS:
+		functions[WEATHER + "here"] = [self, "_here"]
+		functions[WEATHER + "at"] = [self, "_at"]
 	return wasm.load(data, {"functions": functions}) == OK
 
 func _drop(_id):
@@ -216,10 +229,34 @@ func _now(ptr):
 func _offset(_seconds, _ns):
 	return Time.get_time_zone_from_system().bias * 60
 
+# The weather answers are written where the guest asked, as wit-bindgen lays them out.
+func _here(ptr):
+	wasm.memory.seek(ptr).put_data(here_bytes())
+
+func _at(latitude, longitude, ptr):
+	wasm.memory.seek(ptr).put_data(at_bytes(latitude, longitude))
+
+# Android's SpatialGuest copies these into guest memory itself.
+func here_bytes() -> PackedByteArray:
+	if weather:
+		return weather.here_bytes()
+	var none := PackedByteArray()
+	none.resize(12)
+	return none
+
+func at_bytes(latitude: float, longitude: float) -> PackedByteArray:
+	if weather:
+		return weather.at_bytes(latitude, longitude)
+	var none := PackedByteArray()
+	none.resize(36)
+	return none
+
 func _process(_delta):
 	var now := int(Time.get_unix_time_from_system())
-	if second != now:
+	var frame := Engine.get_process_frames()
+	if second != now and _ticked_frame != frame:
 		second = now
+		_ticked_frame = frame
 		_invoke("spatial:system/ticker@0.1.0#tick", [])
 
 func pointer_event(event: XRToolsPointerEvent):

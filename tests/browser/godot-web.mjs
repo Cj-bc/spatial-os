@@ -35,10 +35,11 @@ const profile = mkdtempSync(join(tmpdir(), "spatial-web-"));
 const browser = spawn(process.env.CHROME_BIN || "google-chrome", [
   "--headless=new", "--enable-logging=stderr", "--use-angle=swiftshader",
   "--enable-unsafe-swiftshader", "--no-first-run", "--user-data-dir=" + profile,
-  "http://127.0.0.1:" + server.address().port + base,
+  // Made-up weather keeps the weather apps off the network.
+  "http://127.0.0.1:" + server.address().port + base + "?weather=clear",
 ], { windowsHide: true });
-const pending = new Set(["counter", "clock", "color", "cube"]);
-const checks = ["Spatial OS: OpenXR=false, apps=4"];
+const pending = new Set(["counter", "clock", "color", "cube", "terrarium", "sky-window", "globe"]);
+const checks = ["Spatial OS: OpenXR=false, apps=7"];
 if (deployed) checks.push("WebXR red panel visibility [false,true,true,false,true,true]",
   "WebXR planes: walls=1, level=1 | planes=on, meshes=on (1)",
   "0 planes returned | planes=on, meshes=on (0) | peak planes=3, meshes=1",
@@ -63,7 +64,7 @@ try {
     console.error(output.slice(-6000));
     throw new Error("Godot checks failed: " + [...pending, ...checks.filter(m => !output.includes(m))].join(", "));
   }
-  console.log("Godot Web initialized all four Wasm apps");
+  console.log("Godot Web initialized all seven Wasm apps");
   if (deployed) console.log("WebXR stereo depth, missing depth, handoff and pinch passed");
 } finally {
   clearTimeout(timeout);

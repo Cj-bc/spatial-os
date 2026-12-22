@@ -10,6 +10,10 @@ unsafe impl ExtensionLibrary for Extension {}
 const SURFACE: &str = "spatial:system/surfaces@0.1.0";
 const VOLUME: &str = "spatial:system/volumes@0.1.0";
 const CLOCK: &str = "spatial:system/clock@0.1.0";
+const WEATHER: &str = "spatial:system/weather@0.1.0";
+const VOLUME_APPS: &[&str] = &["cube", "clock", "terrarium", "sky-window", "globe"];
+const TIMED_APPS: &[&str] = &["clock", "terrarium", "sky-window", "globe"];
+const WEATHER_APPS: &[&str] = &["terrarium", "sky-window", "globe"];
 
 type Host = Gd<Node>;
 type Guest = (Store<Host>, Instance);
@@ -36,12 +40,27 @@ fn bytes(c: &Caller<Host>, ptr: i32, len: i32, stride: usize) -> Result<Variant,
     Ok(PackedByteArray::from(slice).to_variant())
 }
 
+/// Writes an answer GDScript laid out in wit-bindgen's core ABI to the guest's return area.
+fn write_answer(c: &mut Caller<Host>, ptr: i32, answer: Variant, size: usize) -> Result<(), Error> {
+    let mem = c
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| Error::new("missing guest memory"))?;
+    let bytes = answer.try_to::<PackedByteArray>().unwrap_or_default();
+    let mut out = vec![0; size];
+    if bytes.len() == size {
+        out.copy_from_slice(bytes.as_slice());
+    }
+    mem.write(c, ptr as u32 as usize, &out)
+        .map_err(|_| Error::new("invalid return pointer"))
+}
+
 fn instantiate(data: &[u8], app: &str, host: Host) -> Result<Guest, Error> {
     let engine = Engine::default();
     let module = Module::new(&engine, data)?;
     let mut store = Store::new(&engine, host);
     let mut linker = Linker::<Host>::new(&engine);
-    if matches!(app, "cube" | "clock") {
+    if VOLUME_APPS.contains(&app) {
         linker.func_wrap(
             VOLUME,
             "[constructor]volume",
@@ -106,7 +125,7 @@ fn instantiate(data: &[u8], app: &str, host: Host) -> Result<Guest, Error> {
             },
         )?;
     }
-    if app == "clock" {
+    if TIMED_APPS.contains(&app) {
         linker.func_wrap(
             CLOCK,
             "now",
@@ -131,6 +150,22 @@ fn instantiate(data: &[u8], app: &str, host: Host) -> Result<Guest, Error> {
                 c.data_mut()
                     .call("_offset", &[s.to_variant(), ns.to_variant()])
                     .to::<i32>()
+            },
+        )?;
+    }
+    if WEATHER_APPS.contains(&app) {
+        linker.func_wrap(WEATHER, "here", |mut c: Caller<Host>, p: i32| {
+            let answer = c.data_mut().call("here_bytes", &[]);
+            write_answer(&mut c, p, answer, 12)
+        })?;
+        linker.func_wrap(
+            WEATHER,
+            "at",
+            |mut c: Caller<Host>, lat: f32, lon: f32, p: i32| {
+                let answer = c
+                    .data_mut()
+                    .call("at_bytes", &[lat.to_variant(), lon.to_variant()]);
+                write_answer(&mut c, p, answer, 36)
             },
         )?;
     }

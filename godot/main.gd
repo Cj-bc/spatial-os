@@ -50,10 +50,17 @@ func _ready():
 		"color": Vector3(0.34, 0.12, -1.55),
 		"clock": Vector3(-0.32, -0.39, -1.40),
 		"cube": Vector3(0.32, -0.42, -1.44),
+		"sky-window": Vector3(-0.92, 0.0, -1.30),
+		"globe": Vector3(0.92, -0.08, -1.30),
+		"terrarium": Vector3(0.0, -0.80, -1.25),
 	}
+	var weather := WeatherService.new()
+	weather.name = "Weather"
+	add_child(weather)
 	for app in layout:
 		var body := App.new()
 		body.name = app
+		body.weather = weather
 		workspace.add_child(body)
 		body.position = layout[app]
 		body.rotation.y = atan2(-body.position.x, -body.position.z)

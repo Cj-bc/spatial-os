@@ -103,6 +103,9 @@ jobs:
             target/wasm32-unknown-unknown/release/color.wasm
             target/wasm32-unknown-unknown/release/clock.wasm
             target/wasm32-unknown-unknown/release/cube.wasm
+            target/wasm32-unknown-unknown/release/terrarium.wasm
+            target/wasm32-unknown-unknown/release/sky_window.wasm
+            target/wasm32-unknown-unknown/release/globe.wasm
           if-no-files-found: error
           retention-days: 1
 
@@ -154,7 +157,7 @@ jobs:
       - name: Export Godot Web
         shell: pwsh
         run: ./godot/export-web.ps1
-      - name: Boot all four apps in headless Chrome
+      - name: Boot all seven apps in headless Chrome
         run: node tests/browser/godot-web.mjs
       - name: Upload Godot Web
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

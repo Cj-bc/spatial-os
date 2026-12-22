@@ -147,7 +147,7 @@
   const log = console.log;
   console.log = function (...args) {
     log.apply(this, args);
-    if (args.join(" ").includes("OpenXR=false, apps=4")) {
+    if (args.join(" ").includes("OpenXR=false, apps=7")) {
       const canvas = document.querySelector("canvas");
       const click = type => canvas.dispatchEvent(new MouseEvent(type, {
         bubbles: true, clientX: 72, clientY: 38, button: 0, buttons: type === "mousedown" ? 1 : 0,

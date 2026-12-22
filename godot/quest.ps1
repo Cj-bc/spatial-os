@@ -61,7 +61,8 @@ godot_console --headless --xr-mode off --path godot @install --export-debug Ques
 if ($LASTEXITCODE) { throw 'Quest export failed' }
 $files = tar -tf build/spatial-os.apk
 foreach ($path in 'lib/arm64-v8a/libspatial_runtime.so','lib/arm64-v8a/libgodotopenxrvendors.so',
-        'assets/apps/clock.wasm','assets/apps/color.wasm','assets/apps/counter.wasm','assets/apps/cube.wasm') {
+        'assets/apps/clock.wasm','assets/apps/color.wasm','assets/apps/counter.wasm','assets/apps/cube.wasm',
+        'assets/apps/terrarium.wasm','assets/apps/sky-window.wasm','assets/apps/globe.wasm') {
     if ($path -notin $files) { throw "APK missing $path" }
 }
 Write-Output 'Built build/spatial-os.apk'
