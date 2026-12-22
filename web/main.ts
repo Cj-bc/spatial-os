@@ -10,6 +10,9 @@ import * as compositorMobile from "./gen/compositor-mobile/compositor-mobile.js"
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
 import * as cube from "./gen/cube/cube.js";
+import * as globe from "./gen/globe/globe.js";
+import * as skyWindow from "./gen/sky-window/sky-window.js";
+import * as terrarium from "./gen/terrarium/terrarium.js";
 import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
@@ -20,7 +23,17 @@ import {
   Host,
   type TimedVolumeAppModule,
   type VolumeAppModule,
+  type WeatherVolumeAppModule,
 } from "../host/runtime/host.ts";
+import {
+  type Condition,
+  CONDITIONS,
+  type Coordinates,
+  fetchOpenMeteo,
+  sampleSource,
+  WeatherService,
+  type WeatherSource,
+} from "../host/runtime/weather.ts";
 import { cachedCoreLoader } from "./cores.ts";
 import { type CatalogApp, launchFrom, startLauncher } from "./launcher.ts";
 
@@ -35,6 +48,9 @@ const APPS: Record<string, CatalogApp> = {
   "color": { world: "app", module: color as unknown as AppModule },
   "clock": { world: "timed-volume-app", module: clock as unknown as TimedVolumeAppModule },
   "cube": { world: "volume-app", module: cube as unknown as VolumeAppModule },
+  "terrarium": { world: "weather-volume-app", module: terrarium as unknown as WeatherVolumeAppModule },
+  "sky-window": { world: "weather-volume-app", module: skyWindow as unknown as WeatherVolumeAppModule },
+  "globe": { world: "weather-volume-app", module: globe as unknown as WeatherVolumeAppModule },
 };
 
 const status = document.getElementById("status")!;
@@ -52,13 +68,40 @@ const log = (msg: string, lifetime?: number) => {
 /** A touch screen too small for floating panels. */
 const phone = matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 600;
 const defaultCompositor = phone ? "compositor-mobile" : "compositor";
-const asked = new URLSearchParams(location.search).get("compositor");
+const params = new URLSearchParams(location.search);
+const asked = params.get("compositor");
 const name = asked === null
   ? defaultCompositor
   : `compositor-${asked}` in COMPOSITORS
   ? `compositor-${asked}`
   : "compositor";
 const loadCore = cachedCoreLoader("gen");
+
+/**
+ * Where the weather apps get the weather. `?weather=rain` (or any condition) shows made-up
+ * weather of that kind everywhere and asks no one; `?location=35.68,139.69` says where
+ * the user is instead of asking the browser. Otherwise the browser is asked for the
+ * location once, and Open-Meteo for the weather at rounded places.
+ */
+function weatherSource(params: URLSearchParams): WeatherSource {
+  const [lat, lon] = (params.get("location") ?? "").split(",").map(Number);
+  let here: Coordinates | undefined = Number.isFinite(lat) && Number.isFinite(lon) && params.has("location")
+    ? { latitude: lat, longitude: lon }
+    : undefined;
+  const demo = params.get("weather");
+  if (demo !== null && (CONDITIONS as readonly string[]).includes(demo)) {
+    return sampleSource(demo as Condition, here ?? { latitude: 35.68, longitude: 139.69 });
+  }
+  if (!here && "geolocation" in navigator) {
+    navigator.geolocation.getCurrentPosition(
+      (p) => here = { latitude: p.coords.latitude, longitude: p.coords.longitude },
+      (e) => console.warn("no location for the weather apps:", e.message),
+      { enableHighAccuracy: false, maximumAge: 30 * 60 * 1000, timeout: 60_000 },
+    );
+  }
+  return { here: () => here, fetch: (place) => fetchOpenMeteo(place) };
+}
+
 const host = await Host.create(
   name,
   COMPOSITORS[name],
@@ -67,6 +110,8 @@ const host = await Host.create(
     onFault: (who, e) => (console.error(who, e), log(`${who} faulted: ${e}`)),
     onChange: () => redrawLauncher(),
   },
+  undefined,
+  new WeatherService(weatherSource(params)),
 );
 for (const [app, entry] of Object.entries(APPS)) await launchFrom(host, app, entry);
 const redrawLauncher = startLauncher(host, { apps: APPS, compositors: COMPOSITORS, defaultCompositor }, {

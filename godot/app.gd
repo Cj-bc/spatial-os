@@ -4,6 +4,10 @@ extends StaticBody3D
 const SURFACE = "spatial:system/surfaces@0.1.0."
 const VOLUME = "spatial:system/volumes@0.1.0."
 const CLOCK = "spatial:system/clock@0.1.0."
+const WEATHER = "spatial:system/weather@0.1.0."
+const VOLUME_APPS = ["cube", "clock", "terrarium", "sky-window", "globe"]
+const TIMED_APPS = ["clock", "terrarium", "sky-window", "globe"]
+const WEATHER_APPS = ["terrarium", "sky-window", "globe"]
 const APP = "spatial:system/application@0.1.0#"
 const EVENT = XRToolsPointerEvent.Type
 const PANEL = 0.52
@@ -23,19 +27,25 @@ var image: Image
 var texture: ImageTexture
 var second := -1
 var presses := {}
+# Serves the weather apps. Set by the workspace before start().
+var weather: WeatherService
+# Each app redraws on its tick, and the weather apps' meshes are large. Let only one
+# app tick per frame so the redraws do not all land in the same frame.
+static var _ticked_frame := -1
 
 func start(app: String) -> bool:
 	collision_layer = 1 << 20 # XR Tools pointable
 	collision_mask = 0
 	add_child(display)
 	add_child(shape)
-	set_process(app == "clock")
+	set_process(app in TIMED_APPS)
 	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
 	if data.is_empty():
 		return false
 	if OS.has_feature("web"):
 		web_callback = JavaScriptBridge.create_callback(_web_event)
-		wasm = JavaScriptBridge.create_object("SpatialWebGuest", app, Marshalls.raw_to_base64(data), web_callback)
+		wasm = JavaScriptBridge.create_object("SpatialWebGuest", app, Marshalls.raw_to_base64(data), web_callback,
+				JSON.stringify(weather.settings() if weather else {}))
 		if not wasm:
 			return false
 	elif OS.has_feature("android"):
@@ -71,7 +81,8 @@ func _web_event(args: Array):
 				JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]),
 				JavaScriptBridge.js_buffer_to_packed_byte_array(args[2]),
 				JavaScriptBridge.js_buffer_to_packed_byte_array(args[3]),
-				JavaScriptBridge.js_buffer_to_packed_byte_array(args[4]))
+				JavaScriptBridge.js_buffer_to_packed_byte_array(args[4]),
+				int(args[5]))
 		"collider": _set_collider(
 				JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]),
 				JavaScriptBridge.js_buffer_to_packed_byte_array(args[2]))
@@ -79,7 +90,7 @@ func _web_event(args: Array):
 func _load_desktop(data: PackedByteArray, app: String) -> bool:
 	wasm.extensions = []
 	var functions := {}
-	if app in ["cube", "clock"]:
+	if app in VOLUME_APPS:
 		functions[VOLUME + "[constructor]volume"] = [self, "_volume"]
 		functions[VOLUME + "[method]volume.update"] = [self, "_mesh"]
 		functions[VOLUME + "[method]volume.set-collider"] = [self, "_collider"]
@@ -88,9 +99,12 @@ func _load_desktop(data: PackedByteArray, app: String) -> bool:
 		functions[SURFACE + "[constructor]window"] = [self, "_window"]
 		functions[SURFACE + "[method]window.update"] = [self, "_update"]
 		functions[SURFACE + "[resource-drop]window"] = [self, "_drop"]
-	if app == "clock":
+	if app in TIMED_APPS:
 		functions[CLOCK + "now"] = [self, "_now"]
 		functions[CLOCK + "utc-offset"] = [self, "_offset"]
+	if app in WEATHER_APPS:
+		functions[WEATHER + "here"] = [self, "_here"]
+		functions[WEATHER + "at"] = [self, "_at"]
 	return wasm.load(data, {"functions": functions}) == OK
 
 func _drop(_id):
@@ -128,7 +142,10 @@ func _draw_pixels(rgba: PackedByteArray):
 func _volume(x, y, z):
 	volume_size = Vector3(x, y, z)
 	material.shader = preload("res://volume.gdshader")
-	translucent.shader = preload("res://translucent.gdshader")
+	translucent.shader = preload("res://volume_clear.gdshader")
+	var linear := RenderingServer.get_current_rendering_method() != "gl_compatibility"
+	material.set_shader_parameter("linear_output", linear)
+	translucent.set_shader_parameter("linear_output", linear)
 	# Godot sorts both fading surfaces as transparent. Draw the glow last.
 	translucent.render_priority = 1
 	return 1
@@ -140,12 +157,9 @@ func set_support(next: Support):
 	_invoke("spatial:system/volume-application@0.1.0#on-volume-support", [support])
 
 func _vertices(data: PackedByteArray) -> PackedVector3Array:
-	var values := data.to_float32_array()
-	var result := PackedVector3Array()
-	for i in range(0, values.size(), 3):
-		result.append(Vector3(values[i], values[i+1], values[i+2]))
-	return result
+	return data.to_vector3_array()
 
+# Colliders only. Volume meshes keep the guest's winding and their shaders cull the other side.
 func _indices(data: PackedByteArray) -> PackedInt32Array:
 	# The guest uses counterclockwise triangles. Godot faces clockwise.
 	var indices := data.to_int32_array()
@@ -159,41 +173,51 @@ func _indices(data: PackedByteArray) -> PackedInt32Array:
 func _mesh(_id, p, pn, n, nn, c, cn, i, ni):
 	_draw_mesh(_bytes(p, pn * 4), _bytes(n, nn * 4), _bytes(c, cn), _bytes(i, ni * 4))
 
-func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i: PackedByteArray):
+# A volume's mesh as the guest sent it. Every array goes to Godot whole: the weather apps
+# send tens of thousands of vertices, and a GDScript loop over them stalls the frame.
+# `split` says how many indices come before the see-through triangles when the caller has
+# already put those last, as the web glue and the Android runtime do; -1 means not yet.
+func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i: PackedByteArray,
+		split := -1):
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = _vertices(p)
+	arrays[Mesh.ARRAY_VERTEX] = p.to_vector3_array()
 	# Zero normals mark unlit geometry and cannot be normalized by ArrayMesh.
-	var normals := _vertices(n)
-	if normals[0] != Vector3.ZERO:
-		arrays[Mesh.ARRAY_NORMAL] = normals
-
-	var colors := PackedColorArray()
-	var srgb := RenderingServer.get_current_rendering_method() == "gl_compatibility"
-	for j in range(0, rgba.size(), 4):
-		var color := Color8(rgba[j], rgba[j+1], rgba[j+2], rgba[j+3])
-		colors.append(color if srgb else color.srgb_to_linear())
-	arrays[Mesh.ARRAY_COLOR] = colors
+	if n.size() >= 12 and (n.decode_float(0) != 0 or n.decode_float(4) != 0 or n.decode_float(8) != 0):
+		arrays[Mesh.ARRAY_NORMAL] = n.to_vector3_array()
+	arrays[Mesh.ARRAY_CUSTOM0] = rgba
+	var indices := i.to_int32_array()
+	if split < 0:
+		var sorted := _put_clear_last(indices, rgba)
+		indices = sorted[0]
+		split = sorted[1]
 	# Opaque dots must write depth before their translucent glow is blended.
-	var indices := _indices(i)
+	var flags := Mesh.ARRAY_CUSTOM_RGBA8_UNORM << Mesh.ARRAY_FORMAT_CUSTOM0_SHIFT
+	var mesh := ArrayMesh.new()
+	for batch in [[indices.slice(0, split), material], [indices.slice(split), translucent]]:
+		if batch[0].is_empty():
+			continue
+		arrays[Mesh.ARRAY_INDEX] = batch[0]
+		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays, [], {}, flags)
+		mesh.surface_set_material(mesh.get_surface_count() - 1, batch[1])
+	display.mesh = mesh
+
+# Puts the triangles with any see-through corner after the rest, each kept in order, and
+# says where they start. The desktop runtime has no faster place to do this.
+static func _put_clear_last(indices: PackedInt32Array, rgba: PackedByteArray) -> Array:
 	var opaque := PackedInt32Array()
 	var blended := PackedInt32Array()
 	for j in range(0, indices.size(), 3):
 		var a := indices[j]
 		var b := indices[j+1]
 		var c := indices[j+2]
-		var batch := opaque if colors[a].a == 1 and colors[b].a == 1 and colors[c].a == 1 else blended
-		batch.append(a)
-		batch.append(b)
-		batch.append(c)
-	var mesh := ArrayMesh.new()
-	for batch in [opaque, blended]:
-		if batch.is_empty():
-			continue
-		arrays[Mesh.ARRAY_INDEX] = batch
-		mesh.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		mesh.surface_set_material(mesh.get_surface_count() - 1, material if batch == opaque else translucent)
-	display.mesh = mesh
+		if rgba[a * 4 + 3] == 255 and rgba[b * 4 + 3] == 255 and rgba[c * 4 + 3] == 255:
+			opaque.append_array([a, b, c])
+		else:
+			blended.append_array([a, b, c])
+	var split := opaque.size()
+	opaque.append_array(blended)
+	return [opaque, split]
 
 func _collider(_id, p, pn, i, ni):
 	_set_collider(_bytes(p, pn * 4), _bytes(i, ni * 4))
@@ -216,10 +240,34 @@ func _now(ptr):
 func _offset(_seconds, _ns):
 	return Time.get_time_zone_from_system().bias * 60
 
+# The weather answers are written where the guest asked, as wit-bindgen lays them out.
+func _here(ptr):
+	wasm.memory.seek(ptr).put_data(here_bytes())
+
+func _at(latitude, longitude, ptr):
+	wasm.memory.seek(ptr).put_data(at_bytes(latitude, longitude))
+
+# Android's SpatialGuest copies these into guest memory itself.
+func here_bytes() -> PackedByteArray:
+	if weather:
+		return weather.here_bytes()
+	var none := PackedByteArray()
+	none.resize(12)
+	return none
+
+func at_bytes(latitude: float, longitude: float) -> PackedByteArray:
+	if weather:
+		return weather.at_bytes(latitude, longitude)
+	var none := PackedByteArray()
+	none.resize(36)
+	return none
+
 func _process(_delta):
 	var now := int(Time.get_unix_time_from_system())
-	if second != now:
+	var frame := Engine.get_process_frames()
+	if second != now and _ticked_frame != frame:
 		second = now
+		_ticked_frame = frame
 		_invoke("spatial:system/ticker@0.1.0#tick", [])
 
 func pointer_event(event: XRToolsPointerEvent):

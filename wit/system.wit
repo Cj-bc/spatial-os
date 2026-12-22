@@ -144,6 +144,45 @@ interface clock {
     utc-offset: func(when: datetime) -> s32;
 }
 
+/// Weather, fetched by the host. Only components built for the `weather-volume-app` world
+/// can import it. Apps never reach the network: they name a place, and the host looks the
+/// weather up in the background and answers from what it has.
+interface weather {
+    /// A point on Earth in degrees: latitude north, longitude east.
+    record coordinates { latitude: f32, longitude: f32 }
+
+    enum condition { clear, partly-cloudy, cloudy, fog, drizzle, rain, snow, thunderstorm }
+
+    /// The weather at a place now.
+    record conditions {
+        condition: condition,
+        /// Air temperature in degrees Celsius.
+        temperature: f32,
+        /// How much of the sky is covered, from 0 to 1.
+        cloud-cover: f32,
+        /// Rain or snow in millimetres per hour.
+        precipitation: f32,
+        /// Wind speed in metres per second, and the direction it blows from in degrees
+        /// clockwise from north.
+        wind-speed: f32,
+        wind-direction: f32,
+        /// Whether the sun is up there.
+        is-day: bool,
+        /// The place's local offset from UTC, in seconds east, so an app can show its time.
+        utc-offset: s32,
+    }
+
+    /// Where the user is, rounded to about 0.1 degrees, so a town and not a street. None
+    /// while the host does not know yet, or the user did not allow it.
+    here: func() -> option<coordinates>;
+
+    /// The latest weather the host has for `place`. None until it has fetched it: the first
+    /// call starts the fetch, and the app asks again on a later tick. The host rounds
+    /// `place` as it rounds `here`, refreshes what it holds every few minutes, and may
+    /// limit how many places an app asks for.
+    at: func(place: coordinates) -> option<conditions>;
+}
+
 interface volumes {
     use types.{vec3, collider};
 
@@ -289,6 +328,12 @@ world volume-app {
 world timed-volume-app {
     include timed-app;
     include volume-app;
+}
+
+/// A volume app that also reads the clock and the weather.
+world weather-volume-app {
+    include timed-volume-app;
+    import weather;
 }
 
 world compositor-component {

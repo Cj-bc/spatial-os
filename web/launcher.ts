@@ -9,6 +9,7 @@ import type {
   TimedAppModule,
   TimedVolumeAppModule,
   VolumeAppModule,
+  WeatherVolumeAppModule,
 } from "../host/runtime/host.ts";
 import type { OwnerId } from "../host/surfaces/registry.ts";
 
@@ -17,7 +18,8 @@ export type CatalogApp =
   | { world: "app"; module: AppModule }
   | { world: "timed-app"; module: TimedAppModule }
   | { world: "volume-app"; module: VolumeAppModule }
-  | { world: "timed-volume-app"; module: TimedVolumeAppModule };
+  | { world: "timed-volume-app"; module: TimedVolumeAppModule }
+  | { world: "weather-volume-app"; module: WeatherVolumeAppModule };
 
 /** Starts one copy of `app` with the imports of its world. */
 export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<OwnerId> {
@@ -30,6 +32,8 @@ export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<O
       return host.launch(name, app.module, "volume-app");
     case "timed-volume-app":
       return host.launch(name, app.module, "timed-volume-app");
+    case "weather-volume-app":
+      return host.launch(name, app.module, "weather-volume-app");
   }
 }
 

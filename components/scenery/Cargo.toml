@@ -1,0 +1,8 @@
+[package]
+name = "scenery"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[dependencies]
+gfx = { path = "../gfx" }

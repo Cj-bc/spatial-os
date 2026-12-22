@@ -39,7 +39,7 @@ adb -s <serial> shell am start -a android.intent.action.MAIN -c com.oculus.inten
 adb -s <serial> logcat -d -s godot
 ```
 
-Look for four app-ready lines, `OpenXR=true, apps=4` and `workspace placed`. Disconnect USB and use either Touch controllers or tracked hands. A or X recenters the workspace without restarting guests. The action map binds Touch. On Quest the OpenXR Vendors hand aim extension supplies a separate pose and index pinch for each hand. Both feed the same XR Tools pointer behavior.
+Look for seven app-ready lines, `OpenXR=true, apps=7` and `workspace placed`. Disconnect USB and use either Touch controllers or tracked hands. A or X recenters the workspace without restarting guests. The action map binds Touch. On Quest the OpenXR Vendors hand aim extension supplies a separate pose and index pinch for each hand. Both feed the same XR Tools pointer behavior.
 
 On Quest, the room appears behind the workspace automatically when the Meta passthrough layer starts. Look for `Spatial OS: passthrough visible=true` in the log. The headset compositor supplies the background. Guests receive no camera frames. If the layer is unavailable or interrupted the VR sky remains visible until it starts again.
 
@@ -62,15 +62,26 @@ With headset hand tracking enabled, set the controllers down and hold your hands
 From the repository root in PowerShell, build the development image as described in the [root README](../README.md) if needed. Close the editor before refreshing the native extension.
 
 ```powershell
-wslc run --rm -v "${PWD}:/work" -v spatial-os-cargo:/usr/local/cargo/registry spatial-os-dev cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube
+wslc run --rm -v "${PWD}:/work" -v spatial-os-cargo:/usr/local/cargo/registry spatial-os-dev cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube -p terrarium -p sky-window -p globe
 ./godot/setup.ps1
 godot_console --headless --xr-mode off --path godot --import
 godot_console --path godot
 ```
 
-Setup verifies both archive hashes, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map and Godot Wasm, and copies the four compiled guests. Rebuild and rerun setup after editing guests. The generated addons, action map and apps are overwritten on setup. Keep local changes outside those paths.
+Setup verifies both archive hashes, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map and Godot Wasm, and copies the seven compiled guests. Rebuild and rerun setup after editing guests. The generated addons, action map and apps are overwritten on setup. Keep local changes outside those paths.
 
 Aim either controller and press the trigger over **+**, a color button or a cube face. Drag a straight edge of a panel frame or the middle of a plate to move it. Grab an L-shaped corner with a pinch or trigger and move outward or inward to resize around the panel or plate center. The clock follows the current system time and local offset. To run without a headset, use `godot_console --path godot --xr-mode off` and the left mouse button.
+
+## Weather
+
+The terrarium, sky window and globe show live weather. Godot has no location API on Quest, so tell it where "here" is with `--location=35.68,139.69` after `--` on the command line, or in `user://weather.cfg`:
+
+```ini
+[weather]
+location="35.68,139.69"
+```
+
+Without a location the terrarium shows `--` and the sky window and globe show only other cities. `--weather=rain` (or `clear`, `partly-cloudy`, `cloudy`, `fog`, `drizzle`, `snow`, `thunderstorm`; also `demo=` in the file) makes the weather up and never touches the network. In the Web build the page's `?weather=` and `?location=` do the same, and without them the browser is asked for the location. The terrarium stands lower than the other apps, at about table height.
 
 ## Verification
 
@@ -78,7 +89,7 @@ Aim either controller and press the trigger over **+**, a color button or a cube
 godot_console --headless --xr-mode off --path godot --script res://test.gd
 ```
 
-Expect fourteen true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks pointer alignment near both outer edges, panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It simulates passthrough startup, interruption, recovery and shutdown. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. A simulated XR tracker checks wall boundaries and the top face of a 3D table with depth disabled. Synthetic table and wall polygons exercise snap previews, placement, sliding, detachment and volume support changes.
+Expect every result to be true and exit code 0. The test makes the weather up (snow), so it needs no network. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks pointer alignment near both outer edges, panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It simulates passthrough startup, interruption, recovery and shutdown. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. A simulated XR tracker checks wall boundaries and the top face of a 3D table with depth disabled. Synthetic table and wall polygons exercise snap previews, placement, sliding, detachment and volume support changes. Finally it checks the weather answers' byte layout and rounding, that the three weather apps draw with a collider, that a tap changes the terrarium, and that the sky window changes city from its button but not from a tap on the sky.
 
 Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by its plate.
 
@@ -90,8 +101,10 @@ godot_console --headless --xr-mode off --path godot --script res://test_input.gd
 
 ## Host boundary
 
-Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
+Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock and the weather apps get time imports, and only the weather apps get `weather`. `godot/weather.gd` serves it the way `host/runtime/weather.ts` does: places rounded to 0.1°, Open-Meteo asked in the background, guests answered from a cache. The answers are written into guest memory in wit-bindgen's layout (`option<conditions>` is 36 bytes: the tag, then the record at offset 4).
 
-Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management and compositor swapping remain TypeScript host features.
+Volume meshes go to Godot without a GDScript loop over their vertices: positions through `to_vector3_array`, the guest's sRGB bytes as a `CUSTOM0` attribute that `volume.gdshader` and `volume_clear.gdshader` convert, and the guest's counterclockwise winding kept, with the shaders culling the other side. The Web glue and the Android runtime put the see-through triangles last before handing the indices over; only the desktop runtime does that in GDScript. In the Web build `web_guest.js` serves it in JavaScript and asks the browser where it is. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
+
+Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the seven apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management and compositor swapping remain TypeScript host features.
 
 On standalone Quest (OpenXR) and in Godot WebXR (AR or VR), complete Space Setup and grant spatial data access. Include the desk in the room setup. Native Quest uses Meta Scene API anchors for walls, tables and floors, independently of Environment Depth. Drag a panel near a wall or a volume near a desk, floor or wall. Release when the guide appears (within 15 cm) to place it with 1 cm clearance. Drag along the surface to slide, or pull beyond 3 cm to detach. Release outside the 15 cm range to keep it floating. Items move freely on desktop and when no room surfaces are available. To verify on Quest, try sliding the clock across the desk, pulling it free, then mounting it on a wall. Check that the clock changes appearance with each placement and that a panel only snaps to the wall.

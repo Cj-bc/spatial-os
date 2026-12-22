@@ -46,6 +46,7 @@ if (!$Web) {
         @('godot-wasm/addons/godot-wasm')
 }
 
-foreach ($app in 'counter', 'color', 'clock', 'cube') {
-    Copy-Item "$root/target/wasm32-unknown-unknown/release/$app.wasm" "$project/apps/"
+# Cargo names a library after its crate with hyphens turned into underscores.
+foreach ($app in 'counter', 'color', 'clock', 'cube', 'terrarium', 'sky-window', 'globe') {
+    Copy-Item "$root/target/wasm32-unknown-unknown/release/$($app -replace '-', '_').wasm" "$project/apps/$app.wasm"
 }
