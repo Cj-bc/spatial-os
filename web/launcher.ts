@@ -6,6 +6,7 @@ import type {
   AppModule,
   CompositorModule,
   Host,
+  StoredTimedVolumeAppModule,
   TimedAppModule,
   TimedVolumeAppModule,
   VolumeAppModule,
@@ -17,7 +18,8 @@ export type CatalogApp =
   | { world: "app"; module: AppModule }
   | { world: "timed-app"; module: TimedAppModule }
   | { world: "volume-app"; module: VolumeAppModule }
-  | { world: "timed-volume-app"; module: TimedVolumeAppModule };
+  | { world: "timed-volume-app"; module: TimedVolumeAppModule }
+  | { world: "stored-timed-volume-app"; module: StoredTimedVolumeAppModule };
 
 /** Starts one copy of `app` with the imports of its world. */
 export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<OwnerId> {
@@ -30,6 +32,8 @@ export function launchFrom(host: Host, name: string, app: CatalogApp): Promise<O
       return host.launch(name, app.module, "volume-app");
     case "timed-volume-app":
       return host.launch(name, app.module, "timed-volume-app");
+    case "stored-timed-volume-app":
+      return host.launch(name, app.module, "stored-timed-volume-app");
   }
 }
 

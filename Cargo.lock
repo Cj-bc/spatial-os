@@ -238,6 +238,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "todo"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+]
+
+[[package]]
+name = "todo-board"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "todo",
+ "wit-bindgen",
+]
+
+[[package]]
+name = "todo-orbit"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "todo",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "unicode-ident"
 version = "1.0.27"
 source = "registry+https://github.com/rust-lang/crates.io-index"

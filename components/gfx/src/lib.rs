@@ -1,4 +1,5 @@
-//! Software drawing for sample apps: an RGBA canvas, rectangles, a 3x5 bitmap font,
+//! Software drawing for sample apps: an RGBA canvas, rectangles, a 3x5 bitmap font of
+//! digits, Latin capitals (lower case is drawn as capitals) and some punctuation,
 //! and a button press tracker that turns pointer events into clicks.
 
 pub type Rgba = [u8; 4];
@@ -77,6 +78,8 @@ pub fn text_width(s: &str, scale: u32) -> u32 {
     (s.chars().count() as u32 * 4).saturating_sub(1) * scale
 }
 
+/// The font's rows for `ch`, top first, three bits each with the left column highest. A
+/// character the font lacks, such as a space, lights nothing.
 fn glyph(ch: char) -> [u8; 5] {
     match ch {
         '0' => [0b111, 0b101, 0b101, 0b101, 0b111],
@@ -92,6 +95,47 @@ fn glyph(ch: char) -> [u8; 5] {
         '+' => [0b000, 0b010, 0b111, 0b010, 0b000],
         '-' => [0b000, 0b000, 0b111, 0b000, 0b000],
         ':' => [0b000, 0b010, 0b000, 0b010, 0b000],
+        'A' => [0b010, 0b101, 0b111, 0b101, 0b101],
+        'B' => [0b110, 0b101, 0b110, 0b101, 0b110],
+        'C' => [0b011, 0b100, 0b100, 0b100, 0b011],
+        'D' => [0b110, 0b101, 0b101, 0b101, 0b110],
+        'E' => [0b111, 0b100, 0b110, 0b100, 0b111],
+        'F' => [0b111, 0b100, 0b110, 0b100, 0b100],
+        'G' => [0b011, 0b100, 0b101, 0b101, 0b011],
+        'H' => [0b101, 0b101, 0b111, 0b101, 0b101],
+        'I' => [0b111, 0b010, 0b010, 0b010, 0b111],
+        'J' => [0b001, 0b001, 0b001, 0b101, 0b010],
+        'K' => [0b101, 0b101, 0b110, 0b101, 0b101],
+        'L' => [0b100, 0b100, 0b100, 0b100, 0b111],
+        'M' => [0b101, 0b111, 0b111, 0b101, 0b101],
+        'N' => [0b110, 0b101, 0b101, 0b101, 0b101],
+        'O' => [0b010, 0b101, 0b101, 0b101, 0b010],
+        'P' => [0b110, 0b101, 0b110, 0b100, 0b100],
+        'Q' => [0b010, 0b101, 0b101, 0b110, 0b011],
+        'R' => [0b110, 0b101, 0b110, 0b101, 0b101],
+        'S' => [0b011, 0b100, 0b010, 0b001, 0b110],
+        'T' => [0b111, 0b010, 0b010, 0b010, 0b010],
+        'U' => [0b101, 0b101, 0b101, 0b101, 0b111],
+        'V' => [0b101, 0b101, 0b101, 0b101, 0b010],
+        'W' => [0b101, 0b101, 0b111, 0b111, 0b101],
+        'X' => [0b101, 0b101, 0b010, 0b101, 0b101],
+        'Y' => [0b101, 0b101, 0b010, 0b010, 0b010],
+        'Z' => [0b111, 0b001, 0b010, 0b100, 0b111],
+        '.' => [0b000, 0b000, 0b000, 0b000, 0b010],
+        ',' => [0b000, 0b000, 0b000, 0b010, 0b100],
+        '!' => [0b010, 0b010, 0b010, 0b000, 0b010],
+        '?' => [0b111, 0b001, 0b010, 0b000, 0b010],
+        '/' => [0b001, 0b001, 0b010, 0b100, 0b100],
+        '\'' => [0b010, 0b010, 0b000, 0b000, 0b000],
+        '(' => [0b010, 0b100, 0b100, 0b100, 0b010],
+        ')' => [0b010, 0b001, 0b001, 0b001, 0b010],
+        '#' => [0b101, 0b111, 0b101, 0b111, 0b101],
+        '&' => [0b010, 0b101, 0b010, 0b101, 0b011],
+        '=' => [0b000, 0b111, 0b000, 0b111, 0b000],
+        '<' => [0b001, 0b010, 0b100, 0b010, 0b001],
+        '>' => [0b100, 0b010, 0b001, 0b010, 0b100],
+        // Lower case is drawn as upper case.
+        'a'..='z' => glyph(ch.to_ascii_uppercase()),
         _ => [0; 5],
     }
 }
@@ -184,6 +228,19 @@ mod tests {
         p.handle(&B, 2, Phase::Down, 25.0, 5.0);
         assert_eq!(p.handle(&B, 2, Phase::Up, 25.0, 5.0), Some(1));
         assert_eq!(p.handle(&B, 1, Phase::Up, 5.0, 5.0), Some(0));
+    }
+
+    #[test]
+    fn letters_are_drawn_and_lower_case_matches_upper_case() {
+        let dots = |s: &str| text_dots(s).collect::<Vec<_>>();
+        for ch in ('A'..='Z').chain(".,!?/'()#&=<>".chars()) {
+            assert!(!dots(&ch.to_string()).is_empty(), "{ch} lights nothing");
+        }
+        assert_eq!(dots("todo list"), dots("TODO LIST"));
+        // O and 0 can be told apart.
+        assert_ne!(dots("O"), dots("0"));
+        // Unknown characters, such as a space, still take up their cell.
+        assert_eq!(text_width("A B", 1), 11);
     }
 
     #[test]

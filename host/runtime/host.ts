@@ -2,6 +2,7 @@
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
 import { bindClock, currentSecond, type HostClock, systemClock } from "./clock.ts";
+import { AppData, bindStorage, MemoryStorage, type StorageBackend } from "./storage.ts";
 import {
   bindSurfaces,
   bindVolumes,
@@ -90,6 +91,7 @@ type CompositorInstance = { name: string; exports: CompositorExports & { _util: 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
 type TimedAppImports = SurfacesImport & { "spatial:system/clock": ReturnType<typeof bindClock> };
 type VolumeAppImports = SurfacesImport & { "spatial:system/volumes": ReturnType<typeof bindVolumes> };
+type StorageImport = { "spatial:system/storage": ReturnType<typeof bindStorage> };
 export type AppModule = ComponentModule<SurfacesImport, AppExports>;
 /** A `timed-app` component: an app that also gets the wall clock and is ticked each second. */
 export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
@@ -97,13 +99,19 @@ export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
 export type VolumeAppModule = ComponentModule<VolumeAppImports, VolumeAppExports>;
 /** A `timed-volume-app` component: a volume app that also gets the wall clock and ticks. */
 export type TimedVolumeAppModule = ComponentModule<TimedAppImports & VolumeAppImports, TimedVolumeAppExports>;
+/** A `stored-timed-volume-app` component: a timed volume app that also keeps data between runs. */
+export type StoredTimedVolumeAppModule = ComponentModule<
+  TimedAppImports & VolumeAppImports & StorageImport,
+  TimedVolumeAppExports
+>;
 // The compositor world imports nothing, so it gets an empty import object.
 export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
 
 /** The worlds an app can be built for. Each has its own import allowlist in scripts/build.ts. */
-export type AppWorld = "app" | "timed-app" | "volume-app" | "timed-volume-app";
-const TIMED: readonly AppWorld[] = ["timed-app", "timed-volume-app"];
-const WITH_VOLUMES: readonly AppWorld[] = ["volume-app", "timed-volume-app"];
+export type AppWorld = "app" | "timed-app" | "volume-app" | "timed-volume-app" | "stored-timed-volume-app";
+const TIMED: readonly AppWorld[] = ["timed-app", "timed-volume-app", "stored-timed-volume-app"];
+const WITH_VOLUMES: readonly AppWorld[] = ["volume-app", "timed-volume-app", "stored-timed-volume-app"];
+const STORED: readonly AppWorld[] = ["stored-timed-volume-app"];
 
 export interface App {
   readonly name: string;
@@ -295,29 +303,43 @@ export class Host {
   #loadCore: CoreLoader;
   #events: HostEvents;
   #clock: HostClock;
+  /** Saved data of every app that may keep some, by app name. */
+  #data: AppData;
   /** The wall-clock second of the last tick. Timed apps are ticked when it changes. */
   #lastSecond: number;
   /** What each volume's app was last told holds it up. A volume missing here is floating. */
   readonly #supports = new Map<Volume["id"], VolumeSupport>();
 
-  private constructor(compositor: CompositorInstance, loadCore: CoreLoader, events: HostEvents, clock: HostClock) {
+  private constructor(
+    compositor: CompositorInstance,
+    loadCore: CoreLoader,
+    events: HostEvents,
+    clock: HostClock,
+    storage: StorageBackend,
+  ) {
     this.#compositor = compositor;
     this.#loadCore = loadCore;
     this.#events = events;
     this.#clock = clock;
+    this.#data = new AppData(storage);
     this.#lastSecond = currentSecond(clock);
   }
 
-  /** `clock` is where `timed-app` components read the time; tests pass a fake one. */
+  /**
+   * `clock` is where `timed-app` components read the time, and `storage` where apps that
+   * keep data save it; tests pass fakes. Without a `storage`, saved data lasts as long as
+   * the host.
+   */
   static async create(
     name: string,
     compositor: CompositorModule,
     loadCore: CoreLoader,
     events: HostEvents = {},
     clock: HostClock = systemClock,
+    storage: StorageBackend = new MemoryStorage(),
   ) {
     const exports = await compositor.instantiate((p) => loadCore(name, p), {});
-    return new Host({ name, exports }, loadCore, events, clock);
+    return new Host({ name, exports }, loadCore, events, clock, storage);
   }
 
   /** Name of the compositor in use. A replacement shows here once it has taken over. */
@@ -349,16 +371,18 @@ export class Host {
    * Instantiates an app now; it is initialized at the start of the next frame.
    * Only a `timed-app` or `timed-volume-app` launch grants `spatial:system/clock`. A
    * component that imports it but is launched as a plain `app` fails to instantiate.
-   * Likewise only a `volume-app` or `timed-volume-app` launch grants
-   * `spatial:system/volumes`.
+   * Likewise only a `volume-app`, `timed-volume-app` or `stored-timed-volume-app` launch
+   * grants `spatial:system/volumes`, and only a `stored-timed-volume-app` launch grants
+   * `spatial:system/storage`, which keeps the data under `name`.
    */
   launch(name: string, module: AppModule, world?: "app"): Promise<OwnerId>;
   launch(name: string, module: TimedAppModule, world: "timed-app"): Promise<OwnerId>;
   launch(name: string, module: VolumeAppModule, world: "volume-app"): Promise<OwnerId>;
   launch(name: string, module: TimedVolumeAppModule, world: "timed-volume-app"): Promise<OwnerId>;
+  launch(name: string, module: StoredTimedVolumeAppModule, world: "stored-timed-volume-app"): Promise<OwnerId>;
   async launch(
     name: string,
-    module: AppModule | TimedAppModule | VolumeAppModule | TimedVolumeAppModule,
+    module: AppModule | TimedAppModule | VolumeAppModule | TimedVolumeAppModule | StoredTimedVolumeAppModule,
     world: AppWorld = "app",
   ): Promise<OwnerId> {
     const owner = this.registry.newOwner();
@@ -371,6 +395,7 @@ export class Host {
       "spatial:system/surfaces": bindSurfaces(this.registry, owner),
       ...(timed ? { "spatial:system/clock": bindClock(this.#clock) } : {}),
       ...(withVolumes ? { "spatial:system/volumes": bindVolumes(this.registry, owner) } : {}),
+      ...(STORED.includes(world) ? { "spatial:system/storage": bindStorage(this.#data, name) } : {}),
     };
     const exports = await (module as ComponentModule<typeof imports, AppExports & Partial<TimedAppExports>>)
       .instantiate(loader, imports);

@@ -144,6 +144,20 @@ interface clock {
     utc-offset: func(when: datetime) -> s32;
 }
 
+/// Data an app keeps between runs, as values under keys. Only components built for the
+/// `stored-timed-volume-app` world can import it. The host keeps each app's keys apart by
+/// the app's name, so no app reads another's; copies of one app share them, and the last
+/// to save wins. A key is 1 to 64 bytes of UTF-8. The host caps the size of a value and
+/// of all of an app's data; see the README. A call outside those limits is rejected.
+interface storage {
+    /// The value saved under `key`, if there is one.
+    get: func(key: string) -> option<list<u8>>;
+    /// Saves `value` under `key`, replacing what was there.
+    set: func(key: string, value: list<u8>);
+    /// Forgets `key`. Forgetting a key that holds nothing does nothing.
+    delete: func(key: string);
+}
+
 interface volumes {
     use types.{vec3, collider};
 
@@ -289,6 +303,12 @@ world volume-app {
 world timed-volume-app {
     include timed-app;
     include volume-app;
+}
+
+/// A timed volume app that also keeps data between runs.
+world stored-timed-volume-app {
+    include timed-volume-app;
+    import storage;
 }
 
 world compositor-component {

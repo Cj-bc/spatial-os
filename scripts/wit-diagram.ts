@@ -10,6 +10,7 @@
 // cannot reach the diagram undescribed. CI regenerates the SVG on every merge to main.
 import { ALLOWED_IMPORTS, COMPONENTS, type World as BuildWorld } from "./components.ts";
 import { SURFACE_LIMITS, VOLUME_LIMITS } from "../host/surfaces/registry.ts";
+import { STORAGE_LIMITS } from "../host/runtime/storage.ts";
 
 export const WIT_PATH = "wit/system.wit";
 export const SVG_PATH = "docs/wit-interfaces.svg";
@@ -271,11 +272,13 @@ const BUILD_WORLD: Record<BuildWorld, string> = {
   "timed-app": "timed-app",
   "volume-app": "volume-app",
   "timed-volume-app": "timed-volume-app",
+  "stored-timed-volume-app": "stored-timed-volume-app",
   compositor: "compositor-component",
 };
 
 const s = SURFACE_LIMITS;
 const v = VOLUME_LIMITS;
+const st = STORAGE_LIMITS;
 export const INTERFACE_NOTES: Record<string, string[]> = {
   surfaces: [
     "served by host/surfaces/registry.ts",
@@ -293,6 +296,11 @@ export const INTERFACE_NOTES: Record<string, string[]> = {
     "served by host/runtime/clock.ts",
     "now() is truncated to whole seconds",
     "utc-offset reveals the user's time zone",
+  ],
+  storage: [
+    "served by host/runtime/storage.ts",
+    "kept apart by app name; localStorage in a browser",
+    `${st.maxKeysPerApp} keys, ${st.maxValueBytes / 1024} KiB a value, ${st.maxBytesPerApp / 1024} KiB an app`,
   ],
   application: [
     "called by host/runtime/host.ts",

@@ -5,12 +5,21 @@ import { GRACE_MS, InputQueue } from "../host/hardware/input.ts";
 import { axes, canvasScreen, pixelRay } from "../host/hardware/math.ts";
 import { bindClock, ClockError, type HostClock } from "../host/runtime/clock.ts";
 import {
+  AppData,
+  bindStorage,
+  MemoryStorage,
+  STORAGE_LIMITS,
+  StorageError,
+  WebStorageBackend,
+} from "../host/runtime/storage.ts";
+import {
   type AppModule,
   type CompositorModule,
   type Frame,
   FRAME_LIMITS,
   FrameError,
   Host,
+  type StoredTimedVolumeAppModule,
   type TimedAppModule,
   type TimedVolumeAppModule,
   validateFrame,
@@ -1079,4 +1088,279 @@ Deno.test("a release while tracking is lost is delivered, and then the lost poin
   q.lose(1, 1000);
   q.up(1);
   assertEquals(q.drain().map((e) => e.phase), ["down", "up", "cancel"]);
+});
+
+// ---------------------------------------------------------------------------------------------
+// Saved data, and the two todo apps that keep it.
+
+Deno.test("saved data is kept apart by app name and held to its limits", () => {
+  const backend = new MemoryStorage();
+  const data = new AppData(backend);
+  const a = bindStorage(data, "a");
+  const b = bindStorage(data, "b");
+  const bytes = (n: number, v = 1) => new Uint8Array(n).fill(v);
+  assertEquals(a.get("k"), undefined);
+  a.set("k", bytes(3));
+  assertEquals(a.get("k"), bytes(3));
+  assertEquals(b.get("k"), undefined, "another app cannot read it");
+  // A second copy of the same app shares it.
+  assertEquals(bindStorage(data, "a").get("k"), bytes(3));
+  assertEquals(backend.data.get("a")?.get("k"), bytes(3), "every save reaches the backend");
+
+  assertThrows(() => a.set("", bytes(1)), StorageError, "1–64 bytes");
+  assertThrows(() => a.get("é".repeat(33)), StorageError, "1–64 bytes");
+  assertThrows(() => a.set("big", bytes(STORAGE_LIMITS.maxValueBytes + 1)), StorageError, "too large");
+  assertThrows(() => a.set("k", "text" as unknown as Uint8Array), StorageError, "bytes");
+  // Four full values and their keys come to more than an app may keep.
+  for (let i = 0; i < 3; i++) a.set(`v${i}`, bytes(STORAGE_LIMITS.maxValueBytes));
+  assertThrows(() => a.set("v3", bytes(STORAGE_LIMITS.maxValueBytes)), StorageError, "over its limit");
+  assertEquals(a.get("v3"), undefined, "a refused save keeps nothing");
+  // Replacing a value counts only the new one.
+  a.set("v0", bytes(STORAGE_LIMITS.maxValueBytes, 2));
+  for (let i = 0; i < STORAGE_LIMITS.maxKeysPerApp - 1; i++) b.set(`n${i}`, bytes(1));
+  b.set("k", bytes(1));
+  assertThrows(() => b.set("one-too-many", bytes(1)), StorageError, "too many keys");
+  b.delete("k");
+  b.delete("k");
+  assertEquals(backend.data.get("b")?.has("k"), false);
+  b.set("one-too-many", bytes(1));
+});
+
+Deno.test("the browser backend writes base64 entries per app and reads back only its own", () => {
+  const entries = new Map<string, string>();
+  const store = {
+    get length() {
+      return entries.size;
+    },
+    key: (i: number) => [...entries.keys()][i] ?? null,
+    getItem: (k: string) => entries.get(k) ?? null,
+    setItem: (k: string, v: string) => void entries.set(k, v),
+    removeItem: (k: string) => void entries.delete(k),
+  };
+  const web = new WebStorageBackend(store);
+  const value = Uint8Array.from({ length: 20000 }, (_, i) => i % 251);
+  web.save("todo-board", "tasks", value);
+  web.save("todo-board", "a:b", new Uint8Array([1]));
+  web.save("todo-board2", "tasks", new Uint8Array([2]));
+  entries.set("spatial-os:storage:todo-board:junk", "not base64!");
+  assertEquals(entries.get("spatial-os:storage:todo-board:a:b"), "AQ==");
+  const loaded = web.load("todo-board");
+  assertEquals([...loaded.keys()].sort(), ["a:b", "tasks"]);
+  assertEquals(loaded.get("tasks"), value);
+  web.save("todo-board", "tasks", undefined);
+  assertEquals(web.load("todo-board").has("tasks"), false);
+  // A store that refuses writes leaves the app running on what it has in memory.
+  const full = new WebStorageBackend({
+    ...store,
+    setItem: () => {
+      throw new DOMException("full", "QuotaExceededError");
+    },
+  });
+  full.save("x", "k", new Uint8Array([1]));
+});
+
+Deno.test("storage is granted only to stored launches", async () => {
+  const host = await Host.create("compositor", await mod<CompositorModule>("compositor"), load);
+  const board = await mod<TimedVolumeAppModule>("todo-board");
+  await assertRejects(
+    () => host.launch("todo-board", board, "timed-volume-app"),
+    TypeError,
+    "spatial:system/storage",
+  );
+});
+
+/** Where a point in a volume's own coordinates is in the room, and a ray to it from the origin. */
+function volumeRay(placement: Frame["volumes"][number]["placement"], p: Vec3): Ray {
+  const { right, up } = axes(placement.orientation);
+  const forward = {
+    x: right.y * up.z - right.z * up.y,
+    y: right.z * up.x - right.x * up.z,
+    z: right.x * up.y - right.y * up.x,
+  };
+  const k = placement.scale;
+  const c = placement.center;
+  const at = (axis: "x" | "y" | "z") => c[axis] + (right[axis] * p.x + up[axis] * p.y + forward[axis] * p.z) * k;
+  return { origin: { x: 0, y: 0, z: 0 }, direction: { x: at("x"), y: at("y"), z: at("z") } };
+}
+
+/** The text a todo app saved, one task per line after the two header lines. */
+function savedTasks(storage: MemoryStorage, app: string) {
+  const bytes = storage.data.get(app)?.get("tasks");
+  return bytes ? new TextDecoder().decode(bytes).split("\n").slice(2).filter(Boolean) : [];
+}
+
+/** Monday 2026-12-07 at noon, UTC. */
+const MONDAY_NOON = DEC_7 + 12 * 3600 * 1000;
+const DEC_7_DAY = Math.floor(DEC_7 / 86_400_000);
+
+async function bootTodo(
+  app: "todo-board" | "todo-orbit",
+  storage = new MemoryStorage(),
+  clock = fakeClock(MONDAY_NOON),
+) {
+  const faults: string[] = [];
+  const host = await Host.create(
+    "compositor",
+    await mod<CompositorModule>("compositor"),
+    load,
+    {
+      onFault: (who, e) => faults.push(`${who}: ${e}`),
+    },
+    clock,
+    storage,
+  );
+  const owner = await host.launch(app, await mod<StoredTimedVolumeAppModule>(app), "stored-timed-volume-app");
+  const first = host.frame([]);
+  const placed = first.volumes.find((v) => v.volume.owner === owner)!;
+  const click = (p: Vec3) => {
+    const ray = volumeRay(placed.placement, p);
+    host.frame([ev(1, "down", ray)]);
+    host.frame([ev(1, "up", ray)]);
+  };
+  return { host, owner, storage, clock, faults, placed, click };
+}
+
+/** Clicks keys of the keyboard panel, by the characters on them, then OK. */
+function typeOnKeyboard(host: Host, owner: OwnerId, text: string) {
+  const rows = ["1234567890", "QWERTYUIOP", "ASDFGHJKL-", "ZXCVBNM.!?"];
+  const press = (px: number, py: number) => {
+    const frame = host.frame([]);
+    const ray = rayTo(frame, host, owner, px, py);
+    host.frame([ev(2, "down", ray)]);
+    host.frame([ev(2, "up", ray)]);
+  };
+  for (const ch of text) {
+    const r = rows.findIndex((row) => row.includes(ch));
+    press(3 + rows[r].indexOf(ch) * 25 + 12, 56 + r * 26 + 12);
+  }
+  press(191 + 31, 56 + 4 * 26 + 12);
+}
+
+const TEAL = [95, 175, 163];
+function vertices(mesh: { colors: Uint8Array }, [r, g, b]: number[]) {
+  let n = 0;
+  for (let i = 0; i < mesh.colors.length; i += 4) {
+    if (mesh.colors[i] === r && mesh.colors[i + 1] === g && mesh.colors[i + 2] === b) n++;
+  }
+  return n;
+}
+
+Deno.test("the board starts with the welcome cards, saves a finished card and finds it again", async () => {
+  const { host, owner, storage, faults, click } = await bootTodo("todo-board");
+  assertEquals(savedTasks(storage, "todo-board"), [
+    `0 ${DEC_7_DAY} - PRESS TO FINISH`,
+    `1 ${DEC_7_DAY} - DRAG TO MOVE`,
+    `2 ${DEC_7_DAY + 6} - PRESS + TO ADD`,
+    "3 - - SOMEDAY",
+  ]);
+  assertEquals(vertices(volumeOf(host, owner).mesh, TEAL), 0);
+  // The first card of the TODAY column, on the front of the cards.
+  click({ x: -0.29, y: 0.185, z: -0.012 });
+  assertEquals(savedTasks(storage, "todo-board")[0], `0 ${DEC_7_DAY} ${DEC_7_DAY} PRESS TO FINISH`);
+  assertEquals(vertices(volumeOf(host, owner).mesh, TEAL), 24, "the card turned teal: six faces");
+  assertEquals(faults, []);
+
+  // A new run with the same saved data shows the card still done.
+  const again = await bootTodo("todo-board", storage);
+  assertEquals(vertices(volumeOf(again.host, again.owner).mesh, TEAL), 24);
+  assertEquals(savedTasks(storage, "todo-board")[0], `0 ${DEC_7_DAY} ${DEC_7_DAY} PRESS TO FINISH`);
+  // The next day it has come off the board.
+  const tomorrow = await bootTodo("todo-board", storage, fakeClock(MONDAY_NOON + 86_400_000));
+  assertEquals(savedTasks(storage, "todo-board").length, 3);
+  assertEquals(tomorrow.faults, []);
+});
+
+Deno.test("dragging a card to another column changes when it is due", async () => {
+  const { host, storage, faults, placed } = await bootTodo("todo-board");
+  const from = volumeRay(placed.placement, { x: -0.29, y: 0.097, z: -0.012 });
+  const to = volumeRay(placed.placement, { x: 0.29, y: 0.185, z: -0.012 });
+  host.frame([ev(1, "down", from)]);
+  host.frame([ev(1, "move", to)]);
+  host.frame([ev(1, "up", to)]);
+  // DRAG TO MOVE, the second card of TODAY, is now the first of LATER, with no date.
+  assertEquals(savedTasks(storage, "todo-board"), [
+    `0 ${DEC_7_DAY} - PRESS TO FINISH`,
+    `2 ${DEC_7_DAY + 6} - PRESS + TO ADD`,
+    "1 - - DRAG TO MOVE",
+    "3 - - SOMEDAY",
+  ]);
+  assertEquals(faults, []);
+});
+
+Deno.test("the board's + opens a keyboard panel, and OK adds the card and closes the panel", async () => {
+  const { host, owner, storage, faults, click } = await bootTodo("todo-board");
+  assertEquals(host.registry.ownedBy(owner).length, 0);
+  // TODAY has two cards, so its + is in the third row.
+  click({ x: -0.29, y: 0.185 - 2 * 0.088, z: -0.012 });
+  host.frame([]);
+  assertEquals(host.registry.ownedBy(owner).length, 1, "the keyboard panel opened");
+  typeOnKeyboard(host, owner, "GYM");
+  host.frame([]);
+  assertEquals(host.registry.ownedBy(owner).length, 0, "and closed again");
+  assertEquals(savedTasks(storage, "todo-board").at(-1), `4 ${DEC_7_DAY} - GYM`);
+  assertEquals(faults, []);
+});
+
+/** The centres of the orbit's collider shapes: the core first, then each planet. */
+function shapes(host: Host, owner: OwnerId): Vec3[] {
+  const p = volumeOf(host, owner).collider.positions;
+  const out: Vec3[] = [];
+  for (let i = 0; i < p.length; i += 18) {
+    const c = { x: 0, y: 0, z: 0 };
+    for (let j = i; j < i + 18; j += 3) {
+      c.x += p[j] / 6;
+      c.y += p[j + 1] / 6;
+      c.z += p[j + 2] / 6;
+    }
+    out.push(c);
+  }
+  return out;
+}
+
+Deno.test("the orbit picks a planet with one press and finishes it with a second", async () => {
+  const { host, owner, storage, faults, click, clock } = await bootTodo("todo-orbit");
+  const [core, ...planets] = shapes(host, owner);
+  assertEquals(planets.length, 4, "the four welcome tasks");
+  assert(Math.abs(core.y + 0.03) < 1e-6, "the core is first");
+  // The frontmost of today's two planets, so nothing is in front of it.
+  const today = planets.slice(0, 2);
+  const target = today[0].z > today[1].z ? 0 : 1;
+  click(today[target]);
+  assertEquals(savedTasks(storage, "todo-orbit")[target].split(" ")[2], "-", "a first press only picks");
+  click(today[target]);
+  assertEquals(savedTasks(storage, "todo-orbit")[target].split(" ")[2], `${DEC_7_DAY}`, "a second finishes");
+  assertEquals(shapes(host, owner).length, 4, "the finished planet left the collider");
+  // It drifts out over the next seconds and is gone after three.
+  const before = volumeOf(host, owner).version;
+  clock.ms += 1000;
+  host.frame([]);
+  assertEquals(volumeOf(host, owner).version, before + 1, "the rings turn each second");
+  assertEquals(faults, []);
+});
+
+Deno.test("the orbit's core opens the keyboard, and a planet dragged out goes to a later ring", async () => {
+  const { host, owner, storage, faults, click, placed } = await bootTodo("todo-orbit");
+  click({ x: 0, y: -0.03, z: 0 });
+  host.frame([]);
+  assertEquals(host.registry.ownedBy(owner).length, 1, "the keyboard panel opened");
+  typeOnKeyboard(host, owner, "TAX");
+  host.frame([]);
+  assertEquals(host.registry.ownedBy(owner).length, 0);
+  assertEquals(savedTasks(storage, "todo-orbit").at(-1), `4 ${DEC_7_DAY} - TAX`);
+
+  // Drag a TODAY planet out to the far side of the LATER ring, in the rings' plane.
+  const [, ...planets] = shapes(host, owner);
+  const today = planets.slice(0, 3);
+  const i = today.reduce((best, p, k) => (p.z > today[best].z ? k : best), 0);
+  const id = Number(
+    savedTasks(storage, "todo-orbit").filter((l) => l.split(" ")[1] === `${DEC_7_DAY}`)[i]?.split(" ")[0],
+  );
+  // On the rings' plane, which passes through the core, at the LATER ring's radius.
+  const far = { x: 0.245, y: -0.03, z: 0 };
+  host.frame([ev(1, "down", volumeRay(placed.placement, today[i]))]);
+  host.frame([ev(1, "move", volumeRay(placed.placement, far))]);
+  host.frame([ev(1, "up", volumeRay(placed.placement, far))]);
+  const line = savedTasks(storage, "todo-orbit").find((l) => l.startsWith(`${id} `))!;
+  assertEquals(line.split(" ")[1], "-", `${line} has no date after the drop on LATER`);
+  assertEquals(faults, []);
 });
