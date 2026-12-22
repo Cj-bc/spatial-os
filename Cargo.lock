@@ -83,6 +83,15 @@ name = "gfx"
 version = "0.1.0"
 
 [[package]]
+name = "globe"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "scenery",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -179,6 +188,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "scenery"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+]
+
+[[package]]
 name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -227,6 +243,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sky-window"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "scenery",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "syn"
 version = "3.0.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -235,6 +260,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "terrarium"
+version = "0.1.0"
+dependencies = [
+ "gfx",
+ "scenery",
+ "wit-bindgen",
 ]
 
 [[package]]

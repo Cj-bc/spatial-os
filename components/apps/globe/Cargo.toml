@@ -1,0 +1,13 @@
+[package]
+name = "globe"
+edition.workspace = true
+version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+wit-bindgen.workspace = true
+gfx = { path = "../../gfx" }
+scenery = { path = "../../scenery" }
