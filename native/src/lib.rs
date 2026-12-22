@@ -40,6 +40,52 @@ fn bytes(c: &Caller<Host>, ptr: i32, len: i32, stride: usize) -> Result<Variant,
     Ok(PackedByteArray::from(slice).to_variant())
 }
 
+/// The mesh's indices with the see-through triangles after the opaque ones, each kept in
+/// order, as bytes, and how many indices come first. Doing this here keeps GDScript from
+/// walking tens of thousands of triangles on the frame that receives the mesh.
+fn clear_last(
+    c: &Caller<Host>,
+    ptr: i32,
+    len: i32,
+    rgba_ptr: i32,
+    rgba_len: i32,
+) -> Result<(PackedByteArray, i32), Error> {
+    let mem = c
+        .get_export("memory")
+        .and_then(|e| e.into_memory())
+        .ok_or_else(|| Error::new("missing guest memory"))?;
+    let data = mem.data(c);
+    let slice = |p: i32, n: usize| {
+        let o = p as u32 as usize;
+        data.get(o..o + n)
+            .ok_or_else(|| Error::new("invalid guest buffer"))
+    };
+    let raw = slice(ptr, len as u32 as usize * 4)?;
+    let rgba = slice(rgba_ptr, rgba_len as u32 as usize)?;
+    let indices: Vec<u32> = raw
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| u32::from_le_bytes(b))
+        .collect();
+    let opaque_at = |i: u32| rgba.get(i as usize * 4 + 3) == Some(&255);
+    let mut out = Vec::with_capacity(raw.len());
+    let mut clear = Vec::new();
+    for t in indices.as_chunks::<3>().0 {
+        let dest = if t.iter().all(|&i| opaque_at(i)) {
+            &mut out
+        } else {
+            &mut clear
+        };
+        for i in t {
+            dest.extend_from_slice(&i.to_le_bytes());
+        }
+    }
+    let split = (out.len() / 4) as i32;
+    out.extend_from_slice(&clear);
+    Ok((PackedByteArray::from(out.as_slice()), split))
+}
+
 /// Writes an answer GDScript laid out in wit-bindgen's core ABI to the guest's return area.
 fn write_answer(c: &mut Caller<Host>, ptr: i32, answer: Variant, size: usize) -> Result<(), Error> {
     let mem = c
@@ -85,11 +131,13 @@ fn instantiate(data: &[u8], app: &str, host: Host) -> Result<Guest, Error> {
              i: i32,
              in_: i32|
              -> Result<(), Error> {
+                let (order, split) = clear_last(&c, i, in_, r, rn)?;
                 let args = [
                     bytes(&c, p, pn, 4)?,
                     bytes(&c, n, nn, 4)?,
                     bytes(&c, r, rn, 1)?,
-                    bytes(&c, i, in_, 4)?,
+                    order.to_variant(),
+                    split.to_variant(),
                 ];
                 c.data_mut().call("_draw_mesh", &args);
                 Ok(())

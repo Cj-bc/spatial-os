@@ -183,6 +183,16 @@ impl Builder {
         (self.positions, normals, self.colors, self.indices)
     }
 
+    /// Adds everything in `other`, as if it had been drawn here. Lets an app keep the
+    /// parts of a scene that rarely change and redraw only the rest.
+    pub fn append(&mut self, other: &Builder) {
+        let base = self.vertex_count();
+        self.positions.extend_from_slice(&other.positions);
+        self.colors.extend_from_slice(&other.colors);
+        self.indices.extend(other.indices.iter().map(|i| i + base));
+        self.clear.extend(other.clear.iter().map(|i| i + base));
+    }
+
     /// The triangles added so far, opaque ones and see-through ones together.
     pub fn triangle_count(&self) -> usize {
         (self.indices.len() + self.clear.len()) / 3
@@ -217,6 +227,23 @@ impl Rng {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn appending_keeps_triangles_and_their_kind() {
+        let mut a = Builder::new([1.0; 3]);
+        let v = [0.0, 1.0, 2.0].map(|x| a.vertex([x * 0.1, 0.0, 0.0], [9, 9, 9, 255]));
+        a.triangle(v[0], v[1], v[2]);
+        let mut b = Builder::new([1.0; 3]);
+        let w = [0.0, 1.0, 2.0].map(|x| b.vertex([0.0, x * 0.1, 0.0], [1, 2, 3, 100]));
+        b.triangle(w[0], w[1], w[2]);
+        let mut c = Builder::new([1.0; 3]);
+        c.append(&a);
+        c.append(&b);
+        let (p, _, col, idx) = c.finish();
+        assert_eq!(p.len(), 18);
+        assert_eq!(col[23], 100);
+        assert_eq!(idx, vec![0, 1, 2, 3, 4, 5]);
+    }
 
     #[test]
     fn srgb_round_trips() {

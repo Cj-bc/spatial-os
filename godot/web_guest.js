@@ -98,6 +98,24 @@ const Weather = (() => {
   return { start, at, here: () => here };
 })();
 
+// The see-through triangles of a mesh go after the opaque ones, each kept in order, so
+// GDScript never walks the indices. Returns the reordered indices as bytes and how many
+// indices come first.
+function clearLast(indexBytes, rgba) {
+  const src = new Uint32Array(indexBytes.buffer.slice(indexBytes.byteOffset, indexBytes.byteOffset + indexBytes.byteLength));
+  const out = new Uint32Array(src.length);
+  const clear = [];
+  let n = 0;
+  for (let t = 0; t + 2 < src.length; t += 3) {
+    const [a, b, c] = [src[t], src[t + 1], src[t + 2]];
+    if (rgba[a * 4 + 3] === 255 && rgba[b * 4 + 3] === 255 && rgba[c * 4 + 3] === 255) {
+      out[n++] = a; out[n++] = b; out[n++] = c;
+    } else clear.push(a, b, c);
+  }
+  out.set(clear, n);
+  return [new Uint8Array(out.buffer), n];
+}
+
 window.SpatialWebGuest = class {
   constructor(app, base64, send, weatherSettings = "{}") {
     const module = new WebAssembly.Module(Uint8Array.from(atob(base64), c => c.charCodeAt(0)));
@@ -111,8 +129,10 @@ window.SpatialWebGuest = class {
           return 1;
         },
         "[resource-drop]volume": id => send("drop", id),
-        "[method]volume.update": (_, p, pn, n, nn, c, cn, i, ni) =>
-          send("mesh", bytes(p, pn, 4), bytes(n, nn, 4), bytes(c, cn), bytes(i, ni, 4)),
+        "[method]volume.update": (_, p, pn, n, nn, c, cn, i, ni) => {
+          const [order, split] = clearLast(bytes(i, ni, 4), bytes(c, cn));
+          send("mesh", bytes(p, pn, 4), bytes(n, nn, 4), bytes(c, cn), order, split);
+        },
         "[method]volume.set-collider": (_, p, pn, i, ni) =>
           send("collider", bytes(p, pn, 4), bytes(i, ni, 4)),
       };

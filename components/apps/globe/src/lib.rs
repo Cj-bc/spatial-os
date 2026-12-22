@@ -167,7 +167,21 @@ pub fn unplace(v: V3, spin: f32) -> V3 {
     [x * c - z * s, y, x * s + z * c]
 }
 
-#[derive(Clone)]
+/// How often, in seconds, the sun and the clouds are moved on. Between those times, and
+/// while the weather stays the same, nothing is redrawn: the mesh is large, and every new
+/// one costs the host a copy and an upload.
+const SUN_STEP: i64 = 300;
+/// How far, in radians, a drag turns the globe before it is redrawn.
+const SPIN_STEP: f32 = 0.05;
+/// How finely the Earth is split: level 5 has 10242 points, enough for the coastlines.
+const EARTH_LEVEL: u32 = 5;
+
+thread_local! {
+    /// The ground's colour at each point of the Earth, which never changes.
+    static GROUND: RefCell<Vec<Linear>> = const { RefCell::new(Vec::new()) };
+}
+
+#[derive(Clone, PartialEq)]
 pub struct View {
     pub spin: f32,
     pub seconds: i64,
@@ -233,15 +247,30 @@ fn sunlit(albedo: Linear, normal: V3, sun: V3) -> Linear {
 }
 
 fn earth(b: &mut Builder, v: &View, sun: V3) {
-    blob(
-        b,
-        5,
-        |d| add(CENTER, scale(place(d, v.spin), R)),
-        |d, _, _| {
-            let (lat, lon) = lat_lon(d);
-            to_srgb(sunlit(surface(lat, lon), place(d, v.spin), sun), 1.0)
-        },
-    );
+    GROUND.with_borrow_mut(|ground| {
+        if ground.is_empty() {
+            *ground = icosphere(EARTH_LEVEL)
+                .0
+                .iter()
+                .map(|&d| {
+                    let (lat, lon) = lat_lon(d);
+                    surface(lat, lon)
+                })
+                .collect();
+        }
+        // blob paints the points in order, so the n-th call is the n-th point.
+        let next = std::cell::Cell::new(0);
+        blob(
+            b,
+            EARTH_LEVEL,
+            |d| add(CENTER, scale(place(d, v.spin), R)),
+            |d, _, _| {
+                let i = next.get();
+                next.set(i + 1);
+                to_srgb(sunlit(ground[i], place(d, v.spin), sun), 1.0)
+            },
+        );
+    });
 }
 
 /// The cloud layer: drifting noise, thicker where a city reports cloud.
@@ -546,7 +575,7 @@ pub fn pick(p: V3, spin: f32) -> Option<usize> {
 
 /// A coarse sphere for the pointer: an icosahedron a little larger than the globe.
 fn collider() -> spatial::system::types::Collider {
-    let (points, faces) = icosphere(1);
+    let (points, faces) = (*icosphere(1)).clone();
     spatial::system::types::Collider {
         positions: points
             .iter()
@@ -601,6 +630,8 @@ struct App {
     spin: f32,
     selected: Option<usize>,
     drag: Option<Drag>,
+    /// What the mesh last sent shows.
+    drawn: Option<View>,
 }
 
 thread_local! {
@@ -608,7 +639,7 @@ thread_local! {
 }
 
 impl App {
-    fn draw(&self) {
+    fn view(&self) -> View {
         let weather = CITIES
             .iter()
             .map(|c| {
@@ -619,14 +650,24 @@ impl App {
                 .map(to_weather)
             })
             .collect();
-        let view = View {
+        let now = clock::now().seconds;
+        View {
             spin: self.spin,
-            seconds: clock::now().seconds,
+            seconds: now - now.rem_euclid(SUN_STEP),
             weather,
             selected: self.selected,
             support: self.support,
-        };
+        }
+    }
+
+    /// Redraws only if the picture would change.
+    fn draw(&mut self) {
+        let view = self.view();
+        if self.drawn.as_ref() == Some(&view) {
+            return;
+        }
         let (positions, normals, colors, indices) = draw(&view).finish();
+        self.drawn = Some(view);
         self.volume.update(&Mesh {
             positions,
             normals,
@@ -656,12 +697,13 @@ impl Application for Component {
         volume.set_collider(&collider());
         // Turn the user's own longitude to the front, or Japan's if it is not known.
         let lon = weather::here().map_or(139.7, |p| p.longitude);
-        let app = App {
+        let mut app = App {
             volume,
             support: VolumeSupport::Floating,
             spin: -lon.to_radians(),
             selected: None,
             drag: None,
+            drawn: None,
         };
         app.draw();
         APP.with_borrow_mut(|a| *a = Some(app));
@@ -697,15 +739,20 @@ impl VolumeApplication for Component {
                     }
                     if drag.moved {
                         app.spin = drag.start_spin + dx / R;
-                        app.draw();
+                        // Pointer moves come every frame; turn the drawn globe in steps.
+                        let shown = app.drawn.as_ref().map_or(f32::MAX, |v| v.spin);
+                        if (app.spin - shown).abs() >= SPIN_STEP {
+                            app.draw();
+                        }
                     }
                 }
             }
             PointerPhase::Up => {
-                if let Some(drag) = app.drag.take_if(|g| g.pointer == e.pointer_id)
-                    && !drag.moved
-                {
-                    app.selected = drag.point.and_then(|p| pick(p, app.spin));
+                if let Some(drag) = app.drag.take_if(|g| g.pointer == e.pointer_id) {
+                    if !drag.moved {
+                        app.selected = drag.point.and_then(|p| pick(p, app.spin));
+                    }
+                    // Shows the selection, or where the drag ended.
                     app.draw();
                 }
             }

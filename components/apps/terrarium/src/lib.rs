@@ -52,7 +52,12 @@ pub enum Readout {
 }
 
 /// Everything one drawing depends on.
-#[derive(Clone, Copy)]
+/// How often, in seconds, the sun is moved on. Between those times, and while the
+/// weather stays the same, nothing is redrawn: the mesh is large, and every new one costs
+/// the host a copy and an upload.
+const SUN_STEP: i64 = 300;
+
+#[derive(Clone, Copy, PartialEq)]
 pub struct View {
     /// None while the host has no weather for here.
     pub weather: Option<Weather>,
@@ -62,7 +67,7 @@ pub struct View {
     pub sun_elevation: f32,
     pub sun_dir: V3,
     pub support: VolumeSupport,
-    /// Seconds since the epoch: moves the rain and the clouds.
+    /// Seconds since the epoch, in steps of [`SUN_STEP`]: places the rain and the clouds.
     pub seconds: i64,
     pub readout: Readout,
 }
@@ -428,7 +433,7 @@ fn weather_scene(b: &mut Builder, l: &Light, v: &View, center: V3, room: V3, flo
         }
         scenery::weather::Fall::None => {}
     }
-    if w.condition == Condition::Thunderstorm && v.seconds % 6 == 0 {
+    if w.condition == Condition::Thunderstorm {
         let (c, h) = bases.first().copied().unwrap_or((center, room));
         let x = c[0] + h[0] * 0.3;
         bolt(
@@ -561,15 +566,26 @@ fn scene_light(v: &View) -> Light {
     let w = v
         .weather
         .unwrap_or(Weather::sample(Condition::PartlyCloudy));
-    let mut l = light(v.sun_elevation, v.sun_dir, &w);
-    if w.condition == Condition::Thunderstorm && v.seconds % 6 == 0 {
-        // A flash lights everything for the moment the bolt is there.
-        l.sky = l.sky.map(|c| c * 3.0 + 0.2);
-    }
-    l
+    light(v.sun_elevation, v.sun_dir, &w)
 }
 
+/// The whole terrarium with its readout above.
 pub fn draw(v: &View) -> Builder {
+    let mut b = scene(v);
+    label(&mut b, v);
+    b
+}
+
+/// What the scene depends on: everything but the readout.
+fn scene_key(v: &View) -> View {
+    View {
+        readout: Readout::Temperature,
+        ..*v
+    }
+}
+
+/// The case and the weather inside it, without the readout.
+fn scene(v: &View) -> Builder {
     let mut b = Builder::new(HALF);
     let l = scene_light(v);
     let w = v.weather;
@@ -602,9 +618,14 @@ pub fn draw(v: &View) -> Builder {
         GROUND - 0.01,
     );
     glass(&mut b);
+    b
+}
+
+/// The readout above the lid.
+fn label(b: &mut Builder, v: &View) {
     let label = readout_text(v);
     dot_text(
-        &mut b,
+        b,
         [0.0, LABEL_Y, 0.02],
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -612,7 +633,6 @@ pub fn draw(v: &View) -> Builder {
         &label,
         [90, 235, 255, 255],
     );
-    b
 }
 
 /// The coarse shape the pointer hits: the case on its plinth.
@@ -665,6 +685,10 @@ struct App {
     readout: Readout,
     /// Pointers pressed on the case, so a release on it counts as a tap.
     pressed: Vec<u32>,
+    /// What the mesh last sent shows.
+    drawn: Option<View>,
+    /// The scene under the readout, kept until it changes.
+    scene: Option<(View, Builder)>,
 }
 
 thread_local! {
@@ -674,6 +698,7 @@ thread_local! {
 impl App {
     fn view(&self) -> View {
         let now = clock::now().seconds;
+        let now = now - now.rem_euclid(SUN_STEP);
         let here = weather::here();
         let conditions = here.and_then(weather::at).map(to_weather);
         let (elevation, dir) = match (here, conditions) {
@@ -695,8 +720,31 @@ impl App {
         }
     }
 
-    fn draw(&self) {
-        let (positions, normals, colors, indices) = draw(&self.view()).finish();
+    /// Redraws only if the picture would change.
+    fn refresh(&mut self) {
+        let view = self.view();
+        if self.drawn != Some(view) {
+            self.draw_view(view);
+        }
+    }
+
+    fn draw(&mut self) {
+        self.draw_view(self.view());
+    }
+
+    fn draw_view(&mut self, view: View) {
+        self.drawn = Some(view);
+        let key = scene_key(&view);
+        if self.scene.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.scene = Some((key, scene(&key)));
+        }
+        let mut b = self
+            .scene
+            .as_ref()
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        label(&mut b, &view);
+        let (positions, normals, colors, indices) = b.finish();
         self.volume.update(&Mesh {
             positions,
             normals,
@@ -728,11 +776,13 @@ impl Application for Component {
             y: HALF[1] * 2.0,
             z: HALF[2] * 2.0,
         });
-        let app = App {
+        let mut app = App {
             volume,
             support: VolumeSupport::Floating,
             readout: Readout::Temperature,
             pressed: Vec::new(),
+            drawn: None,
+            scene: None,
         };
         app.set_collider();
         app.draw();
@@ -772,7 +822,7 @@ impl VolumeApplication for Component {
 
 impl Ticker for Component {
     fn tick() {
-        with_app(|app| app.draw());
+        with_app(|app| app.refresh());
     }
 }
 

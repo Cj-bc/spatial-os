@@ -139,7 +139,7 @@ func run():
 	var previous = clock.display.mesh
 	var floating = previous.surface_get_arrays(0)[Mesh.ARRAY_VERTEX]
 	var glow = previous.get_surface_count() == 2 and clock.shape.shape == null \
-			and previous.surface_get_material(1).shader == preload("res://translucent.gdshader") \
+			and previous.surface_get_material(1).shader == preload("res://volume_clear.gdshader") \
 			and previous.surface_get_material(1).render_priority > previous.surface_get_material(0).render_priority
 	clock.set_support(clock.Support.RESTING)
 	var resting = clock.display.mesh
@@ -190,14 +190,20 @@ func check_weather(origin, scene) -> bool:
 	for app in ["terrarium", "sky-window", "globe"]:
 		var body = scene.get_node(app)
 		drawn = drawn and body.display.mesh.get_surface_count() == 2 and body.shape.shape != null
-	var tapped := true
-	for app in ["terrarium", "sky-window"]:
-		var body = scene.get_node(app)
-		var before = body.display.mesh
-		await click(body.global_position + Vector3.UP * 0.02)
-		tapped = tapped and body.display.mesh != before
-	print("weather snow=", snow, " here=", located, " rounded=", rounded, " drawn=", drawn, " tapped=", tapped)
-	return snow and located and rounded and drawn and tapped
+	var terrarium = scene.get_node("terrarium")
+	var before = terrarium.display.mesh
+	await click(terrarium.global_position + Vector3.UP * 0.02)
+	var tapped: bool = terrarium.display.mesh != before
+	# The sky window changes city only from the buttons on its frame, not from the sky.
+	var window = scene.get_node("sky-window")
+	before = window.display.mesh
+	await click(window.global_position)
+	var kept: bool = window.display.mesh == before
+	await click(window.to_global(Vector3(0.145, -0.134, 0.068)))
+	var next: bool = window.display.mesh != before
+	print("weather snow=", snow, " here=", located, " rounded=", rounded, " drawn=", drawn,
+			" tapped=", tapped, " window kept=", kept, " next=", next)
+	return snow and located and rounded and drawn and tapped and kept and next
 
 func check_snap(clock, panel) -> bool:
 	var polygon := PackedVector2Array([Vector2(-1,-1), Vector2(1,-1), Vector2(1,1), Vector2(-1,1)])

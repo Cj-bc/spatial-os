@@ -1,11 +1,16 @@
 //! A sky window: a deep oak frame to hang on a wall, and inside it the sky over another
 //! city as it is right now. The sky's colour follows the sun's real height there, so the
 //! window is dark when it is night in that city and glows orange at its sunset. Hills
-//! fade into the haze, the city's lights come on at dusk, clouds drift at several depths
+//! fade into the haze, the city's lights come on at dusk, clouds hang at several depths
 //! and rain falls toward the room.
 //!
 //! The city's name is on the top of the frame and its local time and temperature on the
-//! bottom. Tap the window for the next city.
+//! bottom, between two brass buttons that go to the previous and the next city. A tap
+//! anywhere else does nothing, so the window is not changed by accident.
+//!
+//! It is redrawn only when what it shows changes: once a minute for the clock, when the
+//! weather arrives or a button is pressed. The mesh is large, and every new one costs the
+//! host a copy and an upload, so the clouds and the rain stand still between minutes.
 
 use std::cell::RefCell;
 use std::f32::consts::PI;
@@ -38,6 +43,11 @@ const BACK: f32 = -0.064;
 const HORIZON: f32 = -0.05;
 /// How wide a view the window gives, side to side, in radians.
 const VIEW: f32 = 2.0 * PI / 3.0;
+/// The two buttons on the bottom of the frame: their distance from the middle and radius.
+const BUTTON_X: f32 = 0.145;
+const BUTTON_R: f32 = 0.012;
+/// The middle of the top and bottom bars of the frame.
+const BORDER: f32 = (HALF[1] + OPEN_Y) / 2.0;
 
 pub struct City {
     pub name: &'static str,
@@ -99,14 +109,85 @@ pub const CITIES: [City; 10] = [
 ];
 
 /// Everything one drawing depends on.
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub struct View {
     pub name: String,
     pub latitude: f32,
     pub longitude: f32,
     pub weather: Option<Weather>,
+    /// Seconds since the epoch, to the minute.
     pub seconds: i64,
     pub support: VolumeSupport,
+    /// The button held down, if any: -1 for previous, 1 for next.
+    pub held: Option<i32>,
+}
+
+/// Which button, if any, a point on the volume is on: -1 for previous, 1 for next.
+pub fn button_at(p: V3) -> Option<i32> {
+    if p[2] < FRONT - 0.01 {
+        return None;
+    }
+    [-1, 1].into_iter().find(|&d| {
+        let (dx, dy) = (p[0] - d as f32 * BUTTON_X, p[1] + BORDER);
+        // A little larger than drawn: a hand ray is not a fingertip.
+        dx * dx + dy * dy < (BUTTON_R * 1.6).powi(2)
+    })
+}
+
+/// A domed brass button on the frame with an arrow engraved in it, lit when held.
+fn button(b: &mut Builder, dir: i32, held: bool) {
+    let l = room_light();
+    let c = [dir as f32 * BUTTON_X, -BORDER, FRONT];
+    let brass = if held {
+        srgb(255, 214, 120)
+    } else {
+        srgb(196, 152, 72)
+    };
+    let glow = if held { 0.35 } else { 0.0 };
+    let color = |n: V3| {
+        let lit = l.shade(n, brass, 1.0, 0.0);
+        to_srgb(lit.map(|x| x + glow), 1.0)
+    };
+    // The dome: a centre and two rings, its height kept inside the box.
+    let segs = 24;
+    let rings = [(0.55, 0.0016), (1.0, 0.0)];
+    let mid = b.vertex([c[0], c[1], c[2] + 0.0019], color([0.0, 0.0, 1.0]));
+    let mut first = Vec::new();
+    for (k, h) in rings {
+        first.push(b.vertex_count());
+        for i in 0..segs {
+            let a = i as f32 / segs as f32 * 2.0 * PI;
+            let (x, y) = (a.cos(), a.sin());
+            let tilt = k * 0.9;
+            let n = normalize([x * tilt, y * tilt, 1.0]);
+            b.vertex(
+                [c[0] + x * BUTTON_R * k, c[1] + y * BUTTON_R * k, c[2] + h],
+                color(n),
+            );
+        }
+    }
+    for i in 0..segs {
+        let j = (i + 1) % segs;
+        b.triangle(mid, first[0] + i, first[0] + j);
+        b.quad(first[0] + i, first[1] + i, first[1] + j, first[0] + j);
+    }
+    // The arrow, dark in the brass, pointing the way it goes.
+    let ink = if held {
+        [120, 60, 10, 255]
+    } else {
+        [52, 34, 16, 255]
+    };
+    let r = BUTTON_R;
+    let z = c[2] + 0.002;
+    let d = dir as f32;
+    let tip = b.vertex([c[0] + d * 0.45 * r, c[1], z], ink);
+    let top = b.vertex([c[0] - d * 0.3 * r, c[1] + 0.42 * r, z], ink);
+    let low = b.vertex([c[0] - d * 0.3 * r, c[1] - 0.42 * r, z], ink);
+    if dir > 0 {
+        b.triangle(tip, top, low);
+    } else {
+        b.triangle(tip, low, top);
+    }
 }
 
 impl View {
@@ -397,7 +478,31 @@ fn ridge(
     }
 }
 
+/// How often, in seconds, the sky, the sun and the clouds are moved on. The clock on the
+/// frame changes every minute; the scene behind it is kept for this long.
+const SCENE_STEP: i64 = 300;
+
+impl View {
+    /// What the scene behind the labels depends on: the time to [`SCENE_STEP`], and no
+    /// buttons.
+    fn scene(&self) -> View {
+        View {
+            seconds: self.seconds - self.seconds.rem_euclid(SCENE_STEP),
+            held: None,
+            ..self.clone()
+        }
+    }
+}
+
+/// The whole window: the scene and, on its frame, the labels and buttons.
 pub fn draw(v: &View) -> Builder {
+    let mut b = scene(&v.scene());
+    labels(&mut b, v);
+    b
+}
+
+/// The frame, the sky, the land and the weather: everything but the labels.
+fn scene(v: &View) -> Builder {
     let mut b = Builder::new(HALF);
     let fallback = Weather::sample(Condition::PartlyCloudy);
     let w = v.weather.unwrap_or(fallback);
@@ -474,7 +579,7 @@ pub fn draw(v: &View) -> Builder {
             cloud(&mut b, [x, y, z], half, 300 + k as u64, &l, w.gloom());
         }
     }
-    if w.condition == Condition::Thunderstorm && v.seconds % 5 == 0 {
+    if w.condition == Condition::Thunderstorm {
         bolt(
             &mut b,
             [0.04, OPEN_Y - 0.03, BACK + 0.02],
@@ -536,10 +641,18 @@ pub fn draw(v: &View) -> Builder {
             0.4,
         );
     }
+    b
+}
+
+/// The city's name, its time and temperature, and the two buttons, on the frame.
+fn labels(b: &mut Builder, v: &View) {
     let ink = [255, 226, 170, 255];
-    let border = (HALF[1] + OPEN_Y) / 2.0;
+    let border = BORDER;
+    for dir in [-1, 1] {
+        button(b, dir, v.held == Some(dir));
+    }
     dot_text(
-        &mut b,
+        b,
         [0.0, border, FRONT + 0.0015],
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -548,7 +661,7 @@ pub fn draw(v: &View) -> Builder {
         ink,
     );
     dot_text(
-        &mut b,
+        b,
         [0.0, -border, FRONT + 0.0015],
         [1.0, 0.0, 0.0],
         [0.0, 1.0, 0.0],
@@ -556,7 +669,6 @@ pub fn draw(v: &View) -> Builder {
         &v.bottom_text(),
         ink,
     );
-    b
 }
 
 fn collider() -> spatial::system::types::Collider {
@@ -599,7 +711,12 @@ struct App {
     support: VolumeSupport,
     /// Which city: 0 is here when the host knows where that is, then the list.
     index: usize,
-    pressed: Vec<u32>,
+    /// Pointers pressed on a button, and which button.
+    pressed: Vec<(u32, i32)>,
+    /// What the mesh last sent shows.
+    drawn: Option<View>,
+    /// The scene behind the labels, kept until it changes.
+    scene: Option<(View, Builder)>,
 }
 
 thread_local! {
@@ -621,22 +738,43 @@ impl App {
         out
     }
 
-    fn draw(&self) {
+    fn view(&self) -> View {
         let places = Self::places();
         let (name, latitude, longitude) = places[self.index % places.len()].clone();
         let place = weather::Coordinates {
             latitude,
             longitude,
         };
-        let view = View {
+        let now = clock::now().seconds;
+        View {
             name,
             latitude,
             longitude,
             weather: weather::at(place).map(to_weather),
-            seconds: clock::now().seconds,
+            seconds: now - now.rem_euclid(60),
             support: self.support,
-        };
-        let (positions, normals, colors, indices) = draw(&view).finish();
+            held: self.pressed.last().map(|p| p.1),
+        }
+    }
+
+    /// Redraws only if the picture would change.
+    fn draw(&mut self) {
+        let view = self.view();
+        if self.drawn.as_ref() == Some(&view) {
+            return;
+        }
+        let key = view.scene();
+        if self.scene.as_ref().is_none_or(|(k, _)| *k != key) {
+            self.scene = Some((key.clone(), scene(&key)));
+        }
+        let mut b = self
+            .scene
+            .as_ref()
+            .map(|(_, s)| s.clone())
+            .unwrap_or_default();
+        labels(&mut b, &view);
+        let (positions, normals, colors, indices) = b.finish();
+        self.drawn = Some(view);
         self.volume.update(&Mesh {
             positions,
             normals,
@@ -669,11 +807,13 @@ impl Application for Component {
             .iter()
             .position(|p| p.0 == "LONDON")
             .unwrap_or(0);
-        let app = App {
+        let mut app = App {
             volume,
             support: VolumeSupport::Floating,
             index,
             pressed: Vec::new(),
+            drawn: None,
+            scene: None,
         };
         app.draw();
         APP.with_borrow_mut(|a| *a = Some(app));
@@ -684,16 +824,30 @@ impl Application for Component {
 
 impl VolumeApplication for Component {
     fn on_volume_pointer(event: VolumePointerEvent) {
+        let on = event.point.and_then(|p| button_at([p.x, p.y, p.z]));
         with_app(|app| match event.phase {
-            PointerPhase::Down if event.point.is_some() => app.pressed.push(event.pointer_id),
-            PointerPhase::Up => {
-                if let Some(i) = app.pressed.iter().position(|&p| p == event.pointer_id) {
-                    app.pressed.swap_remove(i);
-                    app.index = (app.index + 1) % App::places().len();
+            PointerPhase::Down => {
+                if let Some(dir) = on {
+                    app.pressed.push((event.pointer_id, dir));
                     app.draw();
                 }
             }
-            PointerPhase::Cancel => app.pressed.retain(|&p| p != event.pointer_id),
+            PointerPhase::Up => {
+                if let Some(i) = app.pressed.iter().position(|p| p.0 == event.pointer_id) {
+                    let (_, dir) = app.pressed.remove(i);
+                    // A press counts only if it is let go on the same button, or off the
+                    // window altogether, as a hand ray often is.
+                    if on.is_none_or(|d| d == dir) && (on.is_some() || event.point.is_none()) {
+                        let n = App::places().len() as i32;
+                        app.index = (app.index as i32 + dir).rem_euclid(n) as usize;
+                    }
+                    app.draw();
+                }
+            }
+            PointerPhase::Cancel => {
+                app.pressed.retain(|p| p.0 != event.pointer_id);
+                app.draw();
+            }
             _ => {}
         });
     }
@@ -729,7 +883,40 @@ mod tests {
             }),
             seconds,
             support: VolumeSupport::Mounted,
+            held: None,
         }
+    }
+
+    #[test]
+    fn only_the_buttons_change_the_city() {
+        let front = |x: f32, y: f32| [x, y, FRONT];
+        assert_eq!(button_at(front(-BUTTON_X, -BORDER)), Some(-1));
+        assert_eq!(button_at(front(BUTTON_X + 0.01, -BORDER + 0.005)), Some(1));
+        // The sky, the name, the time and the back of the window are not buttons.
+        for p in [
+            front(0.0, 0.0),
+            front(0.0, BORDER),
+            front(0.0, -BORDER),
+            [BUTTON_X, -BORDER, BACK],
+        ] {
+            assert_eq!(button_at(p), None);
+        }
+    }
+
+    #[test]
+    fn a_held_button_is_lit() {
+        let mut v = view(Some(Condition::Clear), NOON);
+        let bright = |v: &View| {
+            let (p, _, col, _) = draw(v).finish();
+            p.chunks(3)
+                .zip(col.chunks(4))
+                .filter(|(p, _)| p[2] > FRONT && (p[0] - BUTTON_X).abs() < BUTTON_R)
+                .map(|(_, c)| u32::from(c[0]) + u32::from(c[1]))
+                .sum::<u32>()
+        };
+        let idle = bright(&v);
+        v.held = Some(1);
+        assert!(bright(&v) > idle);
     }
 
     /// 2026-12-21T12:00Z, around noon in London.

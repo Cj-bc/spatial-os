@@ -6,9 +6,29 @@ use crate::{
     Builder, Light, Linear, Rng, V3, add, cross, dot, mix, normalize, scale, srgb, sub, to_srgb,
 };
 
+type Sphere = (Vec<V3>, Vec<[u32; 3]>);
+
+thread_local! {
+    /// Each level is split once and kept: the finer ones take a while to make.
+    static SPHERES: std::cell::RefCell<Vec<Option<std::rc::Rc<Sphere>>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A unit icosphere split `level` times: its points and its triangles, counterclockwise
 /// seen from outside.
-pub fn icosphere(level: u32) -> (Vec<V3>, Vec<[u32; 3]>) {
+pub fn icosphere(level: u32) -> std::rc::Rc<Sphere> {
+    SPHERES.with_borrow_mut(|cache| {
+        let i = level as usize;
+        if cache.len() <= i {
+            cache.resize(i + 1, None);
+        }
+        cache[i]
+            .get_or_insert_with(|| std::rc::Rc::new(split_icosphere(level)))
+            .clone()
+    })
+}
+
+fn split_icosphere(level: u32) -> Sphere {
     let t = (1.0 + 5f32.sqrt()) / 2.0;
     let mut points: Vec<V3> = [
         [-1.0, t, 0.0],
@@ -79,11 +99,12 @@ pub fn blob(
     shape: impl Fn(V3) -> V3,
     paint: impl Fn(V3, V3, V3) -> [u8; 4],
 ) {
-    let (dirs, faces) = icosphere(level);
+    let sphere = icosphere(level);
+    let (dirs, faces) = (&sphere.0, &sphere.1);
     let pts: Vec<V3> = dirs.iter().map(|&d| shape(d)).collect();
     // Smooth normals from the moved surface, so bumps catch the light.
     let mut normals = vec![[0.0f32; 3]; pts.len()];
-    for f in &faces {
+    for f in faces {
         let [a, b2, c] = f.map(|i| pts[i as usize]);
         let n = cross(sub(b2, a), sub(c, a));
         for &i in f {
@@ -96,7 +117,7 @@ pub fn blob(
         let n = if length2(n) > 0.0 { n } else { dirs[i] };
         b.vertex(pts[i], paint(dirs[i], pts[i], n));
     }
-    for [x, y, z] in faces {
+    for &[x, y, z] in faces {
         b.triangle(base + x, base + y, base + z);
     }
 }
@@ -604,10 +625,10 @@ mod tests {
 
     #[test]
     fn icosphere_is_closed_and_faces_outward() {
-        let (p, f) = icosphere(2);
+        let (p, f) = &*icosphere(2);
         assert_eq!(p.len(), 162);
         assert_eq!(f.len(), 320);
-        for [a, b, c] in f {
+        for &[a, b, c] in f {
             let [a, b, c] = [a, b, c].map(|i| p[i as usize]);
             let n = cross(sub(b, a), sub(c, a));
             assert!(dot(n, a) > 0.0);
