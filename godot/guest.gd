@@ -120,6 +120,9 @@ func write(ptr: int, bytes: PackedByteArray):
 		return "stopped"
 	var refused: String
 	if OS.has_feature("web"):
+		# Godot refuses to encode nothing, and an empty list has nothing to write.
+		if bytes.is_empty():
+			return null
 		refused = _runtime.write(ptr, Marshalls.raw_to_base64(bytes))
 	else:
 		refused = _runtime.write(ptr, bytes)
