@@ -3,6 +3,18 @@ extends XROrigin3D
 const App = preload("res://app.gd")
 const Handle = preload("res://handle.gd")
 const SideInput = preload("res://input.gd")
+const Host = preload("res://host.gd")
+## The bundled apps and the world each is launched for.
+const BUNDLED := {"counter": "app", "color": "app", "clock": "timed-volume-app", "cube": "volume-app"}
+const LAYOUT := {
+	"counter": Vector3(-0.34, 0.12, -1.55),
+	"color": Vector3(0.34, 0.12, -1.55),
+	"clock": Vector3(-0.32, -0.39, -1.40),
+	"cube": Vector3(0.32, -0.42, -1.44),
+}
+var host := Host.new()
+## Views of the registry's surfaces and volumes, by ID.
+var views := {}
 var mouse: XRController3D
 var desktop_camera: Camera3D
 var workspace := Node3D.new()
@@ -45,27 +57,58 @@ func _ready():
 		pointer.visible = true
 		if OS.has_feature("web"):
 			add_child(preload("res://webxr.gd").new())
-	var layout := {
-		"counter": Vector3(-0.34, 0.12, -1.55),
-		"color": Vector3(0.34, 0.12, -1.55),
-		"clock": Vector3(-0.32, -0.39, -1.40),
-		"cube": Vector3(0.32, -0.42, -1.44),
-	}
-	for app in layout:
-		var body := App.new()
-		body.name = app
-		workspace.add_child(body)
-		body.position = layout[app]
-		body.rotation.y = atan2(-body.position.x, -body.position.z)
-		if not body.start(app):
-			push_error("Could not initialize " + app)
-			body.queue_free()
-		else:
-			var handle := Handle.new()
-			handle.name = "Handle"
-			handle.room_planes = room_planes
-			body.add_child(handle)
+	host.fault.connect(func(who, problem): push_warning("Spatial OS: %s stopped: %s" % [who, problem]))
+	for app in BUNDLED:
+		var owner = host.launch(app, FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app), BUNDLED[app])
+		if owner is String:
+			push_error("Could not launch " + owner)
+	_frame()
+	for body in views.values():
+		# The clock deliberately has no collider. Its handle is a separate XR target.
+		if body.display.mesh and (body.shape.shape or body.name == "clock"):
+			print("Spatial OS: %s ready" % body.name)
 	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, workspace.get_child_count()])
+	get_tree().process_frame.connect(_frame)
+
+# The start of every frame: lifecycle changes and ticks, then one view per
+# surface and volume the apps hold.
+func _frame():
+	host.begin_frame()
+	var held := {}
+	for surface in host.registry.surfaces():
+		held[surface.id] = surface.owner
+	for volume in host.registry.volumes():
+		held[volume.id] = volume.owner
+	for id in views.keys():
+		if not held.has(id):
+			views[id].queue_free()
+			views.erase(id)
+	for id in held:
+		if views.has(id):
+			views[id].refresh()
+		else:
+			_show(id, held[id])
+
+func _show(id: int, owner: int):
+	var app_name := "app"
+	for app in host.apps():
+		if app.owner == owner:
+			app_name = app.name
+	var body := App.new()
+	body.name = app_name if not workspace.has_node(app_name) else "%s-%d" % [app_name, id]
+	workspace.add_child(body)
+	# Until the compositor places them, later views line up above the bundled four.
+	body.position = LAYOUT.get(String(body.name), Vector3(0.6 * (views.size() - 4), 0.62, -1.5))
+	body.rotation.y = atan2(-body.position.x, -body.position.z)
+	if host.registry.has_surface(id):
+		body.show_surface(host, id)
+	else:
+		body.show_volume(host, id)
+	var handle := Handle.new()
+	handle.name = "Handle"
+	handle.room_planes = room_planes
+	body.add_child(handle)
+	views[id] = body
 
 func _start_passthrough(xr: XRInterface):
 	# The Quest compositor supplies the room behind the projection layer.

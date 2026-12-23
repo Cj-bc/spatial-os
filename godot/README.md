@@ -78,7 +78,7 @@ Aim either controller and press the trigger over **+**, a color button or a cube
 godot_console --headless --xr-mode off --path godot --script res://test.gd
 ```
 
-Expect fourteen true results and exit code 0. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks pointer alignment near both outer edges, panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It simulates passthrough startup, interruption, recovery and shutdown. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. A simulated XR tracker checks wall boundaries and the top face of a 3D table with depth disabled. Synthetic table and wall polygons exercise snap previews, placement, sliding, detachment and volume support changes.
+Expect fourteen true results and exit code 0. The scene launches the bundled apps through the GDScript host (`host.gd`), as the TypeScript host does. The test sends mouse events through the viewport, the simulated controller and the XR Tools pointer. It checks pointer alignment near both outer edges, panel pixel changes, cube mesh replacement, handle motion, resizing from all four corners and clicks on a scaled cube. It simulates passthrough startup, interruption, recovery and shutdown. It also checks that the clock mesh ticks, separates the translucent glow and reacts to support changes. A simulated XR tracker checks wall boundaries and the top face of a 3D table with depth disabled. Synthetic table and wall polygons exercise snap previews, placement, sliding, detachment and volume support changes.
 
 Headless tests do not check the GPU output or headset tracking. On hardware, check that the workspace appears at eye height, both controller rays hit the displayed targets, dragging releases cleanly and a second click restores a lit face. The clock has no collider. Drag it by its plate.
 
@@ -88,10 +88,25 @@ The input test uses a synthetic XRControllerTracker to exercise press, tracking 
 godot_console --headless --xr-mode off --path godot --script res://test_input.gd
 ```
 
+The host test drives the registry, the per-world imports and the app lifecycle without a scene. It needs the two misbehaving fixtures from `tests/fixtures` in `godot/test_apps/`. The PC can build them with its own Rust once the `wasm32-unknown-unknown` target is added:
+
+```powershell
+foreach ($f in 'rogue', 'liar') {
+    cargo build --locked --release --target wasm32-unknown-unknown -p fixtures --features $f --target-dir build/fixtures-target
+    New-Item -Type Directory -Force godot/test_apps | Out-Null
+    Copy-Item build/fixtures-target/wasm32-unknown-unknown/release/fixtures.wasm godot/test_apps/$f.wasm
+}
+godot_console --headless --xr-mode off --path godot --script res://test_host.gd
+```
+
+It ports the registry, world, clock, fault and lifecycle tests of `tests/host.test.ts` and reports how many ran and how many failed.
+
 ## Host boundary
 
-Cargo emits core Wasm before the web build wraps it as a Component Model binary. Wasmi and the browser load core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
+Cargo emits core Wasm before the web build wraps it as a Component Model binary. Wasmi and the browser load core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
 
-Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management and compositor swapping remain TypeScript host features.
+`host.gd` follows `host/runtime/host.ts`. Each app is launched for a world (`app`, `timed-app`, `volume-app` or `timed-volume-app`). The runtime links only that world's interfaces, so a module that imports anything else fails to instantiate, and the world's required exports are checked at launch. `guest.gd` gives each instance its own resource handles. `registry.gd` enforces the same sizes, quotas, mesh checks and ownership as `host/surfaces/registry.ts`. A refused import call traps the guest. A trap stops that app alone at the start of the next frame and releases what it owns. Apps start and stop only at the start of a frame, and timed apps tick when the wall-clock second changes. The host has no execution budget.
+
+The scene shows one view per surface and volume in the registry. XR Tools still handles ray picking and pointer capture, and the views keep a fixed layout. The scene does not yet run the Wasm compositor, and app management and compositor swapping are still TypeScript host features.
 
 On standalone Quest (OpenXR) and in Godot WebXR (AR or VR), complete Space Setup and grant spatial data access. Include the desk in the room setup. Native Quest uses Meta Scene API anchors for walls, tables and floors, independently of Environment Depth. Drag a panel near a wall or a volume near a desk, floor or wall. Release when the guide appears (within 15 cm) to place it with 1 cm clearance. Drag along the surface to slide, or pull beyond 3 cm to detach. Release outside the 15 cm range to keep it floating. Items move freely on desktop and when no room surfaces are available. To verify on Quest, try sliding the clock across the desk, pulling it free, then mounting it on a wall. Check that the clock changes appearance with each placement and that a panel only snaps to the wall.

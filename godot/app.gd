@@ -1,14 +1,16 @@
 extends StaticBody3D
 
-# wit-bindgen 0.64 core ABI for the bundled single-resource apps only.
-const APP ="spatial:system/application@0.1.0#"
+# One surface or volume of the host's registry, drawn where its handle puts it,
+# with a collider XR Tools can pick. Input on it goes to the owning app through
+# the host. The Wasm compositor takes over placement and picking later.
 const EVENT = XRToolsPointerEvent.Type
 const PANEL = 0.52
+## The host's Support, in the order of the WIT enum.
 enum Support { FLOATING, RESTING, MOUNTED }
 
-var wasm
-# JavaScriptBridge requires a strong reference for the lifetime of the guest.
-var web_callback
+var host
+var surface_id := 0
+var volume_id := 0
 var volume_size := Vector3.ZERO
 var support := Support.FLOATING
 var translucent := ShaderMaterial.new()
@@ -18,73 +20,58 @@ var material := ShaderMaterial.new()
 var pixels: Vector2i
 var image: Image
 var texture: ImageTexture
-var second := -1
 var presses := {}
+var _version := -1
+var _collider := PackedInt32Array()
 
-func start(app: String) -> bool:
+func _init():
 	collision_layer = 1 << 20 # XR Tools pointable
 	collision_mask = 0
 	add_child(display)
 	add_child(shape)
-	set_process(app == "clock")
-	var data := FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app)
-	if data.is_empty():
-		return false
-	if OS.has_feature("web"):
-		web_callback = JavaScriptBridge.create_callback(_web_event)
-		wasm = JavaScriptBridge.create_object("SpatialWebGuest", app, Marshalls.raw_to_base64(data), web_callback)
-		if not wasm:
-			return false
-	else:
-		wasm = ClassDB.instantiate("SpatialGuest")
-		if not wasm or not wasm.open(data, app, self):
-			return false
-	_invoke(APP + "init", [])
-	# The clock deliberately has no collider. Its handle is a separate XR target.
-	var ready_to_draw := display.mesh != null and (shape.shape != null or app == "clock")
-	if ready_to_draw:
-		print("Spatial OS: %s ready" % app)
-	return ready_to_draw
 
-func _invoke(export_name: String, args: Array):
-	if OS.has_feature("web"):
-		# Only the short scalar argument list crosses as JSON. Mesh and pixel
-		# buffers travel in the opposite direction as typed arrays.
-		wasm.invoke(export_name, JSON.stringify(args))
-	else:
-		wasm.function(export_name, args)
-
-func _web_event(args: Array):
-	match args[0]:
-		"window": _window(args[1], args[2])
-		"volume": _volume(args[1], args[2], args[3])
-		"drop": _drop(args[1])
-		"pixels": _draw_pixels(JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]))
-		"mesh": _draw_mesh(
-				JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]),
-				JavaScriptBridge.js_buffer_to_packed_byte_array(args[2]),
-				JavaScriptBridge.js_buffer_to_packed_byte_array(args[3]),
-				JavaScriptBridge.js_buffer_to_packed_byte_array(args[4]))
-		"collider": _set_collider(
-				JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]),
-				JavaScriptBridge.js_buffer_to_packed_byte_array(args[2]))
-
-func _drop(_id):
-	queue_free()
-
-func _window(w, h):
-	pixels = Vector2i(w, h)
+func show_surface(h, id: int):
+	host = h
+	surface_id = id
+	var surface = host.registry.get_surface(id)
+	pixels = Vector2i(surface.width, surface.height)
 	var quad := QuadMesh.new()
 	quad.size = Vector2.ONE * PANEL
 	display.mesh = quad
 	var box := BoxShape3D.new()
 	box.size = Vector3(PANEL, PANEL, 0.01)
 	shape.shape = box
-	return 1
+	refresh()
+
+func show_volume(h, id: int):
+	host = h
+	volume_id = id
+	volume_size = host.registry.get_volume(id).size
+	material.shader = preload("res://volume.gdshader")
+	translucent.shader = preload("res://translucent.gdshader")
+	# Godot sorts both fading surfaces as transparent. Draw the glow last.
+	translucent.render_priority = 1
+	refresh()
+
+## Draws what the app last sent, if it changed.
+func refresh():
+	if surface_id:
+		var surface = host.registry.get_surface(surface_id)
+		if surface and surface.version != _version:
+			_version = surface.version
+			_draw_pixels(surface.pixels)
+	else:
+		var volume = host.registry.get_volume(volume_id)
+		if not volume:
+			return
+		if volume.version != _version:
+			_version = volume.version
+			_draw_mesh(volume)
+		if volume.collider_indices != _collider:
+			_collider = volume.collider_indices
+			_set_collider(volume)
 
 func _draw_pixels(rgba: PackedByteArray):
-	if rgba.size() != pixels.x * pixels.y * 4:
-		return
 	image = Image.create_from_data(pixels.x, pixels.y, false, Image.FORMAT_RGBA8, rgba)
 	if texture:
 		texture.update(image)
@@ -95,30 +82,22 @@ func _draw_pixels(rgba: PackedByteArray):
 		panel.set_shader_parameter("pixels", texture)
 		display.material_override = panel
 
-func _volume(x, y, z):
-	volume_size = Vector3(x, y, z)
-	material.shader = preload("res://volume.gdshader")
-	translucent.shader = preload("res://translucent.gdshader")
-	# Godot sorts both fading surfaces as transparent. Draw the glow last.
-	translucent.render_priority = 1
-	return 1
-
 func set_support(next: Support):
-	if volume_size == Vector3.ZERO or support == next:
+	if not volume_id or support == next:
 		return
 	support = next
-	_invoke("spatial:system/volume-application@0.1.0#on-volume-support", [support])
+	host.tell_supports({volume_id: next})
+	refresh()
 
-func _vertices(data: PackedByteArray) -> PackedVector3Array:
-	var values := data.to_float32_array()
+func _vertices(values: PackedFloat32Array) -> PackedVector3Array:
 	var result := PackedVector3Array()
 	for i in range(0, values.size(), 3):
 		result.append(Vector3(values[i], values[i+1], values[i+2]))
 	return result
 
-func _indices(data: PackedByteArray) -> PackedInt32Array:
+func _indices(indices: PackedInt32Array) -> PackedInt32Array:
 	# The guest uses counterclockwise triangles. Godot faces clockwise.
-	var indices := data.to_int32_array()
+	indices = indices.duplicate()
 	# Keep the guest's draw order for overlapping translucent triangles.
 	for j in range(0, indices.size(), 3):
 		var first := indices[j]
@@ -126,15 +105,19 @@ func _indices(data: PackedByteArray) -> PackedInt32Array:
 		indices[j+2] = first
 	return indices
 
-func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i: PackedByteArray):
+func _draw_mesh(volume):
+	if volume.indices.is_empty():
+		display.mesh = null
+		return
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
-	arrays[Mesh.ARRAY_VERTEX] = _vertices(p)
+	arrays[Mesh.ARRAY_VERTEX] = _vertices(volume.positions)
 	# Zero normals mark unlit geometry and cannot be normalized by ArrayMesh.
-	var normals := _vertices(n)
+	var normals := _vertices(volume.normals)
 	if normals[0] != Vector3.ZERO:
 		arrays[Mesh.ARRAY_NORMAL] = normals
 
+	var rgba: PackedByteArray = volume.colors
 	var colors := PackedColorArray()
 	var srgb := RenderingServer.get_current_rendering_method() == "gl_compatibility"
 	for j in range(0, rgba.size(), 4):
@@ -142,7 +125,7 @@ func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i
 		colors.append(color if srgb else color.srgb_to_linear())
 	arrays[Mesh.ARRAY_COLOR] = colors
 	# Opaque dots must write depth before their translucent glow is blended.
-	var indices := _indices(i)
+	var indices := _indices(volume.indices)
 	var opaque := PackedInt32Array()
 	var blended := PackedInt32Array()
 	for j in range(0, indices.size(), 3):
@@ -162,23 +145,14 @@ func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i
 		mesh.surface_set_material(mesh.get_surface_count() - 1, material if batch == opaque else translucent)
 	display.mesh = mesh
 
-func _set_collider(p: PackedByteArray, i: PackedByteArray):
-	var vertices := _vertices(p)
+func _set_collider(volume):
+	var vertices := _vertices(volume.collider_positions)
 	var faces := PackedVector3Array()
-	for index in _indices(i):
+	for index in _indices(volume.collider_indices):
 		faces.append(vertices[index])
 	var collider := ConcavePolygonShape3D.new()
 	collider.set_faces(faces)
 	shape.shape = collider
-
-func _offset(_seconds, _ns):
-	return Time.get_time_zone_from_system().bias * 60
-
-func _process(_delta):
-	var now := int(Time.get_unix_time_from_system())
-	if second != now:
-		second = now
-		_invoke("spatial:system/ticker@0.1.0#tick", [])
 
 func pointer_event(event: XRToolsPointerEvent):
 	var id: int = event.pointer.get_meta("pointer_id")
@@ -197,11 +171,10 @@ func pointer_event(event: XRToolsPointerEvent):
 		_:
 			return
 	var hit := to_local(event.position)
-	if texture:
+	if surface_id:
 		var uv := Vector2(hit.x, -hit.y) / PANEL + Vector2.ONE * 0.5
-		_invoke(APP + "on-pointer", [id, phase, uv.x * pixels.x, uv.y * pixels.y])
+		host.deliver(surface_id, id, phase, uv * Vector2(pixels))
 	else:
 		var origin := to_local(event.pointer.global_position)
-		var d := origin.direction_to(hit)
-		_invoke("spatial:system/volume-application@0.1.0#on-volume-pointer",
-				[id, phase, origin.x, origin.y, origin.z, d.x, d.y, d.z, 1, hit.x, hit.y, hit.z])
+		host.deliver_volume(volume_id, id, phase, origin, origin.direction_to(hit), hit)
+	refresh()
