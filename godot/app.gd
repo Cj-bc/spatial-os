@@ -1,10 +1,7 @@
 extends StaticBody3D
 
 # wit-bindgen 0.64 core ABI for the bundled single-resource apps only.
-const SURFACE = "spatial:system/surfaces@0.1.0."
-const VOLUME = "spatial:system/volumes@0.1.0."
-const CLOCK = "spatial:system/clock@0.1.0."
-const APP = "spatial:system/application@0.1.0#"
+const APP ="spatial:system/application@0.1.0#"
 const EVENT = XRToolsPointerEvent.Type
 const PANEL = 0.52
 enum Support { FLOATING, RESTING, MOUNTED }
@@ -38,13 +35,9 @@ func start(app: String) -> bool:
 		wasm = JavaScriptBridge.create_object("SpatialWebGuest", app, Marshalls.raw_to_base64(data), web_callback)
 		if not wasm:
 			return false
-	elif OS.has_feature("android"):
+	else:
 		wasm = ClassDB.instantiate("SpatialGuest")
 		if not wasm or not wasm.open(data, app, self):
-			return false
-	else:
-		wasm = ClassDB.instantiate("Wasm")
-		if not wasm or not _load_desktop(data, app):
 			return false
 	_invoke(APP + "init", [])
 	# The clock deliberately has no collider. Its handle is a separate XR target.
@@ -76,23 +69,6 @@ func _web_event(args: Array):
 				JavaScriptBridge.js_buffer_to_packed_byte_array(args[1]),
 				JavaScriptBridge.js_buffer_to_packed_byte_array(args[2]))
 
-func _load_desktop(data: PackedByteArray, app: String) -> bool:
-	wasm.extensions = []
-	var functions := {}
-	if app in ["cube", "clock"]:
-		functions[VOLUME + "[constructor]volume"] = [self, "_volume"]
-		functions[VOLUME + "[method]volume.update"] = [self, "_mesh"]
-		functions[VOLUME + "[method]volume.set-collider"] = [self, "_collider"]
-		functions[VOLUME + "[resource-drop]volume"] = [self, "_drop"]
-	else:
-		functions[SURFACE + "[constructor]window"] = [self, "_window"]
-		functions[SURFACE + "[method]window.update"] = [self, "_update"]
-		functions[SURFACE + "[resource-drop]window"] = [self, "_drop"]
-	if app == "clock":
-		functions[CLOCK + "now"] = [self, "_now"]
-		functions[CLOCK + "utc-offset"] = [self, "_offset"]
-	return wasm.load(data, {"functions": functions}) == OK
-
 func _drop(_id):
 	queue_free()
 
@@ -105,12 +81,6 @@ func _window(w, h):
 	box.size = Vector3(PANEL, PANEL, 0.01)
 	shape.shape = box
 	return 1
-
-func _bytes(ptr, count) -> PackedByteArray:
-	return wasm.memory.seek(ptr).get_data(count)[1]
-
-func _update(_id, ptr, count):
-	_draw_pixels(_bytes(ptr, count))
 
 func _draw_pixels(rgba: PackedByteArray):
 	if rgba.size() != pixels.x * pixels.y * 4:
@@ -156,9 +126,6 @@ func _indices(data: PackedByteArray) -> PackedInt32Array:
 		indices[j+2] = first
 	return indices
 
-func _mesh(_id, p, pn, n, nn, c, cn, i, ni):
-	_draw_mesh(_bytes(p, pn * 4), _bytes(n, nn * 4), _bytes(c, cn), _bytes(i, ni * 4))
-
 func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i: PackedByteArray):
 	var arrays := []
 	arrays.resize(Mesh.ARRAY_MAX)
@@ -195,9 +162,6 @@ func _draw_mesh(p: PackedByteArray, n: PackedByteArray, rgba: PackedByteArray, i
 		mesh.surface_set_material(mesh.get_surface_count() - 1, material if batch == opaque else translucent)
 	display.mesh = mesh
 
-func _collider(_id, p, pn, i, ni):
-	_set_collider(_bytes(p, pn * 4), _bytes(i, ni * 4))
-
 func _set_collider(p: PackedByteArray, i: PackedByteArray):
 	var vertices := _vertices(p)
 	var faces := PackedVector3Array()
@@ -206,12 +170,6 @@ func _set_collider(p: PackedByteArray, i: PackedByteArray):
 	var collider := ConcavePolygonShape3D.new()
 	collider.set_faces(faces)
 	shape.shape = collider
-
-func _now(ptr):
-	# datetime is an aligned s64 followed by a u32. Match the web clock's resolution.
-	wasm.memory.seek(ptr)
-	wasm.memory.put_64(int(Time.get_unix_time_from_system()))
-	wasm.memory.put_u32(0)
 
 func _offset(_seconds, _ns):
 	return Time.get_time_zone_from_system().bias * 60

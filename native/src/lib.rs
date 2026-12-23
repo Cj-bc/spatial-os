@@ -3,8 +3,8 @@ use wasmi::{Caller, Engine, Error, Instance, Linker, Module, Store, Val};
 
 struct Extension;
 
-// The desktop and Android libraries share one .gdextension descriptor.
-#[gdextension(entry_symbol = wasm_library_init)]
+// Loaded through godot/spatial_runtime.gdextension on Windows and Android.
+#[gdextension(entry_symbol = spatial_runtime_init)]
 unsafe impl ExtensionLibrary for Extension {}
 
 const SURFACE: &str = "spatial:system/surfaces@0.1.0";

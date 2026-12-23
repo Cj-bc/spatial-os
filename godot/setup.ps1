@@ -8,7 +8,7 @@ if ($Web) {
     # Isolate the web import cache and keep native GDExtensions out of the pack.
     $project = "$root/build/godot-web-project"
     New-Item -Type Directory -Force $project | Out-Null
-    Get-ChildItem -File "$PSScriptRoot/*" -Exclude '*.ps1','openxr_action_map.tres' |
+    Get-ChildItem -File "$PSScriptRoot/*" -Exclude '*.ps1','*.gdextension','openxr_action_map.tres' |
         Copy-Item -Destination $project
 }
 New-Item -Type Directory -Force $cache, "$project/apps" | Out-Null
@@ -41,9 +41,14 @@ Install-Archive xr "https://codeload.github.com/GodotVR/godot-xr-tools/zip/$xr" 
     '81C65B7ED62749E947F061121930178C0CBE7F8F3261E125E0162A52B496E1CC' `
     @("godot-xr-tools-$xr/addons/godot-xr-tools", "godot-xr-tools-$xr/openxr_action_map.tres")
 if (!$Web) {
-    Install-Archive wasm 'https://github.com/ashtonmeuser/godot-wasm/releases/download/v0.5.0-godot-4/asset-library-wasmtime.zip' `
-        '9E4D31C202F28712ED5E4B91535F0FADBD093E4988AD784C9A87EA42B8780934' `
-        @('godot-wasm/addons/godot-wasm')
+    # The desktop runs guests in the same Wasmi extension as Quest. Close the
+    # editor first: Windows keeps a loaded DLL locked.
+    cargo build --locked --release --manifest-path "$root/native/Cargo.toml"
+    if ($LASTEXITCODE) { throw 'Native runtime build failed' }
+    New-Item -Type Directory -Force "$project/bin/windows" | Out-Null
+    Copy-Item "$root/native/target/release/spatial_runtime.dll" "$project/bin/windows/"
+    # Earlier setups installed the Wasmtime addon, whose descriptor Quest builds extended.
+    Remove-Item -Recurse -Force -ErrorAction Ignore "$project/addons/godot-wasm"
 }
 
 foreach ($app in 'counter', 'color', 'clock', 'cube') {

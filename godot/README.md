@@ -1,6 +1,6 @@
 # Spatial OS on Godot
 
-Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR runtime. The [Godot Wasm](https://github.com/ashtonmeuser/godot-wasm/releases/tag/v0.5.0-godot-4) Wasmtime archive supplies desktop libraries only. Quest runs the same Wasm files locally via the [Wasmi GDExtension](../native/src/lib.rs). No PC or network connection is needed at runtime.
+Tested with Godot 4.8 on Windows x86-64. Use the standard editor and a PC OpenXR runtime. Windows and Quest run the Wasm files in the same [Wasmi GDExtension](../native/src/lib.rs), declared in `spatial_runtime.gdextension`. No PC or network connection is needed at runtime.
 
 ## Web preview
 
@@ -59,7 +59,7 @@ With headset hand tracking enabled, set the controllers down and hold your hands
 
 ## Run on PC
 
-From the repository root in PowerShell, build the development image as described in the [root README](../README.md) if needed. Close the editor before refreshing the native extension.
+From the repository root in PowerShell, build the development image as described in the [root README](../README.md) if needed. Setup also builds the native extension for Windows, so it needs Rust with the MSVC toolchain on the PC. Close the editor first, because Windows keeps a loaded extension locked.
 
 ```powershell
 wslc run --rm -v "${PWD}:/work" -v spatial-os-cargo:/usr/local/cargo/registry spatial-os-dev cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube
@@ -68,7 +68,7 @@ godot_console --headless --xr-mode off --path godot --import
 godot_console --path godot
 ```
 
-Setup verifies both archive hashes, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map and Godot Wasm, and copies the four compiled guests. Rebuild and rerun setup after editing guests. The generated addons, action map and apps are overwritten on setup. Keep local changes outside those paths.
+Setup verifies the archive hash, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map, builds the extension into `bin/windows/` and copies the four compiled guests. It also removes the Godot Wasm addon that earlier setups installed. Rebuild and rerun setup after editing guests or `native/`. The generated addons, binaries, action map and apps are overwritten on setup. Keep local changes outside those paths.
 
 Aim either controller and press the trigger over **+**, a color button or a cube face. Drag a straight edge of a panel frame or the middle of a plate to move it. Grab an L-shaped corner with a pinch or trigger and move outward or inward to resize around the panel or plate center. The clock follows the current system time and local offset. To run without a headset, use `godot_console --path godot --xr-mode off` and the left mouse button.
 
@@ -90,7 +90,7 @@ godot_console --headless --xr-mode off --path godot --script res://test_input.gd
 
 ## Host boundary
 
-Cargo emits core Wasm before the web build wraps it as a Component Model binary. Godot Wasm supports core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
+Cargo emits core Wasm before the web build wraps it as a Component Model binary. Wasmi and the browser load core modules. This host binds the specific wit-bindgen 0.64 ABI for [system.wit](../wit/system.wit) directly, including the flattened pointer events and guest memory buffers. Each bundled guest owns one window or volume and has its own Wasm instance. Only the clock gets time imports. WASI extensions are disabled. Recheck these bindings after any WIT or generator change.
 
 Only run the trusted bundled guests. The adapter assumes valid guest lengths, indices and resource handles. It has no execution budget or general component loader. The native scene places the four apps and XR Tools handles ray picking and pointer capture. It does not run the Wasm compositor. App management and compositor swapping remain TypeScript host features.
 

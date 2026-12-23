@@ -28,14 +28,13 @@ if ($LASTEXITCODE) { throw 'Rust build failed' }
 Install-Archive vendors 'https://github.com/GodotVR/godot_openxr_vendors/releases/download/5.2.1-stable/godotopenxrvendorsaddon.zip' `
     'FEEAC18CAE3274B007607DDD032BDF4AAF3F1F60CBA13619B7D7E02019DEE2F8' @('asset/addons')
 
-# Only the final link needs a local NDK. Use the same entry point as the desktop addon.
+# Only the final link needs a local NDK. godot/spatial_runtime.gdextension names this path.
 $bin="$ndk/toolchains/llvm/prebuilt/windows-x86_64/bin"
-$lib="godot/addons/godot-wasm/bin/android/libspatial_runtime.so"
+$lib="godot/bin/android/libspatial_runtime.so"
 New-Item -ItemType Directory -Force (Split-Path $lib) | Out-Null
-& "$bin/clang.exe" --target=aarch64-linux-android26 -shared '-Wl,-z,defs' '-Wl,-z,max-page-size=16384' '-Wl,--gc-sections' '-Wl,-u,wasm_library_init' '-Wl,-soname,libspatial_runtime.so' -s -o $lib native/target/aarch64-linux-android/release/libspatial_runtime.a -ldl -lm -llog -lunwind
+& "$bin/clang.exe" --target=aarch64-linux-android26 -shared '-Wl,-z,defs' '-Wl,-z,max-page-size=16384' '-Wl,--gc-sections' '-Wl,-u,spatial_runtime_init' '-Wl,-soname,libspatial_runtime.so' -s -o $lib native/target/aarch64-linux-android/release/libspatial_runtime.a -ldl -lm -llog -lunwind
 if ($LASTEXITCODE) {throw 'NDK link failed'}
-& "$bin/llvm-nm.exe" -D $lib | Select-String wasm_library_init
-Add-Content godot/addons/godot-wasm/godot-wasm.gdextension 'android.arm64 = "bin/android/libspatial_runtime.so"'
+if (!(& "$bin/llvm-nm.exe" -D $lib | Select-String spatial_runtime_init)) { throw 'Entry symbol missing' }
 
 $template = "$cache/templates/android_source.zip"
 if (!(Test-Path $template)) {

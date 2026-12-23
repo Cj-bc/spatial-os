@@ -30,5 +30,6 @@ node_modules/
 /godot/.godot/
 /godot/addons/
 /godot/apps/
+/godot/bin/
 /godot/openxr_action_map.tres
 /godot/android/
