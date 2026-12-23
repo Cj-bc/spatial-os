@@ -1,41 +1,62 @@
 extends Node
 
-# One side's pointer: the Touch controller when it is in hand, otherwise the
-# tracked hand's aim and pinch. Each frame `poll` gives the input queue its ray
-# and its press. Losing tracking holds a press for the queue's grace period, so
-# a hand that drops out of view for a moment keeps what it holds.
+const Pointer = preload("res://addons/godot-xr-tools/functions/function_pointer.tscn")
+const SELECT = "spatial_select"
 
 var touch: XRController3D
 var hand: XRController3D
 var wrist_tracker: StringName
-## The pointer ID this side's events carry, whichever source is active.
-var id: int
 var active: XRController3D
-# A newly active source must be released once before it can press, so picking
-# up a controller with the trigger held does not click.
+var pressed := false
 var armed := false
 var initial_aim := Vector3.ZERO
-## WebXR reports select as events on a live source rather than as buttons.
-var web := false
-var web_live := false
-var web_down := false
 
-func setup(origin: XROrigin3D, side: String, pointer: int):
-	id = pointer
-	add_to_group("spatial_inputs")
-	touch = make_controller(origin, side + "_hand", "aim")
+func setup(origin: XROrigin3D, side: String, id: int):
+	touch = make_controller(origin, side + "_hand", "aim", id)
 	if OS.has_feature("android") and ClassDB.class_exists("OpenXRFbHandTrackingMesh"):
 		wrist_tracker = "/user/hand_tracker/" + side
-		# FB hand aim gives a pointing pose, even though its name is "default".
-		hand = make_controller(origin, "/user/fbhandaim/" + side, "default")
+		hand = make_controller(origin, "/user/fbhandaim/" + side, "default", id)
 		_add_hand_mesh(origin, side)
 
-static func make_controller(origin: XROrigin3D, tracker: String, pose: String) -> XRController3D:
+static func make_controller(origin: XROrigin3D, tracker: String, pose: String, id: int) -> XRController3D:
 	var controller := XRController3D.new()
 	controller.tracker = tracker
 	controller.pose = pose
 	origin.add_child(controller)
+	var pointer := Pointer.instantiate()
+	pointer.name = "Pointer"
+	# FB hand aim already gives a pointing pose, even though its name is "default".
+	pointer.hand_offset_mode = XRTools.HandOffsetMode.HAND_OFFSET_AIM
+	pointer.y_offset = 0.0
+	pointer.laser_length = XRToolsFunctionPointer.LaserLength.COLLIDE
+	pointer.distance = 3.5
+	# XR Tools' exported slots accept only StandardMaterial3D. Override the
+	# visual meshes so the beam and reticle can share the soft depth shader.
+	var laser := _light(Color("99cfff50"))
+	pointer.get_node("Laser").material_override = laser
+	pointer.get_node("Target").material_override = _light(Color("e2fbff"))
+	pointer.pointing_event.connect(func(event):
+		if event.event_type == XRToolsPointerEvent.Type.ENTERED:
+			laser.set_shader_parameter("tint", Color("71e8ffbb"))
+		elif event.event_type == XRToolsPointerEvent.Type.EXITED:
+			laser.set_shader_parameter("tint", Color("99cfff50"))
+	)
+	pointer.target_radius = 0.007
+	pointer.show_target = true
+	pointer.set_meta("pointer_id", id)
+	pointer.add_to_group("spatial_pointers")
+	pointer.enabled = false
+	pointer.visible = false
+	pointer.active_button_action = SELECT
+	controller.add_child(pointer)
 	return controller
+
+static func _light(color: Color) -> ShaderMaterial:
+	var material := ShaderMaterial.new()
+	material.shader = preload("res://translucent.gdshader")
+	material.set_shader_parameter("tint", color)
+	material.render_priority = 2
+	return material
 
 func _add_hand_mesh(origin: XROrigin3D, side: String):
 	var wrist := XRNode3D.new()
@@ -76,49 +97,51 @@ func _hand_active() -> bool:
 			and wrist.hand_tracking_source != XRHandTracker.HAND_TRACKING_SOURCE_CONTROLLER \
 			and wrist.hand_tracking_source != XRHandTracker.HAND_TRACKING_SOURCE_NOT_TRACKED
 
-## Gives `queue` this side's ray and press for the frame. `reference` turns a
-## global pose into a ray in the compositor's reference space.
-func poll(queue, now_ms: float, reference: Callable):
+func _process(_delta):
 	var next: XRController3D
-	var down := false
-	if web:
-		if web_live:
-			next = touch
-			down = web_down
 	# FB hand aim can outlive the hand during a handover. Prefer a live
 	# controller even if the previous hand aim is still marked valid.
-	elif _touch_active():
+	if _touch_active():
 		next = touch
-		down = touch.is_button_pressed("trigger_click")
 	elif _hand_active():
-		if hand.is_button_pressed("system_gesture") or hand.is_button_pressed("menu_gesture"):
-			# The hand is opening the system menu, not pointing: end any press now.
-			if active:
-				print("Spatial OS: active pointer none")
-			active = null
-			queue.remove(id)
-			return
-		next = hand
-		down = hand.is_button_pressed("index_pinch")
+		if not hand.is_button_pressed("system_gesture") and not hand.is_button_pressed("menu_gesture"):
+			next = hand
+	var down := next != null and next.is_button_pressed("index_pinch" if next == hand else "trigger_click")
+	update_source(next, down)
+
+func update_source(next: XRController3D, down: bool):
+	# Keep one pointer per side. A lost pinch must cancel, never click the last hit.
 	if active != next:
+		if active:
+			var old := active.get_node("Pointer") as XRToolsFunctionPointer
+			if old.target:
+				XRToolsPointerEvent.exited(old, old.target, old.last_collided_at)
+			if pressed:
+				active.button_released.emit(SELECT)
+			old.enabled = false
+			old.visible = false
 		active = next
-		armed = false
 		initial_aim = Vector3.ZERO
-		print("Spatial OS: active pointer ", active.tracker if active else "none")
-		if active and OS.is_debug_build() and active == touch:
-			initial_aim = -active.global_basis.z
+		pressed = false
+		armed = false
+		if active:
+			var pointer := active.get_node("Pointer") as XRToolsFunctionPointer
+			pointer.visible = true
+			pointer.enabled = true
+			print("Spatial OS: active pointer ", active.tracker)
+			if OS.is_debug_build() and active == touch:
+				initial_aim = -active.global_basis.z
 	if not active:
-		queue.lose(id, now_ms)
 		return
 	# Diagnose a stuck beam on device without logging any pose coordinates.
 	if initial_aim != Vector3.ZERO and initial_aim.dot(-active.global_basis.z) < 0.985:
 		print("Spatial OS: controller aim moved ", active.tracker)
 		initial_aim = Vector3.ZERO
-	var ray: Dictionary = reference.call(active.global_transform)
-	queue.sample(id, ray)
 	if not down:
 		armed = true
-	if down and armed and not queue.is_pressed(id):
-		queue.down(id, ray)
-	elif not down and queue.is_pressed(id):
-		queue.up(id, ray)
+	if armed and down != pressed:
+		pressed = down
+		if down:
+			active.button_pressed.emit(SELECT)
+		else:
+			active.button_released.emit(SELECT)
