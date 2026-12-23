@@ -54,9 +54,9 @@ if ((Get-FileHash $template).Hash -ne '2080FCFD2CE973B4BF3553CAF114EE4B5BE013983
 
 godot_console --headless --xr-mode off --path godot --import
 if ($LASTEXITCODE) { throw 'Import failed' }
-$install = @()
-if (!(Test-Path godot/android/build/build.gradle)) { $install += '--install-android-build-template' }
-godot_console --headless --xr-mode off --path godot @install --export-debug Quest
+$gradle = @()
+if (!(Test-Path godot/android/build/build.gradle)) { $gradle += '--install-android-build-template' }
+godot_console --headless --xr-mode off --path godot @gradle --export-debug Quest
 if ($LASTEXITCODE) { throw 'Quest export failed' }
 $files = tar -tf build/spatial-os.apk
 foreach ($path in 'lib/arm64-v8a/libspatial_runtime.so','lib/arm64-v8a/libgodotopenxrvendors.so',
