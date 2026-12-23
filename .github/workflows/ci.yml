@@ -83,6 +83,14 @@ jobs:
       - name: Test
         run: docker exec dev deno task test
 
+      # The build leaves whichever compositor variant it built last at compositor.wasm.
+      # Godot loads each by name, so build them again side by side.
+      - name: Build the compositors for Godot
+        run: |
+          docker exec dev cargo build --locked --release --target wasm32-unknown-unknown -p compositor -p compositor-mobile
+          docker exec dev cargo build --locked --release --target wasm32-unknown-unknown -p compositor --features vertical --target-dir target/vertical
+          docker exec dev cp target/vertical/wasm32-unknown-unknown/release/compositor.wasm target/wasm32-unknown-unknown/release/compositor_vertical.wasm
+
       # Only the build output leaves this job. The jobs that hold the Cloudflare secrets
       # deploy exactly these files and run none of the build or test code.
       - name: Upload dist
@@ -103,6 +111,9 @@ jobs:
             target/wasm32-unknown-unknown/release/color.wasm
             target/wasm32-unknown-unknown/release/clock.wasm
             target/wasm32-unknown-unknown/release/cube.wasm
+            target/wasm32-unknown-unknown/release/compositor.wasm
+            target/wasm32-unknown-unknown/release/compositor_mobile.wasm
+            target/wasm32-unknown-unknown/release/compositor_vertical.wasm
           if-no-files-found: error
           retention-days: 1
 

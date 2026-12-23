@@ -7,6 +7,7 @@ extends RefCounted
 
 const Registry = preload("res://registry.gd")
 const Guest = preload("res://guest.gd")
+const SpatialCompositor = preload("res://compositor.gd")
 const APPLICATION := "spatial:system/application@0.1.0#"
 const TICK := "spatial:system/ticker@0.1.0#tick"
 const VOLUME_APPLICATION := "spatial:system/volume-application@0.1.0#"
@@ -16,8 +17,11 @@ enum Support { FLOATING, RESTING, MOUNTED }
 
 ## A component misbehaved. The host has already contained it.
 signal fault(who: String, problem: String)
-## Apps started or stopped at the start of this frame.
+## Apps started or stopped, or the compositor was replaced, at the start of this frame.
 signal changed
+
+## What a frame draws when the compositor fails: nothing.
+const EMPTY_FRAME := {"quads": [], "volumes": [], "cursors": [], "focus": null, "decorations": []}
 
 class App:
 	var name: String
@@ -68,6 +72,9 @@ class Presses:
 
 var registry := Registry.new()
 var clock
+## Name of the compositor in use. A replacement shows here once it has taken over.
+var compositor_name := ""
+var _compositor
 var _apps := {}
 # Lifecycle changes wait for the next frame so no component sees them mid-frame.
 var _lifecycle: Array[Callable] = []
@@ -104,6 +111,58 @@ func launch(app_name: String, data: PackedByteArray, world := "app"):
 		_guard(app, APPLICATION + "init", []))
 	return owner
 
+## Instantiates a compositor now. The first one is used at once; a replacement
+## takes over at the start of the next frame. It starts with none of the old
+## one's state, so panels go back to its initial layout, and apps get a cancel
+## for every press the old compositor had delivered and not ended. Returns null,
+## or why the compositor could not start.
+func use_compositor(compositor: String, data: PackedByteArray):
+	var next := SpatialCompositor.new()
+	var refused = next.open(data)
+	if refused:
+		return "%s %s" % [compositor, refused]
+	if not _compositor:
+		_compositor = next
+		compositor_name = compositor
+		return null
+	_lifecycle.append(func():
+		_compositor = next
+		compositor_name = compositor
+		cancel_presses())
+	return null
+
+## One frame: lifecycle, ticks, compositor, validation, delivery. Returns what to
+## draw, as SpatialCompositor.validate's `frame`. `planes` are the room's surfaces as the
+## backend knows them; `context` has `time` in milliseconds and `screen`, if any.
+func frame(input: Array, planes := [], context := {}) -> Dictionary:
+	begin_frame()
+	if not _compositor:
+		return EMPTY_FRAME
+	var events := input.slice(0, SpatialCompositor.MAX_EVENTS_PER_FRAME)
+	var surfaces := registry.surfaces().map(func(s): return {"id": s.id, "width": s.width, "height": s.height})
+	# The compositor sees each volume's box and collider, never what it draws.
+	var volumes := registry.volumes().map(func(v): return {"id": v.id, "size": v.size,
+			"collider_positions": v.collider_positions, "collider_indices": v.collider_indices})
+	var when := {"time": context.get("time", float(Time.get_ticks_usec()) / 1000.0), "screen": context.get("screen")}
+	var result = _compositor.frame(surfaces, volumes, events, planes.slice(0, SpatialCompositor.MAX_PLANES), when)
+	var checked = result if result is String else SpatialCompositor.validate(result, registry, events)
+	if checked is String:
+		fault.emit(compositor_name, checked)
+		return EMPTY_FRAME
+	for d in checked.deliveries:
+		var e: Dictionary = d.event
+		_send(d.owner, [e.pointer_id, e.phase, e.x, e.y])
+	for d in checked.volume_deliveries:
+		var e: Dictionary = d.event
+		_send_volume(d.owner, _volume_event(e.pointer_id, e.phase, e.origin, e.direction, e.point))
+	var placed := {}
+	for entry in checked.frame.volumes:
+		placed[entry.volume.id] = entry.placement.support
+	tell_supports(placed)
+	for owner in checked.dismissed:
+		terminate(owner)
+	return checked.frame
+
 ## Stops an app at the start of the next frame and releases everything it owns.
 func terminate(owner: int):
 	_lifecycle.append(func():
@@ -133,11 +192,7 @@ func deliver(surface_id: int, pointer: int, phase: int, at: Vector2):
 	var surface = registry.get_surface(surface_id)
 	if not surface:
 		return
-	var event := [pointer, phase, float(at.x), float(at.y)]
-	_pressed.track(surface.owner, pointer, phase, event)
-	var app: App = _apps.get(surface.owner)
-	if app:
-		_guard(app, APPLICATION + "on-pointer", event)
+	_send(surface.owner, [pointer, phase, float(at.x), float(at.y)])
 
 ## Sends a pointer event to the app that owns a volume, in the volume's own
 ## coordinates. `point` is where the ray meets its collider, or null.
@@ -145,11 +200,25 @@ func deliver_volume(volume_id: int, pointer: int, phase: int, origin: Vector3, d
 	var volume = registry.get_volume(volume_id)
 	if not volume:
 		return
+	_send_volume(volume.owner, _volume_event(pointer, phase, origin, direction, point))
+
+# on-pointer's flattened arguments: pointer-id, phase, x, y.
+func _send(owner: int, event: Array):
+	_pressed.track(owner, event[0], event[1], event)
+	var app: App = _apps.get(owner)
+	if app:
+		_guard(app, APPLICATION + "on-pointer", event)
+
+# on-volume-pointer's flattened arguments: pointer-id, phase, the ray's origin and
+# direction, then the option<vec3> point as a flag and three floats.
+func _volume_event(pointer: int, phase: int, origin: Vector3, direction: Vector3, point) -> Array:
 	var hit: Vector3 = point if point is Vector3 else Vector3.ZERO
-	var event := [pointer, phase, origin.x, origin.y, origin.z, direction.x, direction.y, direction.z,
+	return [pointer, phase, origin.x, origin.y, origin.z, direction.x, direction.y, direction.z,
 			1 if point is Vector3 else 0, hit.x, hit.y, hit.z]
-	_pressed_volumes.track(volume.owner, pointer, phase, event)
-	var app: App = _apps.get(volume.owner)
+
+func _send_volume(owner: int, event: Array):
+	_pressed_volumes.track(owner, event[0], event[1], event)
+	var app: App = _apps.get(owner)
 	if app:
 		_guard(app, VOLUME_APPLICATION + "on-volume-pointer", event)
 

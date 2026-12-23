@@ -62,13 +62,13 @@ With headset hand tracking enabled, set the controllers down and hold your hands
 From the repository root in PowerShell, build the development image as described in the [root README](../README.md) if needed. Setup also builds the native extension for Windows, so it needs Rust with the MSVC toolchain on the PC. Close the editor first, because Windows keeps a loaded extension locked.
 
 ```powershell
-wslc run --rm -v "${PWD}:/work" -v spatial-os-cargo:/usr/local/cargo/registry spatial-os-dev cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube
+wslc run --rm -v "${PWD}:/work" -v spatial-os-cargo:/usr/local/cargo/registry spatial-os-dev sh -ec "cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube -p compositor -p compositor-mobile && cargo build --locked --release --target wasm32-unknown-unknown -p compositor --features vertical --target-dir target/vertical && cp target/vertical/wasm32-unknown-unknown/release/compositor.wasm target/wasm32-unknown-unknown/release/compositor_vertical.wasm"
 ./godot/setup.ps1
 godot_console --headless --xr-mode off --path godot --import
 godot_console --path godot
 ```
 
-Setup verifies the archive hash, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map, builds the extension into `bin/windows/` and copies the four compiled guests. It also removes the Godot Wasm addon that earlier setups installed. Rebuild and rerun setup after editing guests or `native/`. The generated addons, binaries, action map and apps are overwritten on setup. Keep local changes outside those paths.
+Setup verifies the archive hash, installs [Godot XR Tools 4.5.2](https://github.com/GodotVR/godot-xr-tools/tree/4.5.2) with its OpenXR action map, builds the extension into `bin/windows/` and copies the four compiled guests and the three compositors (`compositor`, `compositor-vertical` and `compositor-mobile`). It also removes the Godot Wasm addon that earlier setups installed. Rebuild and rerun setup after editing guests or `native/`. The generated addons, binaries, action map and apps are overwritten on setup. Keep local changes outside those paths.
 
 Aim either controller and press the trigger over **+**, a color button or a cube face. Drag a straight edge of a panel frame or the middle of a plate to move it. Grab an L-shaped corner with a pinch or trigger and move outward or inward to resize around the panel or plate center. The clock follows the current system time and local offset. To run without a headset, use `godot_console --path godot --xr-mode off` and the left mouse button.
 
@@ -99,7 +99,7 @@ foreach ($f in 'rogue', 'liar') {
 godot_console --headless --xr-mode off --path godot --script res://test_host.gd
 ```
 
-It ports the registry, world, clock, fault and lifecycle tests of `tests/host.test.ts` and reports how many ran and how many failed.
+It ports the tests of `tests/host.test.ts` for the registry, worlds, clock, faults, lifecycle, compositor output checks and the clicks, drags, resizing, wall snapping and compositor replacement that go through `frame()`, and reports how many ran and how many failed. The phone compositor's tests come with its support.
 
 ## Host boundary
 
@@ -107,6 +107,6 @@ Cargo emits core Wasm before the web build wraps it as a Component Model binary.
 
 `host.gd` follows `host/runtime/host.ts`. Each app is launched for a world (`app`, `timed-app`, `volume-app` or `timed-volume-app`). The runtime links only that world's interfaces, so a module that imports anything else fails to instantiate, and the world's required exports are checked at launch. `guest.gd` gives each instance its own resource handles. `registry.gd` enforces the same sizes, quotas, mesh checks and ownership as `host/surfaces/registry.ts`. A refused import call traps the guest. A trap stops that app alone at the start of the next frame and releases what it owns. Apps start and stop only at the start of a frame, and timed apps tick when the wall-clock second changes. The host has no execution budget.
 
-The scene shows one view per surface and volume in the registry. XR Tools still handles ray picking and pointer capture, and the views keep a fixed layout. The scene does not yet run the Wasm compositor, and app management and compositor swapping are still TypeScript host features.
+The scene shows one view per surface and volume in the registry. XR Tools still handles ray picking and pointer capture, and the views keep a fixed layout. `compositor.gd` passes `frame()` its arguments and reads its result through the canonical ABI in guest memory, and checks the result as `validateFrame` does, but the scene does not use it yet. App management and compositor swapping are still TypeScript host features.
 
 On standalone Quest (OpenXR) and in Godot WebXR (AR or VR), complete Space Setup and grant spatial data access. Include the desk in the room setup. Native Quest uses Meta Scene API anchors for walls, tables and floors, independently of Environment Depth. Drag a panel near a wall or a volume near a desk, floor or wall. Release when the guide appears (within 15 cm) to place it with 1 cm clearance. Drag along the surface to slide, or pull beyond 3 cm to detach. Release outside the 15 cm range to keep it floating. Items move freely on desktop and when no room surfaces are available. To verify on Quest, try sliding the clock across the desk, pulling it free, then mounting it on a wall. Check that the clock changes appearance with each placement and that a panel only snaps to the wall.

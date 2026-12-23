@@ -10,6 +10,8 @@ const WORLDS := {
 	"timed-app": ["surfaces", "clock"],
 	"volume-app": ["surfaces", "volumes"],
 	"timed-volume-app": ["surfaces", "clock", "volumes"],
+	# A compositor imports nothing.
+	"compositor": [],
 }
 const APPLICATION := "spatial:system/application@0.1.0#"
 const TICKER := "spatial:system/ticker@0.1.0#"
@@ -59,6 +61,8 @@ func open(data: PackedByteArray, world: String):
 		_runtime = null
 		return refused
 	var needed := [APPLICATION + "init", APPLICATION + "on-pointer"]
+	if world == "compositor":
+		needed = ["spatial:system/compositor@0.1.0#frame", "cabi_realloc"]
 	if "clock" in interfaces:
 		needed.append(TICKER + "tick")
 	if "volumes" in interfaces:
@@ -84,6 +88,42 @@ func invoke(export_name: String, args: Array):
 
 func stop():
 	_runtime = null
+
+func has(export_name: String) -> bool:
+	return _runtime != null and _runtime.has(export_name)
+
+## Calls an export that takes and returns i32s. Returns the results, or the trap.
+func call_values(export_name: String, args: Array):
+	if not _runtime:
+		return "stopped"
+	if OS.has_feature("web"):
+		var answer = JSON.parse_string(_runtime.callValues(export_name, JSON.stringify(args)))
+		if answer.has("trap"):
+			return answer.trap
+		return answer.ok.map(func(v): return int(v))
+	return _runtime.call_values(export_name, PackedInt32Array(args))
+
+## Bytes of the guest's memory, or why they cannot be read.
+func read(ptr: int, length: int):
+	if not _runtime:
+		return "stopped"
+	if OS.has_feature("web"):
+		var bytes = _runtime.read(ptr, length)
+		if bytes is String:
+			return bytes
+		return JavaScriptBridge.js_buffer_to_packed_byte_array(bytes)
+	return _runtime.read(ptr, length)
+
+## Writes into the guest's memory. Returns null, or why not.
+func write(ptr: int, bytes: PackedByteArray):
+	if not _runtime:
+		return "stopped"
+	var refused: String
+	if OS.has_feature("web"):
+		refused = _runtime.write(ptr, Marshalls.raw_to_base64(bytes))
+	else:
+		refused = _runtime.write(ptr, bytes)
+	return refused if refused else null
 
 func window_new(width: int, height: int):
 	return _hold(_windows, registry.create(owner, width, height))

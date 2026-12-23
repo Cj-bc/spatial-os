@@ -16,7 +16,9 @@ if ($Install) {
 
 # Join explicitly so a Windows Git checkout cannot pass CRLF to the Linux shell.
 $commands = @(
-    'cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube'
+    'cargo build --locked --release --target wasm32-unknown-unknown -p counter -p color -p clock -p cube -p compositor -p compositor-mobile'
+    'cargo build --locked --release --target wasm32-unknown-unknown -p compositor --features vertical --target-dir target/vertical'
+    'cp target/vertical/wasm32-unknown-unknown/release/compositor.wasm target/wasm32-unknown-unknown/release/compositor_vertical.wasm'
     'cd native'
     'rustup target add aarch64-linux-android'
     'cargo rustc --locked --target aarch64-linux-android --release --crate-type staticlib'

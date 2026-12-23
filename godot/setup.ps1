@@ -51,6 +51,7 @@ if (!$Web) {
     Remove-Item -Recurse -Force -ErrorAction Ignore "$project/addons/godot-wasm"
 }
 
-foreach ($app in 'counter', 'color', 'clock', 'cube') {
-    Copy-Item "$root/target/wasm32-unknown-unknown/release/$app.wasm" "$project/apps/"
+foreach ($app in 'counter', 'color', 'clock', 'cube', 'compositor', 'compositor_mobile', 'compositor_vertical') {
+    # Cargo names a library with underscores; the host loads components by name.
+    Copy-Item "$root/target/wasm32-unknown-unknown/release/$app.wasm" "$project/apps/$($app.Replace('_', '-')).wasm"
 }

@@ -63,6 +63,32 @@ window.SpatialWebGuest = class {
     return typeof this.exports?.[name] === "function";
   }
 
+  /** Calls an export that takes and returns i32s. Answers {ok: results} or {trap} as JSON. */
+  callValues(name, args) {
+    try {
+      const result = this.exports[name](...JSON.parse(args));
+      return JSON.stringify({ ok: result === undefined ? [] : [result] });
+    } catch (e) {
+      return JSON.stringify({ trap: `${name}: ${e}` });
+    }
+  }
+
+  /** A copy of guest memory, or why it cannot be read. */
+  read(ptr, length) {
+    const memory = this.exports.memory.buffer;
+    if (ptr < 0 || length < 0 || ptr + length > memory.byteLength) return "invalid guest buffer";
+    return new Uint8Array(memory, ptr, length).slice();
+  }
+
+  /** Writes base64 bytes into guest memory. Returns why not, or an empty string. */
+  write(ptr, base64) {
+    const bytes = Uint8Array.from(atob(base64), c => c.charCodeAt(0));
+    const memory = this.exports.memory.buffer;
+    if (ptr < 0 || ptr + bytes.length > memory.byteLength) return "invalid guest buffer";
+    new Uint8Array(memory, ptr, bytes.length).set(bytes);
+    return "";
+  }
+
   /** Calls an export. Returns the trap, or an empty string. */
   invoke(name, args) {
     try {

@@ -128,8 +128,18 @@ fn link(linker: &mut Linker<Host>, interfaces: &[String]) -> Result<(), Error> {
         linker.func_wrap(
             VOLUMES,
             "[method]volume.set-collider",
-            |mut c: Caller<Host>, handle: i32, p: i32, pn: i32, i: i32, in_: i32| -> Result<(), Error> {
-                let args = [handle.to_variant(), bytes(&c, p, pn, 4)?, bytes(&c, i, in_, 4)?];
+            |mut c: Caller<Host>,
+             handle: i32,
+             p: i32,
+             pn: i32,
+             i: i32,
+             in_: i32|
+             -> Result<(), Error> {
+                let args = [
+                    handle.to_variant(),
+                    bytes(&c, p, pn, 4)?,
+                    bytes(&c, i, in_, 4)?,
+                ];
                 host(&mut c, "volume_set_collider", &args).map(drop)
             },
         )?;
@@ -155,7 +165,11 @@ fn link(linker: &mut Linker<Host>, interfaces: &[String]) -> Result<(), Error> {
             CLOCK,
             "utc-offset",
             |mut c: Caller<Host>, s: i64, ns: i32| -> Result<i32, Error> {
-                let offset = host(&mut c, "clock_utc_offset", &[s.to_variant(), ns.to_variant()])?;
+                let offset = host(
+                    &mut c,
+                    "clock_utc_offset",
+                    &[s.to_variant(), ns.to_variant()],
+                )?;
                 Ok(int(offset)? as i32)
             },
         )?;
@@ -178,8 +192,17 @@ impl SpatialGuest {
     /// Instantiates `data` with the imports of `interfaces` (surfaces, volumes,
     /// clock) calling into `host`. Returns why it failed, or an empty string.
     #[func]
-    fn open(&mut self, data: PackedByteArray, interfaces: PackedStringArray, host: Gd<Object>) -> GString {
-        let interfaces: Vec<String> = interfaces.as_slice().iter().map(|s| s.to_string()).collect();
+    fn open(
+        &mut self,
+        data: PackedByteArray,
+        interfaces: PackedStringArray,
+        host: Gd<Object>,
+    ) -> GString {
+        let interfaces: Vec<String> = interfaces
+            .as_slice()
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
         match instantiate(data.as_slice(), &interfaces, host.instance_id()) {
             Ok(guest) => {
                 self.guest = Some(guest);
@@ -216,6 +239,71 @@ impl SpatialGuest {
         match f.call(store, &inputs, &mut []) {
             Ok(()) => GString::new(),
             Err(e) => GString::from(format!("{name}: {e}").as_str()),
+        }
+    }
+
+    /// Calls an export that takes and returns i32s, as the canonical ABI's
+    /// `cabi_realloc`, an export with its arguments in memory, and its post-return
+    /// do. Returns the results as an Array of ints, or the trap as a String.
+    #[func]
+    fn call_values(&mut self, name: GString, args: PackedInt32Array) -> Variant {
+        let Some((store, instance)) = self.guest.as_mut() else {
+            return "not open".to_variant();
+        };
+        let Some(f) = instance.get_func(&*store, &name.to_string()) else {
+            return format!("missing export {name}").to_variant();
+        };
+        let inputs: Vec<_> = args.as_slice().iter().map(|&v| Val::I32(v)).collect();
+        let mut outputs = vec![Val::I32(0); f.ty(&*store).results().len()];
+        if let Err(e) = f.call(&mut *store, &inputs, &mut outputs) {
+            return format!("{name}: {e}").to_variant();
+        }
+        let mut results = VarArray::new();
+        for v in outputs {
+            match v {
+                Val::I32(v) => results.push(&v.to_variant()),
+                Val::I64(v) => results.push(&v.to_variant()),
+                _ => {
+                    return format!("{name}: returned a value that is not an integer").to_variant();
+                }
+            }
+        }
+        results.to_variant()
+    }
+
+    /// `len` bytes of guest memory from `ptr`, or why they cannot be read.
+    #[func]
+    fn read(&self, ptr: i64, len: i64) -> Variant {
+        let Some((store, instance)) = self.guest.as_ref() else {
+            return "not open".to_variant();
+        };
+        let Some(mem) = instance.get_memory(store, "memory") else {
+            return "missing guest memory".to_variant();
+        };
+        let (Ok(start), Ok(len)) = (usize::try_from(ptr), usize::try_from(len)) else {
+            return "invalid guest buffer".to_variant();
+        };
+        match mem.data(store).get(start..start.saturating_add(len)) {
+            Some(slice) => PackedByteArray::from(slice).to_variant(),
+            None => "invalid guest buffer".to_variant(),
+        }
+    }
+
+    /// Writes `bytes` into guest memory at `ptr`. Returns why not, or an empty string.
+    #[func]
+    fn write(&mut self, ptr: i64, bytes: PackedByteArray) -> GString {
+        let Some((store, instance)) = self.guest.as_mut() else {
+            return "not open".into();
+        };
+        let Some(mem) = instance.get_memory(&*store, "memory") else {
+            return "missing guest memory".into();
+        };
+        let Ok(start) = usize::try_from(ptr) else {
+            return "invalid guest buffer".into();
+        };
+        match mem.write(store, start, bytes.as_slice()) {
+            Ok(()) => GString::new(),
+            Err(_) => "invalid guest buffer".into(),
         }
     }
 }

@@ -418,3 +418,393 @@ func test_a_terminated_app_is_not_sent_a_cancel():
 	host.begin_frame()
 	host.cancel_presses()
 	check(booted[1].faults.is_empty(), "no faults")
+
+# --- The compositor: frame() through the canonical ABI, and its checks ---
+
+const SpatialCompositor = preload("res://compositor.gd")
+
+func ev(pointer: int, phase: int, ray = null) -> Dictionary:
+	return {"pointer_id": pointer, "phase": phase, "ray": ray}
+
+func ray(origin: Vector3, direction: Vector3) -> Dictionary:
+	return {"origin": origin, "direction": direction}
+
+func a_result(r, surface_id: int, volume_id: int) -> Dictionary:
+	var v3 := Vector3(0, 0, -2)
+	var turn := Quaternion.IDENTITY
+	return {
+		"quads": [{"surface_id": surface_id, "center": v3, "orientation": turn, "width": 1.0, "height": 1.0}],
+		"deliveries": [{"surface_id": surface_id, "event": {"pointer_id": 1, "phase": Phase.DOWN, "x": 1.0, "y": 1.0}}],
+		"cursors": [],
+		"focus": null,
+		"decorations": [{"center": v3, "orientation": turn, "width": 1.0, "height": 0.1, "kind": 0, "style": 1, "opacity": 1.0}],
+		"volumes": [{"volume_id": volume_id, "center": v3, "orientation": turn, "scale": 1.0, "support": 0}],
+		"volume_deliveries": [{"volume_id": volume_id, "event": {"pointer_id": 1, "phase": Phase.DOWN,
+				"origin": v3, "direction": Vector3(1, 0, -2), "point": v3}}],
+		"dismissals": [],
+	}
+
+## `result` with the first entry of `list` changed by `changes`, or replaced by `entries`.
+func altered(result: Dictionary, list: String, changes = {}, entries = null) -> Dictionary:
+	var copy := result.duplicate(true)
+	if entries != null:
+		copy[list] = entries
+	elif list == "focus":
+		copy.focus = changes
+	else:
+		var first: Dictionary = copy[list][0]
+		for key in changes:
+			if first.has(key):
+				first[key] = changes[key]
+			else:
+				first.event[key] = changes[key]
+	return copy
+
+func test_compositor_output_is_validated_before_use():
+	var r := Registry.new()
+	var id: int = r.create(r.new_owner(), 4, 4)
+	var vol: int = r.create_volume(r.new_owner(), Vector3(0.3, 0.3, 0.3))
+	var ok := a_result(r, id, vol)
+	var input := [ev(1, Phase.DOWN)]
+	check(SpatialCompositor.validate(ok, r, input) is Dictionary, "a good frame passes: %s" % [SpatialCompositor.validate(ok, r, input)])
+	var focused = SpatialCompositor.validate(altered(ok, "focus", vol), r, input)
+	check(focused is Dictionary and focused.frame.focus.id == vol, "a volume can have focus")
+	# A frame of four strips around every panel the registry can hold, a four-strip snap
+	# guide and a two-strip resize corner for every pointer, and a plate under every volume.
+	var most := 4 * Registry.MAX_SURFACES + 6 * SpatialCompositor.MAX_POINTERS + Registry.MAX_VOLUMES
+	var handle: Dictionary = ok.decorations[0]
+	var many := []
+	for i in most:
+		many.append(handle)
+	check(SpatialCompositor.validate(altered(ok, "decorations", {}, many), r, input) is Dictionary, "the most decorations")
+	# The 0.3 m cube may be drawn as large as the limit allows, and as small as wanted.
+	var largest := Registry.MAX_PLACED_SIZE / 0.3
+	check(SpatialCompositor.validate(altered(ok, "volumes", {"scale": largest * 0.999}), r, input) is Dictionary, "largest")
+	check(SpatialCompositor.validate(altered(ok, "volumes", {"scale": 0.01}), r, input) is Dictionary, "smallest")
+	var dismissing = SpatialCompositor.validate(altered(ok, "dismissals", {}, [id, vol]), r, input)
+	check(dismissing is Dictionary and dismissing.dismissed.size() == 2, "dismissals name owners")
+
+	var nan3 := Vector3(NAN, 0, -2)
+	var bad := {
+		"unknown surface": altered(ok, "quads", {"surface_id": 99}),
+		"duplicate quad": altered(ok, "quads", {}, [ok.quads[0], ok.quads[0]]),
+		"NaN center": altered(ok, "quads", {"center": nan3}),
+		"zero width": altered(ok, "quads", {"width": 0.0}),
+		"huge quad": altered(ok, "quads", {"height": 1e6}),
+		"delivery to unknown surface": altered(ok, "deliveries", {"surface_id": 99}),
+		"delivery for absent pointer": altered(ok, "deliveries", {"pointer_id": 5}),
+		"too many deliveries": altered(ok, "deliveries", {}, [ok.deliveries[0], ok.deliveries[0], ok.deliveries[0]]),
+		"Infinite coordinates": altered(ok, "deliveries", {"x": INF}),
+		"unknown focus": altered(ok, "focus", 99),
+		"quad rotation that scales": altered(ok, "quads", {"orientation": Quaternion(0, 0, 0, 2)}),
+		"quad rotation of zero": altered(ok, "quads", {"orientation": Quaternion(0, 0, 0, 0)}),
+		"quad rotation with NaN": altered(ok, "quads", {"orientation": Quaternion(NAN, 0, 0, 1)}),
+		"decoration rotation that scales": altered(ok, "decorations", {"orientation": Quaternion(0, 0, 0, 2)}),
+		"decoration rotation with Infinity": altered(ok, "decorations", {"orientation": Quaternion(0, INF, 0, 1)}),
+		"NaN decoration": altered(ok, "decorations", {"center": nan3}),
+		"NaN decoration opacity": altered(ok, "decorations", {"opacity": NAN}),
+		"decoration opacity above 1": altered(ok, "decorations", {"opacity": 1.5}),
+		"negative decoration opacity": altered(ok, "decorations", {"opacity": -0.1}),
+		"zero-size decoration": altered(ok, "decorations", {"height": 0.0}),
+		"huge decoration": altered(ok, "decorations", {"width": 1e6}),
+		"unknown decoration kind": altered(ok, "decorations", {"kind": 6}),
+		"unknown decoration style": altered(ok, "decorations", {"style": 4}),
+		"too many decorations": altered(ok, "decorations", {}, many + [handle]),
+		"unknown volume": altered(ok, "volumes", {"volume_id": 99}),
+		"a surface placed as a volume": altered(ok, "volumes", {"volume_id": id}),
+		"duplicate volume": altered(ok, "volumes", {}, [ok.volumes[0], ok.volumes[0]]),
+		"NaN volume center": altered(ok, "volumes", {"center": nan3}),
+		"volume rotation that scales": altered(ok, "volumes", {"orientation": Quaternion(0, 0, 0, 2)}),
+		"volume scale of zero": altered(ok, "volumes", {"scale": 0.0}),
+		"unknown volume support": altered(ok, "volumes", {"support": 3}),
+		"negative volume scale": altered(ok, "volumes", {"scale": -1.0}),
+		"NaN volume scale": altered(ok, "volumes", {"scale": NAN}),
+		"volume scaled past the limit": altered(ok, "volumes", {"scale": largest * 1.01}),
+		"volume delivery to unknown volume": altered(ok, "volume_deliveries", {"volume_id": 99}),
+		"volume delivery to a surface": altered(ok, "volume_deliveries", {"volume_id": id}),
+		"volume delivery for absent pointer": altered(ok, "volume_deliveries", {"pointer_id": 5}),
+		"too many volume deliveries": altered(ok, "volume_deliveries", {},
+				[ok.volume_deliveries[0], ok.volume_deliveries[0], ok.volume_deliveries[0]]),
+		"NaN volume ray": altered(ok, "volume_deliveries", {"origin": nan3}),
+		"Infinite volume point": altered(ok, "volume_deliveries", {"point": Vector3(INF, 0, 0)}),
+		"dismissal of an unknown surface": altered(ok, "dismissals", {}, [99]),
+		"NaN cursor": altered(ok, "cursors", {}, [{"pointer_id": 1, "ray": ray(Vector3.ZERO, nan3),
+				"end": Vector3.ZERO, "hit": false}]),
+	}
+	var dismissals := []
+	for i in Registry.MAX_SURFACES + Registry.MAX_VOLUMES + 1:
+		dismissals.append(id)
+	bad["too many dismissals"] = altered(ok, "dismissals", {}, dismissals)
+	for what in bad:
+		check(fails(SpatialCompositor.validate(bad[what], r, input)), what)
+
+# Booted like the TypeScript tests: a compositor, the counter and the color app.
+func boot_with(compositor := "compositor") -> Dictionary:
+	var booted := boot()
+	var host: Host = booted[0]
+	check(host.use_compositor(compositor, wasm(compositor)) == null, "the compositor opens")
+	var counter = host.launch("counter", wasm("counter"))
+	var color = host.launch("color", wasm("color"))
+	return {"host": host, "seen": booted[1], "counter": counter, "color": color, "first": host.frame([])}
+
+func quad_of(frame: Dictionary, host, owner: int) -> Dictionary:
+	var id: int = surface_of(host, owner).id
+	for entry in frame.quads:
+		if entry.surface.id == id:
+			return entry.quad
+	return {}
+
+## A ray from the origin to pixel `at` of a surface, using the quad the compositor drew.
+func ray_to(frame: Dictionary, host, owner: int, at: Vector2) -> Dictionary:
+	var s = surface_of(host, owner)
+	var quad := quad_of(frame, host, owner)
+	# Panels are turned to face the origin, so measure along the panel's own axes.
+	var turn: Quaternion = quad.orientation
+	var dx: float = (at.x / s.width - 0.5) * quad.width
+	var dy: float = (0.5 - at.y / s.height) * quad.height
+	return ray(Vector3.ZERO, quad.center + turn * Vector3.RIGHT * dx + turn * Vector3.UP * dy)
+
+func test_both_apps_draw_and_a_click_reaches_only_the_app_under_the_pointer():
+	var b := boot_with()
+	var host: Host = b.host
+	check(b.first.quads.size() == 2, "two quads")
+	check(digit_cells(surface_of(host, b.counter).pixels) == 12, "counter shows 0")
+	var color_version: int = surface_of(host, b.color).version
+	var at := ray_to(b.first, host, b.counter, PLUS)
+	host.frame([ev(1, Phase.DOWN, at), ev(1, Phase.UP, at)])
+	check(digit_cells(surface_of(host, b.counter).pixels) == 8, "counter shows 1")
+	check(surface_of(host, b.color).version == color_version, "the color app saw nothing")
+	check(b.seen.faults.is_empty(), "no faults: %s" % [b.seen.faults])
+
+func test_down_and_up_in_separate_frames_still_click():
+	var b := boot_with()
+	var at := ray_to(b.first, b.host, b.counter, PLUS)
+	b.host.frame([ev(1, Phase.DOWN, at)])
+	b.host.frame([ev(1, Phase.MOVE, at)])
+	b.host.frame([ev(1, Phase.UP, at)])
+	check(digit_cells(surface_of(b.host, b.counter).pixels) == 8, "counter shows 1")
+
+func test_dragging_off_the_button_before_release_does_not_click():
+	var b := boot_with()
+	b.host.frame([ev(1, Phase.DOWN, ray_to(b.first, b.host, b.counter, PLUS))])
+	b.host.frame([ev(1, Phase.UP, ray_to(b.first, b.host, b.color, PLUS))])
+	check(digit_cells(surface_of(b.host, b.counter).pixels) == 12, "no click")
+
+func test_simultaneous_pointers_do_not_interfere():
+	var b := boot_with()
+	var host: Host = b.host
+	var a := ray_to(b.first, host, b.counter, PLUS)
+	var c := ray_to(b.first, host, b.color, Vector2(157, 212))
+	host.frame([ev(1, Phase.DOWN, a), ev(2, Phase.DOWN, c)])
+	host.frame([ev(1, Phase.MOVE, c), ev(2, Phase.MOVE, a)]) # each drags across the other's panel
+	host.frame([ev(2, Phase.UP, c), ev(1, Phase.UP, a)])
+	check(digit_cells(surface_of(host, b.counter).pixels) == 8, "counter shows 1")
+	var px: PackedByteArray = surface_of(host, b.color).pixels
+	var i := (80 * 256 + 128) * 4
+	check(px.slice(i, i + 4) == PackedByteArray([70, 120, 240, 255]), "the swatch turned blue")
+
+## The middle of the top strip of a panel's 4 cm frame.
+func frame_top(q: Dictionary) -> Vector3:
+	return q.center + q.orientation * Vector3.UP * (q.height / 2 + 0.02)
+
+func test_dragging_a_handle_moves_one_panel_along_the_ray_and_the_apps_see_nothing():
+	var b := boot_with()
+	var host: Host = b.host
+	var counter_before := quad_of(b.first, host, b.counter)
+	var color_before := quad_of(b.first, host, b.color)
+	var handle := frame_top(counter_before)
+	var to := ray(Vector3.ZERO, handle + Vector3(0.4, 0.3, 0))
+	var offset: Vector3 = handle - counter_before.center
+	var versions := [surface_of(host, b.counter).version, surface_of(host, b.color).version]
+	host.frame([ev(1, Phase.DOWN, ray(Vector3.ZERO, handle))])
+	var moved: Dictionary = host.frame([ev(1, Phase.MOVE, to), ev(1, Phase.UP, to)])
+	var now := quad_of(moved, host, b.counter)
+	var grabbed: Vector3 = now.center + offset
+	check(grabbed.distance_to(to.direction.normalized() * handle.length()) < 1e-3,
+			"on the ray at the distance it was grabbed")
+	check(quad_of(moved, host, b.color).center == color_before.center, "the other panel stayed put")
+	check([surface_of(host, b.counter).version, surface_of(host, b.color).version] == versions, "no app saw input")
+	var normal: Vector3 = now.orientation * Vector3.BACK
+	check(normal.distance_to(-now.center.normalized()) < 1e-4, "it faces the origin")
+	var at := ray_to(moved, host, b.counter, PLUS)
+	host.frame([ev(2, Phase.DOWN, at), ev(2, Phase.UP, at)])
+	check(digit_cells(surface_of(host, b.counter).pixels) == 8, "a click on the moved panel lands")
+
+func test_pulling_a_panels_corner_enlarges_it_and_clicks_still_land():
+	var b := boot_with()
+	var host: Host = b.host
+	var before := quad_of(b.first, host, b.counter)
+	var turn: Quaternion = before.orientation
+	var corner := func(k: float) -> Dictionary:
+		return ray(Vector3.ZERO, before.center + turn * Vector3(k * before.width / 2 + 0.02, k * before.height / 2 + 0.02, 0))
+	var version: int = surface_of(host, b.counter).version
+	var hover: Dictionary = host.frame([ev(1, Phase.MOVE, corner.call(1.0))])
+	check(hover.decorations.filter(func(d): return d.kind == SpatialCompositor.Decoration.HANDLE_ACTIVE).size() == 1,
+			"the corner lights up under the pointer")
+	host.frame([ev(1, Phase.DOWN, corner.call(1.0))])
+	var grown: Dictionary = host.frame([ev(1, Phase.MOVE, corner.call(2.0)), ev(1, Phase.UP, corner.call(2.0))])
+	var after := quad_of(grown, host, b.counter)
+	check(absf(after.width - 2 * before.width) < 1e-3 and absf(after.height - 2 * before.height) < 1e-3, "twice the size")
+	check(after.center == before.center, "it grew about its center")
+	check(surface_of(host, b.counter).version == version, "the app saw no input")
+	var at := ray_to(grown, host, b.counter, PLUS)
+	host.frame([ev(2, Phase.DOWN, at), ev(2, Phase.UP, at)])
+	check(digit_cells(surface_of(host, b.counter).pixels) == 8, "a click on the larger panel lands")
+
+func test_walls_given_to_the_host_reach_the_compositor():
+	var b := boot_with()
+	var host: Host = b.host
+	var panel := quad_of(b.first, host, b.counter)
+	# A wall 10 cm behind the counter's panel, facing the viewer.
+	var wall := {"id": 1, "kind": SpatialCompositor.PlaneKind.WALL, "center": Vector3(0, 0, panel.center.z - 0.1),
+			"orientation": Quaternion.IDENTITY, "width": 4.0, "height": 3.0}
+	var grab := ray(Vector3.ZERO, frame_top(panel))
+	host.frame([ev(1, Phase.DOWN, grab)], [wall])
+	var held: Dictionary = host.frame([ev(1, Phase.MOVE, grab)], [wall])
+	check(held.decorations.filter(func(d): return d.kind == SpatialCompositor.Decoration.SNAP_GUIDE).size() == 1,
+			"a guide shows on the wall")
+	host.frame([ev(1, Phase.UP, grab)], [wall])
+	var after := quad_of(host.frame([], [wall]), host, b.counter)
+	check(absf(after.center.z - (wall.center.z + 0.01)) < 1e-4, "stuck to the wall: %s" % after.center.z)
+
+func test_a_replacement_compositor_changes_placement_with_the_same_host():
+	var side := boot_with("compositor")
+	var stacked := boot_with("compositor-vertical")
+	var centers := func(f): return f.quads.map(func(q): return q.quad.center)
+	check(centers.call(side.first) != centers.call(stacked.first), "placed differently")
+	check(stacked.first.quads.all(func(q): return q.quad.center.x == 0), "stacked in one column")
+	var at := ray_to(stacked.first, stacked.host, stacked.counter, PLUS)
+	stacked.host.frame([ev(1, Phase.DOWN, at), ev(1, Phase.UP, at)])
+	check(digit_cells(surface_of(stacked.host, stacked.counter).pixels) == 8, "clicks land")
+
+func test_a_compositor_replaced_while_running_takes_over_at_the_next_frame():
+	var b := boot_with()
+	var host: Host = b.host
+	check(b.seen.changes == 1, "one change")
+	check(host.use_compositor("compositor-vertical", wasm("compositor-vertical")) == null, "it opens")
+	check(host.compositor_name == "compositor", "not before the frame")
+	var stacked: Dictionary = host.frame([])
+	check(host.compositor_name == "compositor-vertical", "after it")
+	check(b.seen.changes == 2, "a change")
+	check(stacked.quads.all(func(q): return q.quad.center.x == 0), "stacked in one column")
+	var at := ray_to(stacked, host, b.counter, PLUS)
+	host.frame([ev(1, Phase.DOWN, at), ev(1, Phase.UP, at)])
+	check(digit_cells(surface_of(host, b.counter).pixels) == 8, "clicks land")
+
+func test_replacing_the_compositor_cancels_the_presses_the_old_one_left_open():
+	var b := boot_with()
+	var host: Host = b.host
+	var before: PackedByteArray = surface_of(host, b.counter).pixels
+	var at := ray_to(b.first, host, b.counter, PLUS)
+	host.frame([ev(1, Phase.DOWN, at)])
+	check(surface_of(host, b.counter).pixels != before, "the button shows pressed")
+	host.use_compositor("compositor", wasm("compositor"))
+	host.frame([ev(1, Phase.MOVE, at)])
+	check(surface_of(host, b.counter).pixels == before, "released by the cancel")
+	host.frame([ev(1, Phase.UP, at)])
+	check(digit_cells(surface_of(host, b.counter).pixels) == 12, "the up after it is no click")
+
+func test_terminating_an_app_takes_its_surfaces_out_of_the_frame():
+	var b := boot_with()
+	b.host.terminate(b.counter)
+	var frame: Dictionary = b.host.frame([])
+	check(frame.quads.map(func(q): return q.surface.owner) == [b.color], "only the color panel")
+
+func test_an_app_launched_while_running_gets_its_own_spot():
+	var b := boot_with()
+	var third = b.host.launch("counter", wasm("counter"))
+	var frame: Dictionary = b.host.frame([])
+	var centers: Array = frame.quads.map(func(q): return q.quad.center)
+	for i in centers.size():
+		for j in range(i + 1, centers.size()):
+			check(centers[i].distance_to(centers[j]) >= 0.8, "panels do not overlap")
+	var at := ray_to(frame, b.host, third, PLUS)
+	b.host.frame([ev(1, Phase.DOWN, at), ev(1, Phase.UP, at)])
+	check(digit_cells(surface_of(b.host, third).pixels) == 8, "the new counter shows 1")
+
+func boot_cube() -> Dictionary:
+	var booted := boot()
+	var host: Host = booted[0]
+	host.use_compositor("compositor", wasm("compositor"))
+	var cube = host.launch("cube", wasm("cube"), "volume-app")
+	return {"host": host, "cube": cube, "first": host.frame([]), "seen": booted[1]}
+
+func test_a_click_on_the_cubes_collider_reaches_the_cube_which_repaints_that_face():
+	var b := boot_cube()
+	var host: Host = b.host
+	check(b.first.volumes.size() == 1, "one volume placed")
+	var volume = b.first.volumes[0].volume
+	var placement: Dictionary = b.first.volumes[0].placement
+	check(volume.owner == b.cube, "the cube's")
+	var before: PackedByteArray = volume.colors
+	var at := ray(Vector3.ZERO, placement.center)
+	var down: Dictionary = host.frame([ev(1, Phase.DOWN, at)])
+	check(down.focus == volume, "the cube has focus")
+	host.frame([ev(1, Phase.UP, at)])
+	check(volume.version == 2, "the cube drew again")
+	var changed := 0
+	for i in before.size():
+		if volume.colors[i] != before[i]:
+			changed += 1
+	check(changed == 4 * 3, "four corners of one face, red green and blue: %d" % changed)
+
+func test_two_hands_on_the_cubes_plate_scale_it_by_how_far_apart_they_move():
+	var b := boot_cube()
+	var host: Host = b.host
+	var volume = b.first.volumes[0].volume
+	var placement: Dictionary = b.first.volumes[0].placement
+	var side: float = volume.size.x
+	var turn: Quaternion = placement.orientation
+	var right := turn * Vector3.RIGHT
+	var up := turn * Vector3.UP
+	var front := turn * Vector3.BACK
+	# Two spots on the rim of the plate, 1 cm under the box.
+	var out := side / 2 + 0.02
+	var spot := func(sideways: float) -> Vector3:
+		return placement.center + front * out + right * sideways - up * (side / 2 + 0.01)
+	var spots := [spot.call(0.0), spot.call(-out)]
+	var hands := [Vector3(0.2, -0.3, -0.4), Vector3(-0.2, -0.3, -0.4)]
+	host.frame([ev(1, Phase.DOWN, ray(hands[0], spots[0] - hands[0]))])
+	host.frame([ev(2, Phase.DOWN, ray(hands[1], spots[1] - hands[1]))])
+	var half: Vector3 = (spots[1] - spots[0]) / 2
+	var apart := [ray(hands[0] - half, spots[0] - hands[0]), ray(hands[1] + half, spots[1] - hands[1])]
+	var grown: Dictionary = host.frame([ev(1, Phase.MOVE, apart[0]), ev(2, Phase.MOVE, apart[1])])
+	var scale: float = grown.volumes[0].placement.scale
+	check(absf(scale - 2) < 1e-3, "scale %s" % scale)
+	host.frame([ev(1, Phase.UP, apart[0]), ev(2, Phase.UP, apart[1])])
+	check(volume.version == 1, "the cube saw no input")
+	check(host.frame([]).volumes[0].placement.scale == scale, "it keeps its size")
+
+func test_a_volume_pulled_larger_by_its_plates_corner_is_drawn_scaled_and_still_takes_clicks():
+	var b := boot_cube()
+	var host: Host = b.host
+	var volume = b.first.volumes[0].volume
+	var placement: Dictionary = b.first.volumes[0].placement
+	check(placement.scale == 1, "drawn at its own size")
+	var side: float = volume.size.x
+	var turn: Quaternion = placement.orientation
+	# The middle of the plate's rim at its front-right corner, for the cube `k` times as
+	# large. The plate lies 1 cm under the box and stays put while the box grows up from it.
+	var corner := func(k: float) -> Dictionary:
+		var out := k * side / 2 + 0.02
+		return ray(Vector3.ZERO, placement.center + turn * (Vector3(out, 0, out) - Vector3.UP * (side / 2 + 0.01)))
+	host.frame([ev(1, Phase.DOWN, corner.call(1.0))])
+	var grown: Dictionary = host.frame([ev(1, Phase.MOVE, corner.call(2.0)), ev(1, Phase.UP, corner.call(2.0))])
+	var after: Dictionary = grown.volumes[0].placement
+	check(absf(after.scale - 2) < 1e-3, "scale %s" % after.scale)
+	check(absf(after.center.y - (placement.center.y + side / 2)) < 1e-3, "it grew up from its plate")
+	check(volume.version == 1, "the cube saw no input")
+	var at := ray(Vector3.ZERO, after.center)
+	host.frame([ev(2, Phase.DOWN, at)])
+	host.frame([ev(2, Phase.UP, at)])
+	check(volume.version == 2, "a click on the larger cube reaches it")
+
+func test_a_compositor_that_traps_draws_nothing_and_the_apps_keep_running():
+	var b := boot_with()
+	var host: Host = b.host
+	# A compositor with no instance behind it fails every call, as a trapped one does.
+	host._compositor.guest = Guest.new(null, 0, null)
+	var frame: Dictionary = host.frame([])
+	check(frame.quads.is_empty(), "nothing drawn")
+	check(b.seen.faults == ["compositor"], "the compositor faulted: %s" % [b.seen.faults])
+	check(host.apps().size() == 2, "the apps run on")
