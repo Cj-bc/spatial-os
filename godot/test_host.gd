@@ -808,3 +808,85 @@ func test_a_compositor_that_traps_draws_nothing_and_the_apps_keep_running():
 	check(frame.quads.is_empty(), "nothing drawn")
 	check(b.seen.faults == ["compositor"], "the compositor faulted: %s" % [b.seen.faults])
 	check(host.apps().size() == 2, "the apps run on")
+
+# --- Input: the queue that orders a frame's input, with a grace period for lost tracking ---
+
+const InputQueue = preload("res://input_queue.gd")
+
+func phases(events: Array) -> Array:
+	return events.map(func(e): return "%d:%s" % [e.pointer_id, ["move", "down", "up", "cancel"][e.phase]])
+
+func forward() -> Dictionary:
+	return ray(Vector3.ZERO, Vector3.FORWARD)
+
+func test_the_input_queue_keeps_edge_order_then_pose_samples_and_drops_stale_ups():
+	var q := InputQueue.new()
+	q.sample(1, forward())
+	q.down(1, forward())
+	q.up(1, forward())
+	q.down(2, forward())
+	q.up(3, forward()) # never went down
+	check(phases(q.drain()) == ["1:down", "1:up", "2:down", "1:move"], "edges first, then samples")
+	q.remove(2)
+	q.up(2, forward())
+	check(phases(q.drain()) == ["2:cancel"], "removal cancels and the later up is stale")
+	check(q.drain().is_empty(), "drained")
+
+func test_a_pressed_pointer_that_loses_tracking_is_held_for_a_grace_period_then_cancelled():
+	var q := InputQueue.new()
+	q.down(1, forward())
+	q.drain()
+	q.lose(1, 1000)
+	q.expire(1000 + InputQueue.GRACE_MS - 1)
+	check(q.drain().is_empty(), "still held inside the grace period")
+	q.expire(1000 + InputQueue.GRACE_MS)
+	check(phases(q.drain()) == ["1:cancel"], "cancelled after it")
+
+func test_losing_a_pointer_again_each_frame_does_not_extend_the_grace_period():
+	var q := InputQueue.new()
+	q.down(1, forward())
+	q.drain()
+	for t in range(1000, 1000 + InputQueue.GRACE_MS, 100):
+		q.lose(1, t)
+	q.expire(1000 + InputQueue.GRACE_MS)
+	check(phases(q.drain()) == ["1:cancel"], "cancelled on time")
+
+func test_a_pointer_whose_tracking_returns_in_time_keeps_its_press():
+	var q := InputQueue.new()
+	q.down(1, forward())
+	q.drain()
+	q.lose(1, 1000)
+	q.sample(1, forward())
+	q.expire(1000 + InputQueue.GRACE_MS * 10)
+	check(phases(q.drain()) == ["1:move"], "tracked again")
+	q.up(1, forward())
+	check(phases(q.drain()) == ["1:up"], "the press survived the loss")
+
+func test_a_pointer_that_is_not_pressed_is_dropped_at_once_when_tracking_is_lost():
+	var q := InputQueue.new()
+	q.sample(1, forward())
+	q.drain()
+	q.lose(1, 1000)
+	check(phases(q.drain()) == ["1:cancel"], "dropped")
+
+func test_a_release_while_tracking_is_lost_is_delivered_and_then_the_pointer_is_forgotten():
+	var q := InputQueue.new()
+	q.down(1, forward())
+	q.lose(1, 1000)
+	q.up(1)
+	check(phases(q.drain()) == ["1:down", "1:up", "1:cancel"], "released, then forgotten")
+
+func test_removal_cancels_capture_and_the_later_stale_up_is_suppressed():
+	var b := boot_with()
+	var host: Host = b.host
+	var before: PackedByteArray = surface_of(host, b.counter).pixels
+	var q := InputQueue.new()
+	var at := ray_to(b.first, host, b.counter, PLUS)
+	q.down(1, at)
+	host.frame(q.drain())
+	check(surface_of(host, b.counter).pixels != before, "the button shows pressed")
+	q.remove(1)
+	host.frame(q.drain())
+	q.up(1, at)
+	host.frame(q.drain())
+	check(surface_of(host, b.counter).pixels == before, "no click, button released")
