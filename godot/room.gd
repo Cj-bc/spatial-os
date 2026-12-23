@@ -8,6 +8,18 @@ const KINDS := {"wall": 0, "floor": 1, "ceiling": 2}
 const WALL := 0
 const OTHER := 3
 
+enum SurfaceKind { UNSUPPORTED, WALL, LEVEL }
+
+## Whether a surface can hold a panel (a wall) or a volume (a wall or a level
+## surface), for the WebXR plane counts.
+static func surface_kind(normal: Vector3, label: String) -> SurfaceKind:
+	var vertical := absf(normal.y)
+	if vertical < 0.31 and label in ["wall", ""]:
+		return SurfaceKind.WALL
+	if vertical > 0.95 and label in ["", "table", "floor", "desk"]:
+		return SurfaceKind.LEVEL
+	return SurfaceKind.UNSUPPORTED
+
 ## A plane with `id` for the polygon's bounding rectangle, with width along the
 ## pose's x and height along its -z, so it faces along the normal. `pose` is in
 ## the compositor's reference space. The kind comes from the label; an unlabelled

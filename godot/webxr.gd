@@ -89,10 +89,9 @@ func _started():
 	plane_status = ""
 	if xr.session_mode == "immersive-ar":
 		depth_bridge = origin.room_source
-	var pointer = origin.mouse.get_node("Pointer")
-	origin.mouse.button_released.emit("trigger_click")
-	pointer.enabled = false
-	pointer.visible = false
+	# The mouse leaves the session; a press it held is cancelled.
+	origin.mouse_at = null
+	origin.input.remove(origin.MOUSE)
 	origin.get_node("Camera").make_current()
 	get_viewport().use_xr = true
 	origin._set_room_visible(xr.session_mode == "immersive-ar")
@@ -101,10 +100,10 @@ func _started():
 	for side in ["left", "right"]:
 		var input := preload("res://input.gd").new()
 		origin.add_child(input)
+		# WebXR has no OpenXR interaction profile. Feed the same input from
+		# the browser's live input sources and select events instead.
+		input.web = true
 		input.setup(origin, side, sides.size() + 1)
-		# WebXR has no OpenXR interaction profile. Feed the same capture
-		# state machine from the browser's live input sources instead.
-		input.set_process(false)
 		sides.append(input)
 		input.wrist_tracker = "/user/hand_tracker/" + side
 		var hand := preload("res://web_hand.gd").new(side)
@@ -145,21 +144,20 @@ func _process(delta):
 		if tracked != hands[id].visible:
 			# A hand and controller can swap without a single inactive frame.
 			# Cancel any previous grab before reusing that side's pointer.
-			input.update_source(null, false)
+			origin.input.remove(input.id)
+			input.web_down = false
 			print("Spatial OS: hand joints ", input.touch.tracker, " ", tracked)
 		if tracked:
 			hands[id].update_hand(tracker)
 		else:
 			hands[id].hide()
-		if live:
-			if not input.active:
-				input.update_source(input.touch, false)
-		else:
-			input.update_source(null, false)
+		input.web_live = live
+		if not live:
+			input.web_down = false
 
 func _select(id: int, down: bool):
-	if id >= 0 and id < sides.size() and sides[id].active:
-		sides[id].update_source(sides[id].touch, down)
+	if id >= 0 and id < sides.size() and sides[id].web_live:
+		sides[id].web_down = down
 
 func _ended():
 	set_process(false)
@@ -168,7 +166,7 @@ func _ended():
 	origin.web_planes.clear()
 	_set_depth(null)
 	for input in sides:
-		input.update_source(null, false)
+		origin.input.remove(input.id)
 		input.touch.queue_free()
 		input.queue_free()
 	sides.clear()
@@ -183,9 +181,6 @@ func _ended():
 	origin._set_room_visible(false)
 	origin.desktop_camera.make_current()
 	origin.workspace.transform = Transform3D.IDENTITY
-	var pointer = origin.mouse.get_node("Pointer")
-	pointer.enabled = true
-	pointer.visible = true
 	status.text = plane_status.replace(" | ", "\n")
 	bar.show()
 	print("Spatial OS: WebXR ended")

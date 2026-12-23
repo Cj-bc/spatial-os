@@ -59,8 +59,8 @@
     }
     getDepthInformation(eye) {
       if (ticks >= 40) {
-        // Move the wall through the fade band at the red panel (~1.55 m).
-        const distances = [1.358, 1.380, 1.400, 1.422, 1.443, 1.464];
+        // Move the wall through the fade band at the red panel, 2.0145 m deep where it is sampled.
+        const distances = [1.786, 1.811, 1.836, 1.861, 1.886, 1.911];
         const projection = view.projectionMatrix.slice();
         projection[14] = -0.401 * distances[Math.min(5, Math.floor((ticks - 40) / 2))];
         return { texture: this.texture, imageIndex: 0, textureType: "texture-array", projectionMatrix: projection };
@@ -68,7 +68,7 @@
       if (ticks >= 30) {
         // Test spatial and distance falloff independently, one per eye.
         const projection = view.projectionMatrix.slice();
-        if (eye === eyes[1]) projection[14] = -0.57343; // 1.43 m at sample 204/255
+        if (eye === eyes[1]) projection[14] = -0.74833; // 1.866 m at sample 204/255
         return { texture: this.texture, imageIndex: eye === eyes[0] ? 2 : 0,
           textureType: "texture-array", projectionMatrix: projection };
       }

@@ -1,21 +1,27 @@
 extends XROrigin3D
 
-const App = preload("res://app.gd")
-const Handle = preload("res://handle.gd")
+# The scene around the host. The workspace node is the compositor's reference
+# space: every frame the controllers, hands and mouse become rays there, the
+# room's surfaces become planes, and the stage draws what the compositor returns.
+
 const SideInput = preload("res://input.gd")
 const Host = preload("res://host.gd")
+const Stage = preload("res://stage.gd")
+const InputQueue = preload("res://input_queue.gd")
+const Room = preload("res://room.gd")
 ## The bundled apps and the world each is launched for.
 const BUNDLED := {"counter": "app", "color": "app", "clock": "timed-volume-app", "cube": "volume-app"}
-const LAYOUT := {
-	"counter": Vector3(-0.34, 0.12, -1.55),
-	"color": Vector3(0.34, 0.12, -1.55),
-	"clock": Vector3(-0.32, -0.39, -1.40),
-	"cube": Vector3(0.32, -0.42, -1.44),
-}
+## The desktop mouse's pointer ID. XR sides use 1 and 2.
+const MOUSE := 3
 var host := Host.new()
-## Views of the registry's surfaces and volumes, by ID.
-var views := {}
-var mouse: XRController3D
+var input := InputQueue.new()
+var stage := Stage.new()
+## Milliseconds on a clock that never goes back. Tests replace it.
+var now_ms: Callable = func() -> float: return Time.get_ticks_msec()
+## The room's surfaces this frame. Tests replace it.
+var planes_source: Callable = room_planes
+## Where the mouse is over the window, or null when it is not.
+var mouse_at = null
 var desktop_camera: Camera3D
 var workspace := Node3D.new()
 var passthrough
@@ -27,10 +33,16 @@ var scene_allowed := false
 var scene_manager
 var room_source
 var web_planes := []
+# Plane IDs stay the same while the backend tracks the same surface, and are
+# not reused.
+var _plane_ids := {}
+var _next_plane_id := 1
 
 func _ready():
 	set_process(false)
 	add_child(workspace)
+	stage.name = "Stage"
+	workspace.add_child(stage)
 	var xr := XRServer.find_interface("OpenXR")
 	if xr and xr.is_initialized():
 		get_viewport().use_xr = true
@@ -48,68 +60,59 @@ func _ready():
 		desktop_camera.environment = $Camera.environment
 		add_child(desktop_camera)
 		desktop_camera.make_current()
-		# The WebXR right-hand tracker can appear while the page is open.
-		mouse = SideInput.make_controller(self, "mouse", "aim", 2)
-		var pointer = mouse.get_node("Pointer")
-		pointer.active_button_action = "trigger_click"
-		pointer.show_laser = XRToolsFunctionPointer.LaserShow.HIDE
-		pointer.enabled = true
-		pointer.visible = true
 		if OS.has_feature("web"):
 			add_child(preload("res://webxr.gd").new())
 	host.fault.connect(func(who, problem): push_warning("Spatial OS: %s stopped: %s" % [who, problem]))
+	var refused = host.use_compositor("compositor", FileAccess.get_file_as_bytes("res://apps/compositor.wasm"))
+	if refused:
+		push_error("Could not start " + refused)
 	for app in BUNDLED:
 		var owner = host.launch(app, FileAccess.get_file_as_bytes("res://apps/%s.wasm" % app), BUNDLED[app])
 		if owner is String:
 			push_error("Could not launch " + owner)
 	_frame()
-	for body in views.values():
-		# The clock deliberately has no collider. Its handle is a separate XR target.
-		if body.display.mesh and (body.shape.shape or body.name == "clock"):
-			print("Spatial OS: %s ready" % body.name)
-	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, workspace.get_child_count()])
+	for app in host.apps():
+		var drawn: Array = host.registry.owned_by(app.owner) + host.registry.volumes_owned_by(app.owner)
+		if drawn.any(func(r): return r.version > 0):
+			print("Spatial OS: %s ready" % app.name)
+	print("Spatial OS: OpenXR=%s, apps=%s" % [get_viewport().use_xr, host.apps().size()])
 	get_tree().process_frame.connect(_frame)
 
-# The start of every frame: lifecycle changes and ticks, then one view per
-# surface and volume the apps hold.
+# The start of every frame: input, then the host's frame, then drawing it.
 func _frame():
-	host.begin_frame()
-	var held := {}
-	for surface in host.registry.surfaces():
-		held[surface.id] = surface.owner
-	for volume in host.registry.volumes():
-		held[volume.id] = volume.owner
-	for id in views.keys():
-		if not held.has(id):
-			views[id].queue_free()
-			views.erase(id)
-	for id in held:
-		if views.has(id):
-			views[id].refresh()
-		else:
-			_show(id, held[id])
+	var now: float = now_ms.call()
+	input.expire(now)
+	for side in get_tree().get_nodes_in_group("spatial_inputs"):
+		side.poll(input, now, reference_ray)
+	if mouse_at != null and desktop_camera and not get_viewport().use_xr:
+		input.sample(MOUSE, _mouse_ray(mouse_at))
+	stage.draw(host.frame(input.drain(), _planes(), {"time": now}))
 
-func _show(id: int, owner: int):
-	var app_name := "app"
-	for app in host.apps():
-		if app.owner == owner:
-			app_name = app.name
-	var body := App.new()
-	body.name = app_name if not workspace.has_node(app_name) else "%s-%d" % [app_name, id]
-	workspace.add_child(body)
-	# Until the compositor places them, later views line up above the bundled four.
-	body.position = LAYOUT.get(String(body.name), Vector3(0.6 * (views.size() - 4), 0.62, -1.5))
-	body.rotation.y = atan2(-body.position.x, -body.position.z)
-	if host.registry.has_surface(id):
-		body.show_surface(host, id)
-	else:
-		body.show_volume(host, id)
-	var handle := Handle.new()
-	handle.name = "Handle"
-	handle.room_planes = room_planes
-	body.add_child(handle)
-	views[id] = body
+## A pose's -Z as a ray in the compositor's reference space.
+func reference_ray(pose: Transform3D) -> Dictionary:
+	var local := workspace.global_transform.affine_inverse() * pose
+	return {"origin": local.origin, "direction": (-local.basis.z).normalized()}
 
+func _mouse_ray(at: Vector2) -> Dictionary:
+	var to_reference := workspace.global_transform.affine_inverse()
+	return {"origin": to_reference * desktop_camera.project_ray_origin(at),
+			"direction": (to_reference.basis * desktop_camera.project_ray_normal(at)).normalized()}
+
+func _planes() -> Array:
+	var to_reference := workspace.global_transform.affine_inverse()
+	var planes := []
+	var seen := {}
+	for surface in planes_source.call():
+		var key = surface.get("key", planes.size())
+		if not _plane_ids.has(key):
+			_plane_ids[key] = _next_plane_id
+			_next_plane_id += 1
+		seen[key] = true
+		planes.append(Room.plane(_plane_ids[key], to_reference * surface.pose, surface.polygon, surface.label))
+	for key in _plane_ids.keys():
+		if not seen.has(key):
+			_plane_ids.erase(key)
+	return planes
 func _start_passthrough(xr: XRInterface):
 	# The Quest compositor supplies the room behind the projection layer.
 	# Keep the desktop project loadable without the Android vendor addon.
@@ -200,26 +203,30 @@ func _controller(side: String, id: int):
 	)
 
 func _unhandled_input(event):
-	if not mouse or get_viewport().use_xr:
+	if not desktop_camera or get_viewport().use_xr:
 		return
-	# Simulate the aim pose and trigger only. XR Tools owns picking on both paths.
 	if event is InputEventMouseMotion or event is InputEventMouseButton:
-		var origin := desktop_camera.project_ray_origin(event.position)
-		mouse.look_at_from_position(origin, origin + desktop_camera.project_ray_normal(event.position))
+		mouse_at = event.position
 	if event is InputEventMouseButton and event.button_index == MOUSE_BUTTON_LEFT:
 		if event.pressed:
-			mouse.button_pressed.emit("trigger_click")
+			input.down(MOUSE, _mouse_ray(event.position))
 		else:
-			mouse.button_released.emit("trigger_click")
+			input.up(MOUSE, _mouse_ray(event.position))
 
-# Only collect tracked surfaces during a move. Plane polygons use local X/Z.
+func _notification(what):
+	if what == NOTIFICATION_WM_MOUSE_EXIT:
+		mouse_at = null
+		input.remove(MOUSE)
+
+# Tracked surfaces in global coordinates, each with a key that stays the same
+# while it is tracked. Plane polygons use local X/Z.
 func room_planes() -> Array:
 	var result := []
 	if scene_manager and scene_allowed and get_viewport().transparent_bg:
 		for surface in get_tree().get_nodes_in_group("room_surfaces"):
 			var anchor := surface.get_parent() as XRAnchor3D
 			if anchor and anchor.get_has_tracking_data():
-				result.append(surface.plane())
+				result.append(surface.plane().merged({"key": surface.get_instance_id()}))
 	result.append_array(web_planes)
 	return result
 
@@ -243,14 +250,14 @@ func refresh_web_planes() -> String:
 			var point = points[j]
 			polygon.append(Vector2(point.x, point.z))
 		var label: String = p.label
-		match Handle.surface_kind(pose.basis.y, label):
-			Handle.SurfaceKind.WALL:
+		match Room.surface_kind(pose.basis.y, label):
+			Room.SurfaceKind.WALL:
 				walls += 1
-			Handle.SurfaceKind.LEVEL:
+			Room.SurfaceKind.LEVEL:
 				levels += 1
 			_:
 				continue
-		web_planes.append({"pose": pose, "polygon": polygon, "label": label})
+		web_planes.append({"pose": pose, "polygon": polygon, "label": label, "key": "web%d" % i})
 	if room_source.planeIssue:
 		return "WebXR planes: " + str(room_source.planeIssue) + " | " + features
 	return "WebXR planes: walls=%d, level=%d | %s" % [walls, levels, features]
