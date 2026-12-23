@@ -890,3 +890,40 @@ func test_removal_cancels_capture_and_the_later_stale_up_is_suppressed():
 	q.up(1, at)
 	host.frame(q.drain())
 	check(surface_of(host, b.counter).pixels == before, "no click, button released")
+
+# --- Room planes as the compositor's WIT planes ---
+
+const Room = preload("res://room.gd")
+
+func rect(x0: float, x1: float, z0: float, z1: float) -> PackedVector2Array:
+	return PackedVector2Array([Vector2(x0, z0), Vector2(x1, z0), Vector2(x1, z1), Vector2(x0, z1)])
+
+func test_a_room_wall_becomes_a_plane_centered_on_its_polygon_facing_along_its_normal():
+	# A wall 3 m ahead whose normal (its own +Y) points back at the viewer.
+	var pose := Transform3D(Basis(Vector3.RIGHT, Vector3.BACK, Vector3.DOWN), Vector3(0, 1, -3))
+	# Off-center along its own z, which runs downward here.
+	var p := Room.plane(7, pose, rect(-2, 2, -1, 2), "wall")
+	check(p.id == 7 and p.kind == SpatialCompositor.PlaneKind.WALL, "a wall")
+	check(p.center.is_equal_approx(Vector3(0, 0.5, -3)), "center %s" % p.center)
+	check(is_equal_approx(p.width, 4) and is_equal_approx(p.height, 3), "%s x %s" % [p.width, p.height])
+	check((p.orientation * Vector3.BACK).is_equal_approx(Vector3.BACK), "it faces along the normal")
+	check((p.orientation * Vector3.RIGHT).is_equal_approx(Vector3.RIGHT), "width along the plane's x")
+	check(is_equal_approx(p.orientation.length(), 1), "a unit quaternion")
+
+func test_a_room_floor_faces_up():
+	var pose := Transform3D(Basis.IDENTITY, Vector3(0, -1.5, 0))
+	var p := Room.plane(1, pose, rect(-1, 1, -2, 2), "floor")
+	check(p.kind == SpatialCompositor.PlaneKind.FLOOR, "a floor")
+	check((p.orientation * Vector3.BACK).is_equal_approx(Vector3.UP), "facing up")
+	check(is_equal_approx(p.width, 2) and is_equal_approx(p.height, 4), "%s x %s" % [p.width, p.height])
+
+func test_room_plane_kinds_come_from_the_label_or_failing_that_from_the_normal():
+	var level := Transform3D.IDENTITY
+	var upright := Transform3D(Basis(Vector3.RIGHT, Vector3.BACK, Vector3.DOWN), Vector3.ZERO)
+	var kind := func(pose, label): return Room.plane(1, pose, rect(0, 1, 0, 1), label).kind
+	check(kind.call(upright, "wall") == SpatialCompositor.PlaneKind.WALL, "wall")
+	check(kind.call(level, "ceiling") == SpatialCompositor.PlaneKind.CEILING, "ceiling")
+	check(kind.call(level, "table") == SpatialCompositor.PlaneKind.OTHER, "a table is a level surface, not a floor")
+	check(kind.call(upright, "door") == SpatialCompositor.PlaneKind.OTHER, "a labelled door is not a wall")
+	check(kind.call(upright, "") == SpatialCompositor.PlaneKind.WALL, "an unlabelled upright plane")
+	check(kind.call(level, "") == SpatialCompositor.PlaneKind.OTHER, "an unlabelled level plane")
