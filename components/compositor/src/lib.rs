@@ -145,12 +145,6 @@ const CORNER_LIFT: f32 = 0.002;
 const MAX_DISTANCE: f32 = 6.0;
 const MIN_DISTANCE: f32 = 0.5;
 
-/// A drag is amplified so a small movement of the hand goes a long way. Turning the ray
-/// swings the grabbed point by ANGLE_GAIN times the angle; moving the hand along the ray
-/// changes the grabbed point's distance by DEPTH_GAIN times that movement.
-const ANGLE_GAIN: f32 = 1.5;
-const DEPTH_GAIN: f32 = 4.0;
-
 /// A panel stuck to a wall sits this far in front of it, so the two do not fight for depth.
 const WALL_GAP: f32 = 0.01;
 
@@ -322,47 +316,11 @@ fn snap_volume(planes: &[Plane], c: Vec3, size: Vec3) -> Option<Plane> {
         .min_by(|a, b| hold_gap(a, c, size).total_cmp(&hold_gap(b, c, size)))
 }
 
-/// `d0` turned toward `d1` by ANGLE_GAIN times the angle between them, in the plane of the
-/// two, and no further than straight back. Directions are unit vectors.
-fn swing(d0: Vec3, d1: Vec3) -> Vec3 {
-    let angle = dot(d0, d1).clamp(-1.0, 1.0).acos();
-    // The part of d1 that is perpendicular to d0 says which way to turn.
-    let Some(side) = normalize(sub(d1, scale(d0, dot(d0, d1)))) else {
-        return d1;
-    };
-    let a = (angle * ANGLE_GAIN).min(std::f32::consts::PI);
-    add(scale(d0, a.cos()), scale(side, a.sin()))
-}
-
-/// The grabbed point's distance from the hand after the hand moves from `last` to `ray`.
-/// Only movement along the ray counts, taken frame by frame along the direction halfway
-/// between the two rays. A hand ray points from the shoulder through the hand, so an arm
-/// swinging about the shoulder moves the hand across the ray, and that does not push or
-/// pull. The distance stays within reach, so a push past the limit does not wind up.
-fn pushed(range: f32, last: &Ray, ray: &Ray) -> f32 {
-    let Some(mid) = normalize(last.direction)
-        .zip(normalize(ray.direction))
-        .and_then(|(a, b)| normalize(add(a, b)))
-    else {
-        return range;
-    };
-    let push = dot(sub(ray.origin, last.origin), mid);
-    (range + DEPTH_GAIN * push).clamp(0.0, MAX_DISTANCE)
-}
-
-/// Where the grabbed point is, `range` along the grab direction swung by the turn from
-/// `grab` to `ray`, from where the hand now is. `None` if the ray has no direction.
-fn drag_point(grab: &Ray, range: f32, ray: &Ray) -> Option<Vec3> {
-    let d0 = normalize(grab.direction)?;
-    let d1 = normalize(ray.direction)?;
-    let dir = swing(d0, d1);
-    Some(at(
-        &Ray {
-            origin: ray.origin,
-            direction: dir,
-        },
-        range,
-    ))
+/// Where the grabbed point is: `range` along `ray`, as far from the hand as when it was
+/// grabbed. `None` if the ray has no direction.
+fn drag_point(range: f32, ray: &Ray) -> Option<Vec3> {
+    let d = normalize(ray.direction)?;
+    Some(add(ray.origin, scale(d, range)))
 }
 
 /// Keeps a dragged panel's center within reach of the origin, along its own direction.
@@ -1082,12 +1040,8 @@ enum Grip {
     Dragging {
         id: u32,
         offset: Vec3,
-        /// The ray the handle was grabbed with; turns are measured from its direction.
-        grab: Ray,
-        /// How far the grabbed point is from the hand now, and the ray it was last
-        /// updated with; pushes and pulls are added up frame by frame.
+        /// How far along the ray the grabbed point was when grabbed. It stays there.
         range: f32,
-        last: Ray,
         /// The wall the panel would stick to, or the level surface the volume would
         /// rest on, if released now.
         snap: Option<Plane>,
@@ -1134,7 +1088,7 @@ impl Grip {
     /// Where a pointer holding a handle with this grip holds it, given its ray now.
     fn handle_point(self, ray: &Ray) -> Option<Vec3> {
         match self {
-            Grip::Dragging { grab, range, .. } => drag_point(&grab, range, ray),
+            Grip::Dragging { range, .. } => drag_point(range, ray),
             Grip::Resizing { pivot, normal, .. } => plane_point(pivot, normal, ray),
             Grip::Pinching { range, .. } => Some(at(ray, range)),
             _ => None,
@@ -1415,9 +1369,7 @@ impl State {
                     self.pointers.get_mut(&pid).expect("listed above").grip = Grip::Dragging {
                         id,
                         offset: sub(point, v.center),
-                        grab: ray,
                         range: len(sub(point, ray.origin)),
-                        last: ray,
                         snap: None,
                     };
                 }
@@ -1696,9 +1648,7 @@ impl State {
                             pointer.grip = Grip::Dragging {
                                 id: held,
                                 offset: sub(point, center),
-                                grab: *ray,
                                 range: len(sub(point, ray.origin)),
-                                last: *ray,
                                 snap: None,
                             };
                             self.focus = Some(held);
@@ -1750,9 +1700,7 @@ impl State {
                     Grip::Dragging {
                         id: held,
                         offset,
-                        grab,
                         range,
-                        last,
                         snap,
                     },
                 ) => {
@@ -1780,12 +1728,8 @@ impl State {
                             self.placements.insert(held, on);
                         }
                     } else if let Some(ray) = &ev.target_ray
-                        && let range = pushed(range, &last, ray)
-                        && let Some(point) = drag_point(&grab, range, ray)
+                        && let Some(point) = drag_point(range, ray)
                     {
-                        // Push beyond reach is dropped rather than kept, so pulling back
-                        // takes effect at once.
-                        let range = (range - (len(point) - MAX_DISTANCE).max(0.0)).max(0.0);
                         let center = sub(point, offset);
                         let mut snap = snap;
                         if !(center.x.is_finite() && center.y.is_finite() && center.z.is_finite()) {
@@ -1838,9 +1782,7 @@ impl State {
                         pointer.grip = Grip::Dragging {
                             id: held,
                             offset,
-                            grab,
                             range,
-                            last: *ray,
                             snap,
                         };
                     }
@@ -3178,18 +3120,6 @@ mod tests {
         drag_panel_one(grab, shifted(grab, 0.5, 0.25))
     }
 
-    /// `d0` turned toward `d1` by ANGLE_GAIN times the angle between them, in the plane of
-    /// the two (Rodrigues' rotation about their normal), and no further than straight back.
-    fn swung(d0: Vec3, d1: Vec3) -> Vec3 {
-        let angle = dot(d0, d1).clamp(-1.0, 1.0).acos();
-        let axis = normalize(cross(d0, d1)).unwrap();
-        let a = (angle * ANGLE_GAIN).min(std::f32::consts::PI);
-        add(
-            add(scale(d0, a.cos()), scale(cross(axis, d0), a.sin())),
-            scale(axis, dot(axis, d0) * (1.0 - a.cos())),
-        )
-    }
-
     /// A hand at `hand` aiming at the handle of panel 1.
     fn aim_from(hand: Vec3) -> Ray {
         let (c, _, _) = handle_rect(&layout(&surfaces())[0]);
@@ -3252,64 +3182,32 @@ mod tests {
     }
 
     #[test]
-    fn a_push_far_past_reach_does_not_wind_up() {
-        // Pushing well beyond the furthest a panel can go and then pulling back a little
-        // brings the panel in at once; it does not first have to unwind the extra push.
+    fn a_hand_carried_far_out_leaves_the_panel_at_the_limit_of_reach() {
         let grab = aim_from(v3(0.0, 0.0, -0.4));
         let along = normalize(grab.direction).unwrap();
-        let mut st = State::default();
-        st.frame(surfaces(), vec![ev(1, PointerPhase::Down, Some(grab))]);
-        let mv = |st: &mut State, by: f32| {
-            let r = st.frame(
-                surfaces(),
-                vec![ev(
-                    1,
-                    PointerPhase::Move,
-                    Some(hand_moved(&grab, scale(along, by))),
-                )],
-            );
-            len(center_of(&r, 1))
-        };
-        let far = mv(&mut st, 2.0);
-        assert!(
-            (far - MAX_DISTANCE).abs() < 1e-3,
-            "pushed to the limit: {far}"
-        );
-        let pulled = mv(&mut st, 1.9);
-        assert!(pulled < far - 0.2, "{pulled} vs {far}");
+        let d = drag_panel_one(grab, hand_moved(&grab, scale(along, 5.0)));
+        let far = len(center_of(&d.after, 1));
+        assert!((far - MAX_DISTANCE).abs() < 1e-3, "{far}");
     }
 
     #[test]
-    fn a_wide_swing_never_turns_the_grabbed_point_back_past_straight_behind() {
-        let d0 = v3(0.0, 0.0, -1.0);
-        let d1 = normalize(v3(1.0, 0.0, 0.2)).unwrap();
-        // A hundred degrees or so of ray turns the point by 1.5 times that: past the side.
-        let a = swung(d0, d1);
-        assert!(a.x > 0.0 && a.z > 0.0, "{:?}", dbg3(a));
-        let grab = Ray {
-            origin: v3(0.0, 0.0, 0.0),
-            direction: d0,
-        };
-        let to = Ray {
-            origin: v3(0.0, 0.0, 0.0),
-            direction: d1,
-        };
-        let got = normalize(drag_point(&grab, 3.0, &to).unwrap()).unwrap();
-        assert!(near(got, a), "{:?} vs {:?}", dbg3(got), dbg3(a));
-    }
-
-    #[test]
-    fn a_drag_swings_the_grabbed_point_further_than_the_ray_turns() {
+    fn a_turned_ray_carries_the_grabbed_point_along_it_at_the_distance_it_was_grabbed() {
         let d = a_drag();
         let p = add(quad_of(&d.after, 1).center, d.offset);
-        let d0 = normalize(ray_to_handle(1, 0.1).direction).unwrap();
-        let d1 = normalize(d.to.direction).unwrap();
-        let want = swung(d0, d1);
-        assert!(
-            near(normalize(p).unwrap(), want),
-            "grabbed point {:?}",
-            dbg3(p)
-        );
+        let grab = ray_to_handle(1, 0.1);
+        let range = len(sub(grabbed_point(&d.before, &grab), grab.origin));
+        let want = at(&d.to, range);
+        assert!(near(p, want), "{:?} vs {:?}", dbg3(p), dbg3(want));
+    }
+
+    #[test]
+    fn moving_the_hand_along_the_ray_carries_the_panel_without_changing_its_distance() {
+        let grab = aim_from(v3(0.0, 0.0, -0.4));
+        let along = normalize(grab.direction).unwrap();
+        for by in [0.3, -0.3] {
+            let (got, range) = range_after(grab, &[hand_moved(&grab, scale(along, by))]);
+            assert!((got - range).abs() < 1e-3, "moved {by}: {got} vs {range}");
+        }
     }
 
     #[test]
@@ -3325,27 +3223,6 @@ mod tests {
             origin: add(grab.origin, by),
             direction: grab.direction,
         }
-    }
-
-    #[test]
-    fn pushing_the_hand_along_the_ray_sends_the_panel_further_away() {
-        let grab = ray_to_handle(1, 0.0);
-        let along = normalize(grab.direction).unwrap();
-        let push = 0.2;
-        let d = drag_panel_one(grab, hand_moved(&grab, scale(along, push)));
-        let p = add(quad_of(&d.after, 1).center, d.offset);
-        // The grabbed point is where the hand now is, plus the range grown by the gain.
-        let want = push + DEPTH_GAIN * push + d.range;
-        assert!((len(p) - want).abs() < 1e-3, "{} vs {}", len(p), want);
-    }
-
-    #[test]
-    fn pulling_the_hand_back_toward_the_body_brings_the_panel_closer() {
-        let grab = aim_from(v3(0.0, 0.0, -0.4));
-        let along = normalize(grab.direction).unwrap();
-        let (got, range) = range_after(grab, &[hand_moved(&grab, scale(along, -0.3))]);
-        let want = range - DEPTH_GAIN * 0.3;
-        assert!((got - want).abs() < 1e-3, "{got} vs {want}");
     }
 
     #[test]
@@ -3625,17 +3502,10 @@ mod tests {
                 ev(2, PointerPhase::Move, Some(t2)),
             ],
         );
-        for (id, o, g, t) in [(1, o1, g1, t1), (2, o2, g2, t2)] {
+        for (id, q, o, g, t) in [(1, &q1, o1, g1, t1), (2, &q2, o2, g2, t2)] {
             let p = add(center_of(&r, id), o);
-            let (d0, d1) = (
-                normalize(g.direction).unwrap(),
-                normalize(t.direction).unwrap(),
-            );
-            let want = swung(d0, d1);
-            assert!(
-                near(normalize(p).unwrap(), want),
-                "panel {id} follows its own pointer"
-            );
+            let want = at(&t, len(sub(grabbed_point(q, &g), g.origin)));
+            assert!(near(p, want), "panel {id} follows its own pointer");
         }
     }
 
@@ -3959,7 +3829,7 @@ mod tests {
             dbg3(q.center)
         );
         assert!(
-            q.center.x > -0.2 && q.center.y > 0.25,
+            q.center.x > -0.3 && q.center.y > 0.25,
             "it moved: {:?}",
             dbg3(q.center)
         );
@@ -3973,8 +3843,8 @@ mod tests {
     #[test]
     fn pulling_a_stuck_panel_a_little_keeps_it_on_the_wall() {
         let (mut st, _) = stuck_state();
-        // The panel is pulled in by DEPTH_GAIN + 1 times the hand's movement: 2 cm here.
-        let (q, _) = drag_stuck(&mut st, pulled(0.004));
+        // 2 cm off: within DETACH_DISTANCE.
+        let (q, _) = drag_stuck(&mut st, pulled(0.02));
         assert!(
             (q.center.z - (-3.0 + WALL_GAP)).abs() < 1e-4,
             "{:?}",
@@ -3986,7 +3856,7 @@ mod tests {
     fn a_panel_pulled_just_off_its_wall_comes_free_but_offers_to_stick_again() {
         let (mut st, _) = stuck_state();
         // 10 cm off: past DETACH_DISTANCE, within SNAP_DISTANCE.
-        let (q, r) = drag_stuck(&mut st, pulled(0.02));
+        let (q, r) = drag_stuck(&mut st, pulled(0.1));
         assert!(
             q.center.z > -2.95,
             "came off the wall: {:?}",
@@ -4012,7 +3882,7 @@ mod tests {
     #[test]
     fn pulling_a_stuck_panel_well_away_unsticks_it() {
         let (mut st, _) = stuck_state();
-        let (q, _) = drag_stuck(&mut st, pulled(0.1));
+        let (q, _) = drag_stuck(&mut st, pulled(0.5));
         assert!(q.center.z > -2.7, "came off the wall: {:?}", dbg3(q.center));
         let b = basis_of(&q.orientation);
         assert!(
@@ -5045,8 +4915,9 @@ mod volume_tests {
     fn dragging_a_hung_volume_slides_it_along_the_wall() {
         let (mut st, _) = mounted_state();
         let (v, r) = drag_resting(&mut st, |g| Ray {
-            // A drag swings the volume about the hand, which also moves it along the ray:
-            // keep the move short enough to stay within DETACH_DISTANCE.
+            // Turning the ray carries the volume on an arc about the hand, which also
+            // moves it off the wall: keep the turn small enough to stay within
+            // DETACH_DISTANCE.
             direction: add(g.direction, v3(0.0, 0.04, 0.0)),
             ..g
         });
@@ -5066,7 +4937,7 @@ mod volume_tests {
         let (mut st, _) = mounted_state();
         // Pull it in toward the viewer by moving the hand back along the ray.
         let (v, _) = drag_resting(&mut st, |g| Ray {
-            origin: sub(g.origin, scale(g.direction, 0.3 / len(g.direction))),
+            origin: sub(g.origin, scale(g.direction, 0.5 / len(g.direction))),
             ..g
         });
         assert!(
