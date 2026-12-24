@@ -25,3 +25,12 @@ node_modules/
 
 # Verification runs (.claude/skills/verify-spatial-os)
 .verify/
+
+# Godot native host
+/godot/.godot/
+/godot/addons/
+/godot/apps/
+/godot/bin/
+/godot/openxr_action_map.tres
+/godot/android/
+/godot/test_apps/

@@ -34,4 +34,4 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 - [App launcher](./app-launcher.md) covers adding and closing apps from the side panel.
 - [Compositor swap](./compositor-swap.md) covers switching compositors while apps keep running.
 
-Not covered on the desktop (Quest 3 only, by hand): Enter VR, controller and hand-pinch input, passthrough, snapping to Space Setup walls, drag gains along the ray, tracking-loss grace.
+Not covered on the desktop (Quest 3 only, by hand): Enter VR, controller and hand-pinch input, passthrough, snapping to Space Setup walls, moving the hand while dragging, tracking-loss grace.

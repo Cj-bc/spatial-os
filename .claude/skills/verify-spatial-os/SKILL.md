@@ -114,8 +114,8 @@ is the same executable.
 
 ## Out of scope
 
-WebXR (Enter VR, controllers, hand pinch, passthrough, wall snapping from Space Setup planes, drag
-gains along the ray) needs a Quest 3 and is checked by hand; see the README's verification table.
+WebXR (Enter VR, controllers, hand pinch, passthrough, wall snapping from Space Setup planes, moving
+the hand while dragging) needs a Quest 3 and is checked by hand; see the README's verification table.
 Headless Edge reports no XR, so the Enter VR button stays hidden here. Rendering uses SwiftShader, so
 colour and geometry are right but frame rate means nothing.
 

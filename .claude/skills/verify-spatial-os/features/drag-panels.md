@@ -24,5 +24,5 @@ Preconditions: baseline.
 ## Gotchas
 
 - The grab point is 2 cm above the panel's top edge, which is inside the frame. If the side panel (HTML, top-left) covers that point, the press hits the HTML and nothing drags: the counter's top strip is partly under it in the default layout, so drag the counter by a larger move from a visible strip or close the overlap by testing on another panel.
-- Desktop mouse rays all start at the origin, so the "push/pull along the ray" depth gain is never exercised here; that is Quest-only.
+- Desktop mouse rays all start at the origin, so a hand moving while it drags (which carries the panel with it) is never exercised here; that is Quest-only.
 - `drag-panel` moves in 10 steps with a frame between each. A single big jump also works but is less like a user.

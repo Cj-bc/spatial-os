@@ -1,0 +1,70 @@
+[gd_resource type="OpenXRActionMap" format=3]
+
+[sub_resource type="OpenXRAction" id="aim_pose"]
+resource_name = "aim_pose"
+localized_name = "aim pose"
+action_type = 3
+toplevel_paths = PackedStringArray("/user/hand/left", "/user/hand/right")
+
+[sub_resource type="OpenXRAction" id="trigger_click"]
+resource_name = "trigger_click"
+localized_name = "trigger click"
+action_type = 0
+toplevel_paths = PackedStringArray("/user/hand/left", "/user/hand/right")
+
+[sub_resource type="OpenXRAction" id="default_pose"]
+resource_name = "default_pose"
+localized_name = "default pose"
+action_type = 3
+toplevel_paths = PackedStringArray("/user/hand/left", "/user/hand/right")
+
+[sub_resource type="OpenXRAction" id="ax_button"]
+resource_name = "ax_button"
+localized_name = "ax button"
+action_type = 0
+toplevel_paths = PackedStringArray("/user/hand/left", "/user/hand/right")
+
+[sub_resource type="OpenXRActionSet" id="controls"]
+resource_name = "godot"
+localized_name = "Spatial OS"
+actions = [SubResource("aim_pose"), SubResource("trigger_click"), SubResource("default_pose"), SubResource("ax_button")]
+
+[sub_resource type="OpenXRIPBinding" id="left_aim_pose"]
+action = SubResource("aim_pose")
+binding_path = "/user/hand/left/input/aim/pose"
+
+[sub_resource type="OpenXRIPBinding" id="right_aim_pose"]
+action = SubResource("aim_pose")
+binding_path = "/user/hand/right/input/aim/pose"
+
+[sub_resource type="OpenXRIPBinding" id="left_trigger_click"]
+action = SubResource("trigger_click")
+binding_path = "/user/hand/left/input/trigger/value"
+
+[sub_resource type="OpenXRIPBinding" id="right_trigger_click"]
+action = SubResource("trigger_click")
+binding_path = "/user/hand/right/input/trigger/value"
+
+[sub_resource type="OpenXRIPBinding" id="left_default_pose"]
+action = SubResource("default_pose")
+binding_path = "/user/hand/left/input/aim/pose"
+
+[sub_resource type="OpenXRIPBinding" id="right_default_pose"]
+action = SubResource("default_pose")
+binding_path = "/user/hand/right/input/aim/pose"
+
+[sub_resource type="OpenXRIPBinding" id="left_ax_button"]
+action = SubResource("ax_button")
+binding_path = "/user/hand/left/input/x/click"
+
+[sub_resource type="OpenXRIPBinding" id="right_ax_button"]
+action = SubResource("ax_button")
+binding_path = "/user/hand/right/input/a/click"
+
+[sub_resource type="OpenXRInteractionProfile" id="touch"]
+interaction_profile_path = "/interaction_profiles/oculus/touch_controller"
+bindings = [SubResource("left_aim_pose"), SubResource("right_aim_pose"), SubResource("left_trigger_click"), SubResource("right_trigger_click"), SubResource("left_default_pose"), SubResource("right_default_pose"), SubResource("left_ax_button"), SubResource("right_ax_button")]
+
+[resource]
+action_sets = [SubResource("controls")]
+interaction_profiles = [SubResource("touch")]
