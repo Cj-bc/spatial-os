@@ -11,7 +11,7 @@ The side panel at the top left lists the running apps as `<name> #<owner>` with 
 
 ## How to get to it (user POV)
 
-- Pick an app in the "App to add" menu (`counter`, `color`, `clock`, `cube`) and press **Add**.
+- Pick an app in the "App to add" menu (`counter`, `color`, `clock`, `cube`, `water`) and press **Add**.
 - Press × next to an app in the list.
 
 ## Driving it with drive.ts

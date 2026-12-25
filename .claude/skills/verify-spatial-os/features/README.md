@@ -7,6 +7,7 @@ This directory is the maintained source for verifying the user-facing behaviour 
 - Launch with `launch.ps1 -Build` (port 18443, DevTools 19333) from a fresh build of the code under test.
 - `doctor.ps1` passes: status `ready`, WebGL2 present, four apps running (`counter#1`, `color#2`, `clock#3`, `cube#4`) under `compositor`.
 - Baseline layout under `compositor`: counter and color panels at x = −0.5, +0.5 on z = −2; the clock and cube volumes below and in front at (−0.3, −0.55, −1.4) and (0.35, −0.55, −1.4). Under `compositor-vertical` the panels stack on x = 0, z = −1.6 and the volumes move right, to x = 0.9.
+- The desktop has no room unless the page is launched with `-Query "?room=demo"`.
 - Never drive an instance this run did not launch. Never drive the user's own `deno task serve` on 8443.
 
 ## Driving conventions
@@ -30,6 +31,7 @@ Each feature file starts with an H1 title and one paragraph describing the user-
 
 - [Panel apps](./panel-apps.md) covers clicking the counter's +, picking a colour, and the clock ticking.
 - [Cube volume](./cube-volume.md) covers clicking a face of the 3D cube to toggle its colour.
+- [Water](./water.md) covers water running over the made-up room of `?room=demo`, and the tap it comes from.
 - [Drag panels](./drag-panels.md) covers moving a panel by its frame.
 - [App launcher](./app-launcher.md) covers adding and closing apps from the side panel.
 - [Compositor swap](./compositor-swap.md) covers switching compositors while apps keep running.
