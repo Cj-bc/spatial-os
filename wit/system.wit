@@ -179,8 +179,7 @@ interface room {
 
     /// One real surface, cut off where the scanned space ends. `positions` holds x, y, z per
     /// vertex and `indices` three vertex numbers per triangle, counter-clockwise as seen from
-    /// the side the backend says it faces. Floors and tables face up; which side of a wall
-    /// is the room is not given.
+    /// the side the backend says it faces. That need not be the room's side.
     record surface {
         kind: plane-kind,
         positions: list<f32>,
