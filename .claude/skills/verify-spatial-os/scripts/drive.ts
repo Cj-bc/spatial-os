@@ -378,7 +378,7 @@ switch (cmd) {
         gl.texSubImage3D(gl.TEXTURE_2D_ARRAY, 0, 0, 0, 0, W, H, 1, gl.RED, gl.FLOAT, depth);
         gl.bindTexture(gl.TEXTURE_2D_ARRAY, null);
         const depthOf = { texture: tex, layer: 0, projection: P, width: W, height: H };
-        Object.getPrototypeOf(R).draw.call(R, frame, views.map((v) => ({ ...v, depth: depthOf })), null, true);
+        Object.getPrototypeOf(R).draw.call(R, frame, views.map((v) => ({ ...v, depth: depthOf })), null, { passthrough: true });
         gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, cur);
         for (let i = 0; i < w * h; i++) {
           const a = cur[i * 4 + 3];

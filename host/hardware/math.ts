@@ -1,4 +1,5 @@
 // Pure geometry for drawing panels. No DOM or WebGL here, so it can be tested on its own.
+import type { Point, RoomPlane } from "../runtime/room.ts";
 import type { Plane, Quat, Ray, Screen, Vec3 } from "../runtime/types.ts";
 
 /** A panel's width and height directions in reference space, from its orientation. */
@@ -61,15 +62,15 @@ const KINDS: Record<string, Plane["kind"]> = { wall: "wall", floor: "floor", cei
  * A room surface from WebXR plane detection, without its ID. `matrix` is the plane space's
  * pose: its +Y is the plane's normal and `polygon` lies in its x-z plane. The result is the
  * polygon's bounding rectangle, with width along the plane's x and height along its -z, so
- * it faces along the normal. The kind comes from the semantic label; an unlabelled
- * vertical plane is taken to be a wall.
+ * it faces along the normal, and keeps the polygon as its outline. The kind comes from the
+ * semantic label; an unlabelled vertical plane is taken to be a wall.
  */
 export function planeFromXR(
   matrix: Float32Array,
   polygon: { x: number; z: number }[],
   orientation: "horizontal" | "vertical" | undefined,
   label?: string,
-): Omit<Plane, "id"> {
+): Omit<RoomPlane, "id"> {
   const col = (i: number): Vec3 => ({ x: matrix[i * 4], y: matrix[i * 4 + 1], z: matrix[i * 4 + 2] });
   const [x, n, z] = [col(0), col(1), col(2)];
   const xs = polygon.map((p) => p.x);
@@ -87,7 +88,17 @@ export function planeFromXR(
     orientation: quatFromAxes(x, { x: -z.x, y: -z.y, z: -z.z }, n),
     width: x1 - x0,
     height: z1 - z0,
+    outline: counterClockwise(polygon.map((p) => ({ x: p.x - cx, y: cz - p.z }))),
   };
+}
+
+/** A polygon's corners in counter-clockwise order, whichever way it ran. */
+function counterClockwise(corners: Point[]): Point[] {
+  const twiceArea = corners.reduce((sum, a, i) => {
+    const b = corners[(i + 1) % corners.length];
+    return sum + a.x * b.y - a.y * b.x;
+  }, 0);
+  return twiceArea < 0 ? corners.reverse() : corners;
 }
 
 /** Vertical field of view of the page's camera, which sits at the origin looking down -Z. */

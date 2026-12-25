@@ -1,11 +1,19 @@
 // Desktop mock backend: a fixed camera at the reference-space origin looking down -Z.
 // Mouse and touch pointers become rays through the clicked pixel.
 import type { Host } from "../runtime/host.ts";
+import type { RoomPlane } from "../runtime/room.ts";
 import type { InputQueue } from "./input.ts";
 import { canvasScreen, FOV_Y, pixelRay } from "./math.ts";
 import { IDENTITY, perspective, type Renderer } from "./renderer.ts";
 
-export function startDesktop(canvas: HTMLCanvasElement, host: Host, renderer: Renderer, input: InputQueue) {
+/** `room` stands in for the real room, which a desktop cannot see: it is drawn, and given to the host. */
+export function startDesktop(
+  canvas: HTMLCanvasElement,
+  host: Host,
+  renderer: Renderer,
+  input: InputQueue,
+  room: readonly RoomPlane[] = [],
+) {
   const positions = new Map<number, { x: number; y: number }>();
   const rayAt = (e: PointerEvent) => {
     const r = canvas.getBoundingClientRect();
@@ -43,12 +51,13 @@ export function startDesktop(canvas: HTMLCanvasElement, host: Host, renderer: Re
     if (canvas.width !== width || canvas.height !== height) Object.assign(canvas, { width, height });
     for (const [id, p] of positions) input.sample(id, pixelRay(p.x, p.y, canvas.clientWidth, canvas.clientHeight));
     const screen = canvasScreen(canvas.clientWidth, canvas.clientHeight);
-    const frame = host.frame(input.drain(), [], { screen, time });
-    renderer.draw(frame, [{
+    const frame = host.frame(input.drain(), room, { screen, time });
+    const view = {
       projection: perspective(FOV_Y, width / height, 0.05, 100),
       view: IDENTITY,
       viewport: { x: 0, y: 0, width, height },
-    }], null);
+    };
+    renderer.draw(frame, [view], null, { room });
     raf = requestAnimationFrame(tick);
   };
   raf = requestAnimationFrame(tick);

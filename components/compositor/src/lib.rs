@@ -857,22 +857,37 @@ fn volume_layout_axes() -> (Vec3, Vec3) {
     }
 }
 
-/// Initial placement of volumes: side by side, in front of and below the panels. A volume
-/// that has been dragged keeps its own position; see `State::placements`.
+/// A volume wider than this is a space for things to happen in rather than a thing, such as
+/// one that water runs through. It may take in other volumes and is no reason for them to
+/// make way.
+const THING_WIDTH: f32 = 1.0;
+fn is_space(v: &VolumeInfo) -> bool {
+    v.size.x > THING_WIDTH
+}
+
+/// Initial placement of volumes: side by side, in front of and below the panels, and spaces
+/// straight ahead around them, until a floor to stand on is known. A volume that has been dragged keeps its own position; see
+/// `State::placements`.
 fn volume_layout(volumes: &[VolumeInfo]) -> Vec<VolumePlacement> {
     const GAP: f32 = VOLUME_GAP;
-    let total: f32 = volumes.iter().map(|v| v.size.x).sum::<f32>()
-        + GAP * volumes.len().saturating_sub(1) as f32;
+    let things = || volumes.iter().filter(|v| !is_space(v));
+    let total: f32 =
+        things().map(|v| v.size.x).sum::<f32>() + GAP * things().count().saturating_sub(1) as f32;
     let mut x = -total / 2.0;
     volumes
         .iter()
         .map(|v| {
-            let center = if cfg!(feature = "vertical") {
-                v3(0.9, x + v.size.x / 2.0, -1.4)
+            let center = if is_space(v) {
+                v3(0.0, -0.55, -1.4)
             } else {
-                v3(x + v.size.x / 2.0, -0.55, -1.4)
+                let along = x + v.size.x / 2.0;
+                x += v.size.x + GAP;
+                if cfg!(feature = "vertical") {
+                    v3(0.9, along, -1.4)
+                } else {
+                    v3(along, -0.55, -1.4)
+                }
             };
-            x += v.size.x + GAP;
             VolumePlacement {
                 volume_id: v.id,
                 center,
@@ -1128,6 +1143,9 @@ struct State {
     /// was when they snapped. A stuck panel lies flat against its wall instead of facing
     /// the origin; a resting volume stays upright and turns as before.
     stuck: BTreeMap<u32, Plane>,
+    /// Spaces that nobody has moved and that have not found a floor yet, and where they were
+    /// put. A headset reports the room only after its session has started.
+    waiting: BTreeMap<u32, Vec3>,
     /// Volumes held with two pointers, by volume ID.
     pinches: BTreeMap<u32, Pinch>,
     /// The room's surfaces as the backend last reported them.
@@ -1194,13 +1212,18 @@ impl State {
                 let taken: Vec<Vec3> = self
                     .volumes
                     .iter()
+                    .filter(|other| is_space(other) == is_space(v))
                     .filter_map(|v| self.placements.get(&v.id).copied())
                     .collect();
                 let pitch = v.size.x + VOLUME_GAP;
                 let spot = free_spot(slot.center, &taken, pitch, volume_layout_axes());
                 self.placements.insert(slot.volume_id, spot);
+                if is_space(v) {
+                    self.waiting.insert(slot.volume_id, spot);
+                }
             }
         }
+        self.stand_waiting_on_floor();
         slots
             .into_iter()
             .map(|slot| {
@@ -1215,6 +1238,36 @@ impl State {
                 }
             })
             .collect()
+    }
+
+    /// Puts the spaces that wait for a floor on the one under them, if it is known by now.
+    /// What happens in a space, such as water running, needs the floor to be in it.
+    fn stand_waiting_on_floor(&mut self) {
+        for (id, spot) in std::mem::take(&mut self.waiting) {
+            let untouched = self
+                .placements
+                .get(&id)
+                .is_some_and(|c| len(sub(*c, spot)) == 0.0)
+                && !self.scales.contains_key(&id);
+            let Some(size) = self.volume_size(id).filter(|_| untouched) else {
+                continue;
+            };
+            let floors = self
+                .planes
+                .iter()
+                .filter(|p| p.kind == PlaneKind::Floor && is_level_surface(p))
+                .filter_map(|p| Some((*p, rest_on(p, spot, size)?)));
+            // The nearest, should there be a floor below.
+            match floors.max_by(|(_, a), (_, b)| a.y.total_cmp(&b.y)) {
+                Some((floor, on)) => {
+                    self.placements.insert(id, on);
+                    self.stuck.insert(id, floor);
+                }
+                None => {
+                    self.waiting.insert(id, spot);
+                }
+            }
+        }
     }
 
     /// What holds volume `id` up: a wall it hangs on, a level surface it rests on, or
@@ -4055,6 +4108,86 @@ mod volume_tests {
             near(placed(&r, 7).center, placed(&r0, 7).center),
             "the cube stays"
         );
+    }
+
+    #[test]
+    fn a_volume_as_large_as_a_space_goes_straight_ahead_around_the_others() {
+        let mut st = with_cube();
+        let first = placed(&st.frame(panels(), vec![]), 7).center;
+        let ahead = v3(0.0, -0.55, -1.4);
+        st.volumes = vec![cube(7, CUBE), cube(8, 2.0)];
+        let r = st.frame(panels(), vec![]);
+        assert!(near(placed(&r, 8).center, ahead));
+        assert!(near(placed(&r, 7).center, first), "the cube stays");
+
+        // Started together, the space takes no part in the row the others stand in.
+        let row = volume_layout(&[cube(7, CUBE), cube(9, CUBE)]);
+        let all = volume_layout(&[cube(7, CUBE), cube(8, 2.0), cube(9, CUBE)]);
+        assert!(near(all[0].center, row[0].center) && near(all[2].center, row[1].center));
+
+        // A cube added after a space is not pushed out of it, but a second space is.
+        let mut st = State {
+            volumes: vec![cube(8, 2.0)],
+            ..State::default()
+        };
+        st.frame(panels(), vec![]);
+        st.volumes = vec![cube(8, 2.0), cube(9, CUBE), cube(10, 2.0)];
+        let r = st.frame(panels(), vec![]);
+        assert!(near(
+            placed(&r, 9).center,
+            volume_layout(&[cube(9, CUBE)])[0].center
+        ));
+        assert!(len(sub(placed(&r, 10).center, ahead)) >= 2.0);
+    }
+
+    #[test]
+    fn a_space_stands_on_the_floor_once_it_is_known_unless_it_was_moved() {
+        let floor = Plane {
+            width: 8.0,
+            height: 8.0,
+            ..level(PlaneKind::Floor, -1.6)
+        };
+        let mut st = State {
+            volumes: vec![cube(7, CUBE), cube(8, 2.0)],
+            ..State::default()
+        };
+        let before = st.frame(panels(), vec![]);
+        assert!(placed(&before, 8).support == VolumeSupport::Floating);
+        st.planes = vec![level(PlaneKind::Other, -0.8)];
+        let r = st.frame(panels(), vec![]);
+        assert!(
+            near(placed(&r, 8).center, placed(&before, 8).center),
+            "a table is no floor"
+        );
+        st.planes.push(floor);
+        let r = st.frame(panels(), vec![]);
+        let stands = placed(&r, 8);
+        assert!(near(
+            stands.center,
+            v3(0.0, -1.6 + 1.0 + PLATE_GAP + WALL_GAP, -1.4)
+        ));
+        assert!(stands.support == VolumeSupport::Resting);
+        assert!(
+            near(placed(&r, 7).center, placed(&before, 7).center),
+            "only spaces do"
+        );
+
+        // It is put there once: a floor that is tracked elsewhere later leaves it alone.
+        st.planes[1].center.y = -1.5;
+        assert!(near(
+            placed(&st.frame(panels(), vec![]), 8).center,
+            stands.center
+        ));
+
+        let mut st = State {
+            volumes: vec![cube(8, 2.0)],
+            ..State::default()
+        };
+        st.frame(panels(), vec![]);
+        let moved = v3(0.4, -0.2, -1.0);
+        st.placements.insert(8, moved);
+        st.planes = vec![floor];
+        assert!(near(placed(&st.frame(panels(), vec![]), 8).center, moved));
     }
 
     #[test]

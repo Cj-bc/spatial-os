@@ -45,6 +45,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "contact"
+version = "0.1.0"
+
+[[package]]
 name = "counter"
 version = "0.1.0"
 dependencies = [
@@ -275,6 +279,14 @@ dependencies = [
  "hashbrown",
  "indexmap",
  "semver",
+]
+
+[[package]]
+name = "water"
+version = "0.1.0"
+dependencies = [
+ "contact",
+ "wit-bindgen",
 ]
 
 [[package]]
