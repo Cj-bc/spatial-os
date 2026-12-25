@@ -1,8 +1,9 @@
 // WebGL2 drawing for a validated frame. It draws what the compositor returned and
 // decides nothing about placement or hits. Desktop and XR share it; each supplies views.
 import type { Frame } from "../runtime/host.ts";
+import type { RoomPlane } from "../runtime/room.ts";
 import type { SurfaceId, VolumeId } from "../surfaces/registry.ts";
-import type { Decoration } from "../runtime/types.ts";
+import type { Decoration, PlaneKind } from "../runtime/types.ts";
 import { axes, opaqueFirst } from "./math.ts";
 
 export type Mat4 = Float32Array;
@@ -291,6 +292,22 @@ const DECORATION_TINTS: Record<Decoration["kind"], readonly [number, number, num
   "indicator-dim": [0.42, 0.45, 0.52],
 };
 
+/** The colours of a made-up room's surfaces. */
+const ROOM_TINTS: Record<PlaneKind, readonly [number, number, number]> = {
+  "wall": [0.17, 0.18, 0.22],
+  "floor": [0.12, 0.13, 0.15],
+  "ceiling": [0.2, 0.21, 0.25],
+  "other": [0.34, 0.25, 0.18],
+};
+
+/** What a frame is drawn on. */
+export interface Setting {
+  /** Clear to transparent, so the headset's camera feed shows behind the content. */
+  passthrough?: boolean;
+  /** Surfaces to draw behind the content, for a backend whose room is made up. */
+  room?: readonly RoomPlane[];
+}
+
 function program(gl: WebGL2RenderingContext, vs: string, fs: string) {
   const p = gl.createProgram()!;
   for (const [type, src] of [[gl.VERTEX_SHADER, vs], [gl.FRAGMENT_SHADER, fs]] as const) {
@@ -488,11 +505,33 @@ export class Renderer {
     }
   }
 
-  /**
-   * With `passthrough`, the background is cleared to transparent so the camera feed shows
-   * through. Content behind a real thing in a view's sensed `depth` is hidden.
-   */
-  draw(frame: Frame, views: View[], framebuffer: WebGLFramebuffer | null, passthrough = false) {
+  /** Draws a rectangle with the decoration shader, which must be set up for the view. */
+  #drawRectangle(
+    { center, orientation, width, height }: Pick<Decoration, "center" | "orientation" | "width" | "height">,
+    [r, g, b]: readonly [number, number, number],
+    style: Decoration["style"],
+    opacity: number,
+  ) {
+    const gl = this.#gl;
+    const u = (name: string) => gl.getUniformLocation(this.#decoration, name);
+    const { right, up } = axes(orientation);
+    gl.uniform3f(u("center"), center.x, center.y, center.z);
+    gl.uniform3f(u("right"), right.x, right.y, right.z);
+    gl.uniform3f(u("up"), up.x, up.y, up.z);
+    gl.uniform2f(u("size"), width, height);
+    gl.uniform3f(u("tint"), r, g, b);
+    gl.uniform1f(u("opacity"), opacity);
+    gl.uniform1i(u("style"), STYLE_CODES[style]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+  }
+
+  /** Content behind a real thing in a view's sensed `depth` is hidden. */
+  draw(
+    frame: Frame,
+    views: View[],
+    framebuffer: WebGLFramebuffer | null,
+    { passthrough = false, room = [] }: Setting = {},
+  ) {
     const gl = this.#gl;
     this.#sync(frame);
     this.#syncMeshes(frame);
@@ -518,6 +557,17 @@ export class Renderer {
       gl.bindTexture(gl.TEXTURE_2D_ARRAY, v.depth?.texture ?? null);
       gl.activeTexture(gl.TEXTURE0);
 
+      const useDecorations = () => {
+        gl.useProgram(this.#decoration);
+        this.#occlusion(this.#decoration, v);
+        gl.uniformMatrix4fv(gl.getUniformLocation(this.#decoration, "viewProj"), false, viewProj);
+        gl.bindVertexArray(this.#decorationVao);
+      };
+      if (room.length) {
+        useDecorations();
+        for (const plane of room) this.#drawRectangle(plane, ROOM_TINTS[plane.kind], "solid", 1);
+      }
+
       // The opaque parts of volumes are depth-tested, so they can go first in any order.
       this.#drawVolumes(frame, v, viewProj, "opaque");
 
@@ -537,26 +587,11 @@ export class Renderer {
 
       // Decorations may be see-through: blended over what is behind them, in order, and
       // not hiding later ones from the depth test.
-      gl.useProgram(this.#decoration);
-      this.#occlusion(this.#decoration, v);
-      gl.uniformMatrix4fv(gl.getUniformLocation(this.#decoration, "viewProj"), false, viewProj);
-      gl.bindVertexArray(this.#decorationVao);
+      useDecorations();
       gl.enable(gl.BLEND);
       gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
       gl.depthMask(false);
-      const u = (name: string) => gl.getUniformLocation(this.#decoration, name);
-      for (const d of frame.decorations) {
-        const { right, up } = axes(d.orientation);
-        const [r, g, b] = DECORATION_TINTS[d.kind];
-        gl.uniform3f(u("center"), d.center.x, d.center.y, d.center.z);
-        gl.uniform3f(u("right"), right.x, right.y, right.z);
-        gl.uniform3f(u("up"), up.x, up.y, up.z);
-        gl.uniform2f(u("size"), d.width, d.height);
-        gl.uniform3f(u("tint"), r, g, b);
-        gl.uniform1f(u("opacity"), d.opacity);
-        gl.uniform1i(u("style"), STYLE_CODES[d.style]);
-        gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
-      }
+      for (const d of frame.decorations) this.#drawRectangle(d, DECORATION_TINTS[d.kind], d.style, d.opacity);
       gl.depthMask(true);
       gl.disable(gl.BLEND);
 

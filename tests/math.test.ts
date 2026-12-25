@@ -115,6 +115,17 @@ Deno.test("an XR floor faces up", () => {
   assert(Math.abs(p.width - 2) < 1e-6 && Math.abs(p.height - 4) < 1e-6);
 });
 
+Deno.test("an XR plane keeps its polygon, counter-clockwise from the front and about its center", () => {
+  const matrix = pose({ x: 1, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 }, { x: 5, y: 0, z: 5 });
+  // An L with its corner at the origin. The plane's height runs along -z.
+  const polygon = [[0, 0], [0, 4], [2, 4], [2, 2], [4, 2], [4, 0]].map(([x, z]) => ({ x, z }));
+  const expected = [[-2, 2], [-2, -2], [0, -2], [0, 0], [2, 0], [2, 2]].map(([x, y]) => ({ x, y }));
+  const p = planeFromXR(matrix, polygon, "horizontal", "table");
+  assertEquals(p.outline, expected);
+  assertEquals([p.center, p.width, p.height], [{ x: 7, y: 0, z: 7 }, 4, 4]);
+  assertEquals(planeFromXR(matrix, polygon.toReversed(), "horizontal", "table").outline, expected);
+});
+
 Deno.test("XR plane kinds come from the semantic label, or failing that from the orientation", () => {
   const m = pose({ x: 1, y: 0, z: 0 }, { x: 0, y: 1, z: 0 }, { x: 0, y: 0, z: 1 }, { x: 0, y: 0, z: 0 });
   const kind = (o: "horizontal" | "vertical" | undefined, label?: string) =>

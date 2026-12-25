@@ -2,7 +2,8 @@
 // Page entry: loads the components, picks the compositor named in the URL, and runs the
 // desktop backend until the user enters VR. `?compositor=vertical` or `?compositor=mobile`
 // picks another compositor at start, and a phone starts with the mobile one; the side
-// panel adds and closes apps and swaps it while running.
+// panel adds and closes apps and swaps it while running. `?room=demo` puts a made-up room
+// round the desktop.
 import * as clock from "./gen/clock/clock.js";
 import * as color from "./gen/color/color.js";
 import * as compositor from "./gen/compositor/compositor.js";
@@ -10,6 +11,7 @@ import * as compositorMobile from "./gen/compositor-mobile/compositor-mobile.js"
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
 import * as cube from "./gen/cube/cube.js";
+import { DEMO_ROOM } from "../host/hardware/demo-room.ts";
 import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
 import { Renderer } from "../host/hardware/renderer.ts";
@@ -52,7 +54,9 @@ const log = (msg: string, lifetime?: number) => {
 /** A touch screen too small for floating panels. */
 const phone = matchMedia("(pointer: coarse)").matches && Math.min(screen.width, screen.height) < 600;
 const defaultCompositor = phone ? "compositor-mobile" : "compositor";
-const asked = new URLSearchParams(location.search).get("compositor");
+const query = new URLSearchParams(location.search);
+const room = query.get("room") === "demo" ? DEMO_ROOM : [];
+const asked = query.get("compositor");
 const name = asked === null
   ? defaultCompositor
   : `compositor-${asked}` in COMPOSITORS
@@ -80,7 +84,7 @@ const canvas = document.querySelector("canvas")!;
 const gl = canvas.getContext("webgl2", { xrCompatible: true, antialias: true })!;
 const renderer = new Renderer(gl);
 const input = new InputQueue();
-let stopDesktop = startDesktop(canvas, host, renderer, input);
+let stopDesktop = startDesktop(canvas, host, renderer, input, room);
 // The panel would cover a phone's screen, so there it starts folded away.
 (document.getElementById("panel") as HTMLDetailsElement).open = !phone;
 log("ready");
@@ -116,7 +120,7 @@ if (stored() === null && await xrSupported()) {
       }
     }
     enter.disabled = false;
-    stopDesktop = startDesktop(canvas, host, renderer, input);
+    stopDesktop = startDesktop(canvas, host, renderer, input, room);
   };
 }
 

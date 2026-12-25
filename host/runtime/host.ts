@@ -447,7 +447,7 @@ export class Host {
    */
   frame(
     input: SpatialEvent[],
-    planes: RoomPlane[] = [],
+    planes: readonly RoomPlane[] = [],
     { screen, time = performance.now() }: { screen?: Screen; time?: number } = {},
   ): Frame {
     const changes = this.#lifecycle.splice(0);

@@ -2,7 +2,8 @@
 // rays from each input source. Controllers and hand pinch both arrive as select events.
 /// <reference lib="dom" />
 import type { Host } from "../runtime/host.ts";
-import type { Plane, Ray } from "../runtime/types.ts";
+import type { RoomPlane } from "../runtime/room.ts";
+import type { Ray } from "../runtime/types.ts";
 import type { InputQueue } from "./input.ts";
 import { planeFromXR } from "./math.ts";
 import type { Renderer, SensedDepth } from "./renderer.ts";
@@ -147,17 +148,21 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
     return pose && poseRay(pose);
   };
 
-  // Session-local plane IDs, one per XRPlane object for as long as the browser tracks it.
-  const planeIds = new WeakMap<XRPlane, number>();
+  // Each XRPlane object keeps one session-local ID for as long as the browser tracks it. One
+  // whose pose is missing for a frame stays where it was, so the room does not blink.
+  const known = new WeakMap<XRPlane, RoomPlane>();
   let nextPlaneId = 1;
-  const planesOf = (frame: XRFrame): Plane[] => {
-    const planes: Plane[] = [];
+  const planesOf = (frame: XRFrame): RoomPlane[] => {
+    const planes: RoomPlane[] = [];
     for (const p of frame.detectedPlanes ?? []) {
       const pose = frame.getPose(p.planeSpace, space);
-      if (!pose || p.polygon.length === 0) continue;
-      let id = planeIds.get(p);
-      if (id === undefined) planeIds.set(p, id = nextPlaneId++);
-      planes.push({ id, ...planeFromXR(pose.transform.matrix, p.polygon, p.orientation, p.semanticLabel) });
+      const last = known.get(p);
+      if (pose && p.polygon.length > 0) {
+        const id = last?.id ?? nextPlaneId++;
+        const plane = { id, ...planeFromXR(pose.transform.matrix, p.polygon, p.orientation, p.semanticLabel) };
+        known.set(p, plane);
+        planes.push(plane);
+      } else if (last) planes.push(last);
     }
     return planes;
   };
@@ -200,7 +205,7 @@ export async function runXR(gl: WebGL2RenderingContext, host: Host, renderer: Re
         depth: depth[i],
       })),
       layer.framebuffer,
-      passthrough,
+      { passthrough },
     );
   };
   session.requestAnimationFrame(onFrame);
