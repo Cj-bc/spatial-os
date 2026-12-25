@@ -857,22 +857,37 @@ fn volume_layout_axes() -> (Vec3, Vec3) {
     }
 }
 
-/// Initial placement of volumes: side by side, in front of and below the panels. A volume
-/// that has been dragged keeps its own position; see `State::placements`.
+/// A volume wider than this is a space for things to happen in rather than a thing, such as
+/// one that water runs through. It may take in other volumes and is no reason for them to
+/// make way.
+const THING_WIDTH: f32 = 1.0;
+fn is_space(v: &VolumeInfo) -> bool {
+    v.size.x > THING_WIDTH
+}
+
+/// Initial placement of volumes: side by side, in front of and below the panels, and spaces
+/// straight ahead around them. A volume that has been dragged keeps its own position; see
+/// `State::placements`.
 fn volume_layout(volumes: &[VolumeInfo]) -> Vec<VolumePlacement> {
     const GAP: f32 = VOLUME_GAP;
-    let total: f32 = volumes.iter().map(|v| v.size.x).sum::<f32>()
-        + GAP * volumes.len().saturating_sub(1) as f32;
+    let things = || volumes.iter().filter(|v| !is_space(v));
+    let total: f32 =
+        things().map(|v| v.size.x).sum::<f32>() + GAP * things().count().saturating_sub(1) as f32;
     let mut x = -total / 2.0;
     volumes
         .iter()
         .map(|v| {
-            let center = if cfg!(feature = "vertical") {
-                v3(0.9, x + v.size.x / 2.0, -1.4)
+            let center = if is_space(v) {
+                v3(0.0, -0.55, -1.4)
             } else {
-                v3(x + v.size.x / 2.0, -0.55, -1.4)
+                let along = x + v.size.x / 2.0;
+                x += v.size.x + GAP;
+                if cfg!(feature = "vertical") {
+                    v3(0.9, along, -1.4)
+                } else {
+                    v3(along, -0.55, -1.4)
+                }
             };
-            x += v.size.x + GAP;
             VolumePlacement {
                 volume_id: v.id,
                 center,
@@ -1194,6 +1209,7 @@ impl State {
                 let taken: Vec<Vec3> = self
                     .volumes
                     .iter()
+                    .filter(|other| is_space(other) == is_space(v))
                     .filter_map(|v| self.placements.get(&v.id).copied())
                     .collect();
                 let pitch = v.size.x + VOLUME_GAP;
@@ -4055,6 +4071,36 @@ mod volume_tests {
             near(placed(&r, 7).center, placed(&r0, 7).center),
             "the cube stays"
         );
+    }
+
+    #[test]
+    fn a_volume_as_large_as_a_space_goes_straight_ahead_around_the_others() {
+        let mut st = with_cube();
+        let first = placed(&st.frame(panels(), vec![]), 7).center;
+        let ahead = v3(0.0, -0.55, -1.4);
+        st.volumes = vec![cube(7, CUBE), cube(8, 2.0)];
+        let r = st.frame(panels(), vec![]);
+        assert!(near(placed(&r, 8).center, ahead));
+        assert!(near(placed(&r, 7).center, first), "the cube stays");
+
+        // Started together, the space takes no part in the row the others stand in.
+        let row = volume_layout(&[cube(7, CUBE), cube(9, CUBE)]);
+        let all = volume_layout(&[cube(7, CUBE), cube(8, 2.0), cube(9, CUBE)]);
+        assert!(near(all[0].center, row[0].center) && near(all[2].center, row[1].center));
+
+        // A cube added after a space is not pushed out of it, but a second space is.
+        let mut st = State {
+            volumes: vec![cube(8, 2.0)],
+            ..State::default()
+        };
+        st.frame(panels(), vec![]);
+        st.volumes = vec![cube(8, 2.0), cube(9, CUBE), cube(10, 2.0)];
+        let r = st.frame(panels(), vec![]);
+        assert!(near(
+            placed(&r, 9).center,
+            volume_layout(&[cube(9, CUBE)])[0].center
+        ));
+        assert!(len(sub(placed(&r, 10).center, ahead)) >= 2.0);
     }
 
     #[test]
