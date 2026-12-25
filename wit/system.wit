@@ -171,6 +171,44 @@ interface volumes {
     }
 }
 
+/// Surfaces of the real room near an app's own volume. Only components built for the
+/// `room-app` world can import it.
+interface room {
+    use types.{vec3, quat, plane-kind};
+    use volumes.{volume};
+
+    /// One real surface, cut off where the scanned space ends. `positions` holds x, y, z per
+    /// vertex and `indices` three vertex numbers per triangle, counter-clockwise as seen from
+    /// the side the backend says it faces. Floors and tables face up; which side of a wall
+    /// is the room is not given.
+    record surface {
+        kind: plane-kind,
+        positions: list<f32>,
+        indices: list<u32>,
+    }
+
+    /// Where a volume is now, in its scan's coordinates: a volume-local point p is at
+    /// position + orientation(p * scale).
+    record standing { position: vec3, orientation: quat, scale: f32 }
+
+    /// A snapshot of the real surfaces around a volume. Its coordinates are fixed to the
+    /// room, so what is worked out from them holds while the volume is moved: metres
+    /// whatever the volume's scale, +Y straight up, with the origin at the volume's center
+    /// and +Z the way its front faced when the scan was taken.
+    resource scan {
+        /// Scans the box of `around` and up to `reach` metres past each side of it, 0 to 2.
+        /// None while the compositor has not placed the volume.
+        take: static func(around: borrow<volume>, reach: f32) -> option<scan>;
+        /// The surfaces found. Empty where the backend knows no room, such as on a phone.
+        surfaces: func() -> list<surface>;
+        /// Where the volume is in this frame, or was last if it is not shown.
+        standing: func() -> standing;
+        /// True once the room's surfaces have changed or the volume has left the scanned
+        /// space. The scan itself never changes; take a new one.
+        stale: func() -> bool;
+    }
+}
+
 interface application {
     use types.{pointer-event};
     init: func();
@@ -183,6 +221,14 @@ interface ticker {
     /// since the previous call, before the compositor runs. Frames can be skipped, so
     /// consecutive calls can be more than a second apart.
     tick: func();
+}
+
+/// Exported by `room-app` components so they can move things smoothly.
+interface animation {
+    /// Called once in every frame, after the compositor has placed the volumes and before
+    /// they are drawn. `elapsed` is the seconds since the previous call, at most 0.1: time
+    /// lost in a longer pause, such as a hidden page, is not made up.
+    on-frame: func(elapsed: f32);
 }
 
 interface volume-application {
@@ -289,6 +335,13 @@ world volume-app {
 world timed-volume-app {
     include timed-app;
     include volume-app;
+}
+
+/// A volume app that moves by itself and knows the real surfaces around its volume.
+world room-app {
+    include volume-app;
+    import room;
+    export animation;
 }
 
 world compositor-component {

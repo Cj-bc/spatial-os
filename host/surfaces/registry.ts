@@ -263,6 +263,10 @@ export function bindVolumes(registry: SurfaceRegistry, owner: OwnerId) {
     constructor(size: Vec3) {
       this.#id = registry.createVolume(owner, size);
     }
+    /** For the host's other bindings of this instance. Another instance's handle throws. */
+    static idOf(volume: Volume): VolumeId {
+      return volume.#id;
+    }
     update(mesh: Mesh) {
       registry.updateVolume(owner, this.#id, mesh);
     }

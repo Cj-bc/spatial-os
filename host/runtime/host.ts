@@ -2,6 +2,7 @@
 // runs one compositor call per frame, validates what comes back, and delivers events
 // to the owning app. It holds no placement or hit-testing policy.
 import { bindClock, currentSecond, type HostClock, systemClock } from "./clock.ts";
+import { bindRoom, Room, type RoomPlane } from "./room.ts";
 import {
   bindSurfaces,
   bindVolumes,
@@ -39,6 +40,8 @@ export const FRAME_LIMITS = {
   maxQuadExtent: 100,
   /** Room surfaces passed to the compositor per frame. A Space Setup room has far fewer. */
   maxPlanes: 64,
+  /** The longest an app is told has passed between two frames, in seconds. */
+  maxElapsed: 0.1,
   /**
    * A four-strip frame around every surface the registry can hold, a four-strip snap guide
    * and a two-strip resize corner per pointer, and a plate under every volume.
@@ -85,11 +88,15 @@ export interface VolumeAppExports extends AppExports {
   volumeApplication: VolumeApplication;
 }
 export type TimedVolumeAppExports = TimedAppExports & VolumeAppExports;
+export interface RoomAppExports extends VolumeAppExports {
+  animation: { onFrame(elapsed: number): void };
+}
 type CompositorInstance = { name: string; exports: CompositorExports & { _util: { stop(): void } } };
 
 type SurfacesImport = { "spatial:system/surfaces": ReturnType<typeof bindSurfaces> };
 type TimedAppImports = SurfacesImport & { "spatial:system/clock": ReturnType<typeof bindClock> };
 type VolumeAppImports = SurfacesImport & { "spatial:system/volumes": ReturnType<typeof bindVolumes> };
+type RoomAppImports = VolumeAppImports & { "spatial:system/room": ReturnType<typeof bindRoom> };
 export type AppModule = ComponentModule<SurfacesImport, AppExports>;
 /** A `timed-app` component: an app that also gets the wall clock and is ticked each second. */
 export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
@@ -97,13 +104,16 @@ export type TimedAppModule = ComponentModule<TimedAppImports, TimedAppExports>;
 export type VolumeAppModule = ComponentModule<VolumeAppImports, VolumeAppExports>;
 /** A `timed-volume-app` component: a volume app that also gets the wall clock and ticks. */
 export type TimedVolumeAppModule = ComponentModule<TimedAppImports & VolumeAppImports, TimedVolumeAppExports>;
+/** A `room-app` component: a volume app that sees the surfaces around it and moves every frame. */
+export type RoomAppModule = ComponentModule<RoomAppImports, RoomAppExports>;
 // The compositor world imports nothing, so it gets an empty import object.
 export type CompositorModule = ComponentModule<Record<never, never>, CompositorExports>;
 
 /** The worlds an app can be built for. Each has its own import allowlist in scripts/build.ts. */
-export type AppWorld = "app" | "timed-app" | "volume-app" | "timed-volume-app";
+export type AppWorld = "app" | "timed-app" | "volume-app" | "timed-volume-app" | "room-app";
 const TIMED: readonly AppWorld[] = ["timed-app", "timed-volume-app"];
-const WITH_VOLUMES: readonly AppWorld[] = ["volume-app", "timed-volume-app"];
+const WITH_VOLUMES: readonly AppWorld[] = ["volume-app", "timed-volume-app", "room-app"];
+const IN_ROOM: readonly AppWorld[] = ["room-app"];
 
 export interface App {
   readonly name: string;
@@ -111,6 +121,8 @@ export interface App {
   readonly exports: AppExports & { _util: { stop(): void } };
   /** Present only for `timed-app` and `timed-volume-app` components. */
   readonly ticker?: TimedAppExports["ticker"];
+  /** Present only for `room-app` components. */
+  readonly animation?: RoomAppExports["animation"];
 }
 
 /** A frame the backend can draw. Every ID in it refers to a live surface. */
@@ -299,6 +311,12 @@ export class Host {
   #lastSecond: number;
   /** What each volume's app was last told holds it up. A volume missing here is floating. */
   readonly #supports = new Map<Volume["id"], VolumeSupport>();
+  /** The room's surfaces and where the volumes are among them, for `room-app` components. */
+  readonly #room = new Room();
+  /** Apps that misbehaved and stop at the start of the next frame. Nothing calls them again. */
+  readonly #failed = new WeakSet<App>();
+  /** The time of the last frame, as `frame` was given it. */
+  #lastFrame?: number;
 
   private constructor(compositor: CompositorInstance, loadCore: CoreLoader, events: HostEvents, clock: HostClock) {
     this.#compositor = compositor;
@@ -349,44 +367,53 @@ export class Host {
    * Instantiates an app now; it is initialized at the start of the next frame.
    * Only a `timed-app` or `timed-volume-app` launch grants `spatial:system/clock`. A
    * component that imports it but is launched as a plain `app` fails to instantiate.
-   * Likewise only a `volume-app` or `timed-volume-app` launch grants
-   * `spatial:system/volumes`.
+   * Likewise only a `volume-app`, `timed-volume-app` or `room-app` launch grants
+   * `spatial:system/volumes`, and only a `room-app` launch `spatial:system/room`.
    */
   launch(name: string, module: AppModule, world?: "app"): Promise<OwnerId>;
   launch(name: string, module: TimedAppModule, world: "timed-app"): Promise<OwnerId>;
   launch(name: string, module: VolumeAppModule, world: "volume-app"): Promise<OwnerId>;
   launch(name: string, module: TimedVolumeAppModule, world: "timed-volume-app"): Promise<OwnerId>;
+  launch(name: string, module: RoomAppModule, world: "room-app"): Promise<OwnerId>;
   async launch(
     name: string,
-    module: AppModule | TimedAppModule | VolumeAppModule | TimedVolumeAppModule,
+    module: AppModule | TimedAppModule | VolumeAppModule | TimedVolumeAppModule | RoomAppModule,
     world: AppWorld = "app",
   ): Promise<OwnerId> {
     const owner = this.registry.newOwner();
     const loader = (p: string) => this.#loadCore(name, p);
     const timed = TIMED.includes(world);
     const withVolumes = WITH_VOLUMES.includes(world);
+    const inRoom = IN_ROOM.includes(world);
+    const volumes = bindVolumes(this.registry, owner);
     // Each capability goes in only if the world grants it, so a component that imports
     // one its launch did not grant fails to instantiate.
     const imports = {
       "spatial:system/surfaces": bindSurfaces(this.registry, owner),
       ...(timed ? { "spatial:system/clock": bindClock(this.#clock) } : {}),
-      ...(withVolumes ? { "spatial:system/volumes": bindVolumes(this.registry, owner) } : {}),
+      ...(withVolumes ? { "spatial:system/volumes": volumes } : {}),
+      ...(inRoom ? { "spatial:system/room": bindRoom(this.#room, this.registry, owner, volumes.Volume) } : {}),
     };
-    const exports = await (module as ComponentModule<typeof imports, AppExports & Partial<TimedAppExports>>)
-      .instantiate(loader, imports);
+    const exports = await (module as ComponentModule<
+      typeof imports,
+      AppExports & Partial<TimedAppExports> & Partial<RoomAppExports>
+    >).instantiate(loader, imports);
     const missing = timed && typeof exports.ticker?.tick !== "function"
       ? "spatial:system/ticker"
       : withVolumes && (typeof exports.volumeApplication?.onVolumePointer !== "function" ||
           typeof exports.volumeApplication?.onVolumeSupport !== "function")
       ? "spatial:system/volume-application"
+      : inRoom && typeof exports.animation?.onFrame !== "function"
+      ? "spatial:system/animation"
       : undefined;
     if (missing) {
       exports._util.stop();
       throw new TypeError(`${name} does not export ${missing}`);
     }
     const ticker = timed ? exports.ticker : undefined;
+    const animation = inRoom ? exports.animation : undefined;
     this.#lifecycle.push(() => {
-      const app: App = { name, owner, exports, ticker };
+      const app: App = { name, owner, exports, ticker, animation };
       this.#apps.set(owner, app);
       this.#guard(app, () => exports.application.init());
     });
@@ -413,32 +440,35 @@ export class Host {
   }
 
   /**
-   * One frame: lifecycle, ticks, compositor, validation, delivery. Returns what to draw.
-   * `planes` are the room's surfaces as the backend knows them, if any. `screen` is the
-   * flat display the frame is drawn on, if there is one, and `time` a monotonic clock in
-   * milliseconds for the compositor's animations.
+   * One frame: lifecycle, ticks, compositor, validation, delivery, animation. Returns what
+   * to draw. `planes` are the room's surfaces as the backend knows them, if any. `screen` is
+   * the flat display the frame is drawn on, if there is one, and `time` a monotonic clock in
+   * milliseconds for animations, the compositor's and the apps'.
    */
   frame(
     input: SpatialEvent[],
-    planes: Plane[] = [],
+    planes: RoomPlane[] = [],
     { screen, time = performance.now() }: { screen?: Screen; time?: number } = {},
   ): Frame {
     const changes = this.#lifecycle.splice(0);
     for (const change of changes) change();
     if (changes.length) this.#events.onChange?.();
     this.#tick();
+    const elapsed = Math.min(Math.max((time - (this.#lastFrame ?? time)) / 1000, 0), FRAME_LIMITS.maxElapsed);
+    this.#lastFrame = time;
 
     const events = input.slice(0, FRAME_LIMITS.maxEventsPerFrame);
     const surfaces = this.registry.all().map(({ id, width, height }) => ({ id, width, height }));
     // The compositor sees each volume's box and collider, never what it draws.
     const volumes = this.registry.volumes().map(({ id, size, collider }) => ({ id, size, collider }));
+    const seen = planes.slice(0, FRAME_LIMITS.maxPlanes);
     let checked: ReturnType<typeof validateFrame>;
     try {
       const result = this.#compositor.exports.compositor.frame(
         surfaces,
         volumes,
         events,
-        planes.slice(0, FRAME_LIMITS.maxPlanes),
+        seen satisfies Plane[],
         { time, screen },
       );
       checked = validateFrame(result, this.registry, events);
@@ -446,6 +476,7 @@ export class Host {
       this.#events.onFault?.(this.#compositor.name, e);
       return EMPTY_FRAME;
     }
+    this.#room.update(seen, checked.frame.volumes.map((v) => v.placement));
 
     for (const { owner, event } of checked.deliveries) {
       this.#pressed.track(owner, event);
@@ -460,6 +491,11 @@ export class Host {
     }
     this.#tellSupports(checked.frame.volumes);
     for (const owner of checked.dismissed) this.terminate(owner);
+    // Last, so an app draws for where its volumes are in this very frame.
+    for (const app of this.#apps.values()) {
+      const animation = app.animation;
+      if (animation) this.#guard(app, () => animation.onFrame(elapsed));
+    }
     return checked.frame;
   }
 
@@ -510,9 +546,11 @@ export class Host {
 
   /** Runs a call into an app; a trap or rejected host call terminates that app only. */
   #guard(app: App, call: () => void) {
+    if (this.#failed.has(app)) return;
     try {
       call();
     } catch (e) {
+      this.#failed.add(app);
       this.#events.onFault?.(app.name, e);
       this.terminate(app.owner);
     }

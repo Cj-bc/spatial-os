@@ -13,6 +13,7 @@ Deno.test("the WIT parses into its worlds and interfaces", () => {
   assertEquals(resolve(pkg, "timed-app", "imports").map((i) => i.name), ["surfaces", "clock"]);
   assertEquals(resolve(pkg, "timed-app", "exports"), [{ name: "application", from: "app" }, { name: "ticker" }]);
   assertEquals(resolve(pkg, "timed-volume-app", "imports").map((i) => i.name), ["surfaces", "clock", "volumes"]);
+  assertEquals(resolve(pkg, "room-app", "imports").map((i) => i.name), ["surfaces", "volumes", "room"]);
   assertEquals(resolve(pkg, "compositor-component", "imports"), []);
   const frame = pkg.interfaces.get("compositor")!.funcs.find((f) => f.name === "frame")!;
   assertEquals(frame.params, ["surfaces", "volumes", "events", "planes", "context"]);
@@ -22,7 +23,7 @@ Deno.test("the WIT parses into its worlds and interfaces", () => {
 
 Deno.test("the diagram draws every world and component", () => {
   const svg = renderSvg(parseWit(wit));
-  for (const world of ["app", "timed-app", "volume-app", "timed-volume-app", "compositor-component"]) {
+  for (const world of ["app", "timed-app", "volume-app", "timed-volume-app", "room-app", "compositor-component"]) {
     assert(svg.includes(`world ${world}<`));
   }
   for (const { name } of COMPONENTS) assert(svg.includes(name), name);

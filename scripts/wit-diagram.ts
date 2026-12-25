@@ -9,6 +9,7 @@
 // the host calls an export. An interface without a note fails the script, so a new interface
 // cannot reach the diagram undescribed. CI regenerates the SVG on every merge to main.
 import { ALLOWED_IMPORTS, COMPONENTS, type World as BuildWorld } from "./components.ts";
+import { ROOM_LIMITS } from "../host/runtime/room.ts";
 import { SURFACE_LIMITS, VOLUME_LIMITS } from "../host/surfaces/registry.ts";
 
 export const WIT_PATH = "wit/system.wit";
@@ -271,6 +272,7 @@ const BUILD_WORLD: Record<BuildWorld, string> = {
   "timed-app": "timed-app",
   "volume-app": "volume-app",
   "timed-volume-app": "timed-volume-app",
+  "room-app": "room-app",
   compositor: "compositor-component",
 };
 
@@ -294,6 +296,11 @@ export const INTERFACE_NOTES: Record<string, string[]> = {
     "now() is truncated to whole seconds",
     "utc-offset reveals the user's time zone",
   ],
+  room: [
+    "served by host/runtime/room.ts",
+    `real surfaces within ${ROOM_LIMITS.maxReach} m of the app's own volume,`,
+    "cut off there, in coordinates of their own",
+  ],
   application: [
     "called by host/runtime/host.ts",
     "init once at launch; on-pointer for each",
@@ -303,6 +310,10 @@ export const INTERFACE_NOTES: Record<string, string[]> = {
     "called by host/runtime/host.ts",
     "at the first frame of each new second,",
     "before the compositor runs",
+  ],
+  animation: [
+    "called by host/runtime/host.ts",
+    "every frame, once the volumes are placed",
   ],
   "volume-application": [
     "called by host/runtime/host.ts",
