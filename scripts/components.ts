@@ -25,6 +25,7 @@ export const COMPONENTS: Spec[] = [
   { name: "color", crate: "color", world: "app" },
   { name: "clock", crate: "clock", world: "timed-volume-app" },
   { name: "cube", crate: "cube", world: "volume-app" },
+  { name: "water", crate: "water", world: "room-app" },
   { name: "compositor", crate: "compositor", world: "compositor" },
   { name: "compositor-vertical", crate: "compositor", world: "compositor", features: ["vertical"] },
   { name: "compositor-mobile", crate: "compositor-mobile", world: "compositor" },

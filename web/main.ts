@@ -11,6 +11,7 @@ import * as compositorMobile from "./gen/compositor-mobile/compositor-mobile.js"
 import * as compositorVertical from "./gen/compositor-vertical/compositor-vertical.js";
 import * as counter from "./gen/counter/counter.js";
 import * as cube from "./gen/cube/cube.js";
+import * as water from "./gen/water/water.js";
 import { DEMO_ROOM } from "../host/hardware/demo-room.ts";
 import { startDesktop } from "../host/hardware/desktop.ts";
 import { InputQueue } from "../host/hardware/input.ts";
@@ -20,6 +21,7 @@ import {
   type AppModule,
   type CompositorModule,
   Host,
+  type RoomAppModule,
   type TimedVolumeAppModule,
   type VolumeAppModule,
 } from "../host/runtime/host.ts";
@@ -31,12 +33,13 @@ const COMPOSITORS: Record<string, CompositorModule> = {
   "compositor-vertical": compositorVertical as unknown as CompositorModule,
   "compositor-mobile": compositorMobile as unknown as CompositorModule,
 };
-/** The apps the page can start, each with the world it is built for. All start with the page. */
+/** The apps the page can start, each with the world it is built for. */
 const APPS: Record<string, CatalogApp> = {
-  "counter": { world: "app", module: counter as unknown as AppModule },
-  "color": { world: "app", module: color as unknown as AppModule },
-  "clock": { world: "timed-volume-app", module: clock as unknown as TimedVolumeAppModule },
-  "cube": { world: "volume-app", module: cube as unknown as VolumeAppModule },
+  "counter": { atStart: true, world: "app", module: counter as unknown as AppModule },
+  "color": { atStart: true, world: "app", module: color as unknown as AppModule },
+  "clock": { atStart: true, world: "timed-volume-app", module: clock as unknown as TimedVolumeAppModule },
+  "cube": { atStart: true, world: "volume-app", module: cube as unknown as VolumeAppModule },
+  "water": { atStart: false, world: "room-app", module: water as unknown as RoomAppModule },
 };
 
 const status = document.getElementById("status")!;
@@ -72,7 +75,7 @@ const host = await Host.create(
     onChange: () => redrawLauncher(),
   },
 );
-for (const [app, entry] of Object.entries(APPS)) await launchFrom(host, app, entry);
+for (const [app, entry] of Object.entries(APPS)) if (entry.atStart) await launchFrom(host, app, entry);
 const redrawLauncher = startLauncher(host, { apps: APPS, compositors: COMPOSITORS, defaultCompositor }, {
   compositor: document.getElementById("compositor") as HTMLSelectElement,
   apps: document.getElementById("apps") as HTMLUListElement,

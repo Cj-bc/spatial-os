@@ -282,6 +282,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "water"
+version = "0.1.0"
+dependencies = [
+ "contact",
+ "wit-bindgen",
+]
+
+[[package]]
 name = "wit-bindgen"
 version = "0.64.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
